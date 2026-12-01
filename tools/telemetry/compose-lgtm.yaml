@@ -1,0 +1,13 @@
+# A local OpenTelemetry stack for development and demos: one container with the OpenTelemetry Collector,
+# Tempo (traces), Prometheus (metrics), Loki (logs) and Grafana. Not for production; the image bundles
+# AGPL-3.0 components and is never part of an AgentSpaces artifact.
+#
+#   docker compose -f tools/telemetry/compose-lgtm.yaml up -d
+#   Grafana: http://localhost:3000   OTLP: grpc localhost:4317, http localhost:4318
+services:
+  lgtm:
+    image: grafana/otel-lgtm:latest
+    ports:
+      - "3000:3000"
+      - "4317:4317"
+      - "4318:4318"

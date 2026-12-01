@@ -18,6 +18,7 @@ package ai.badmonkey.agentspaces.api.space;
 import ai.badmonkey.agentspaces.api.entry.EntryId;
 
 import java.time.Duration;
+import java.util.Map;
 
 /**
  * An exclusive, leased hold on a taken entry. The taker works on the entry, then
@@ -55,5 +56,16 @@ public interface TakenEntry<T> {
      */
     default boolean held() {
         return true;
+    }
+
+    /**
+     * The taken record's signed tags (srad/otel.md OT-P-01), so the binder can read W3C trace context
+     * ({@code traceparent}, {@code tracestate}) the writer carried. Implementations that keep no tags return the
+     * default, an empty map.
+     *
+     * @return the record's tags, unmodifiable
+     */
+    default Map<String, String> tags() {
+        return Map.of();
     }
 }

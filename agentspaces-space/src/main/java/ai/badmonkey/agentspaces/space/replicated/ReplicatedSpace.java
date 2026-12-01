@@ -127,10 +127,14 @@ import java.util.concurrent.atomic.AtomicLong;
  * when the withdrawal merges, once per entry with the lapse (core cancel
  * events, 2026-11-09).
  */
-public final class ReplicatedSpace implements Space, AutoCloseable {
+public final class ReplicatedSpace implements Space, AutoCloseable,
+        ai.badmonkey.agentspaces.api.observation.InstrumentedSpace {
 
     private final String name;
     private final SpaceId id;
+    /** srad/otel.md OT-I-03: observes writes; the no-op until a host binds an implementation. */
+    private volatile ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation instrumentation =
+            ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation.NOOP;
     private final PeerIdentity identity;
     /**
      * Who signs this handle's records (spec §4.2, QA4 A4-7): the peer-signed
@@ -2425,6 +2429,36 @@ public final class ReplicatedSpace implements Space, AutoCloseable {
      */
     private <T> PreparedWrite prepareWrite(AgentIdentity actor, T entry, Lease lease,
                                            Map<String, String> tags) {
+        EntryId entryId = EntryId.newId();
+        ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation observing = instrumentation;
+        if (observing == ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation.NOOP) {
+            return prepareSigned(actor, entry, lease, tags, entryId);
+        }
+        // srad/otel.md OT-W-01: the write observation's carrier is a copy of the tags; a tracing handler adds
+        // traceparent to it when the observation starts, and the record signs the carrier's tags.
+        return observing.observe(
+                () -> new ai.badmonkey.agentspaces.api.observation.SpaceWriteContext(name, groupLabel(),
+                        registerSchema(entry.getClass()), entryId.toString(), tags),
+                context -> prepareSigned(actor, entry, lease, context == null ? tags : context.getCarrier(), entryId));
+    }
+
+    /** The group this space replicates in, as the observation's {@code agentspaces.group}. */
+    private String groupLabel() {
+        return runtime == null ? "" : runtime.id().value();
+    }
+
+    @Override
+    public void instrumentation(ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation instrumentation) {
+        this.instrumentation = Objects.requireNonNull(instrumentation, "instrumentation");
+    }
+
+    @Override
+    public ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation instrumentation() {
+        return instrumentation;
+    }
+
+    private <T> PreparedWrite prepareSigned(AgentIdentity actor, T entry, Lease lease,
+                                            Map<String, String> tags, EntryId entryId) {
         if (actorRevoked(actor)) {
             // v0.1.13: every receiver would refuse it; fail where the caller can see why.
             throw new IllegalStateException(actor.id().encoded() + " is revoked in this group");
@@ -2432,7 +2466,6 @@ public final class ReplicatedSpace implements Space, AutoCloseable {
         registerSchema(entry.getClass());
         observeLease(lease.duration().toMillis());
         long expiresAt = nowMillis() + lease.duration().toMillis();
-        EntryId entryId = EntryId.newId();
         LeaseInfo writeLease = new LeaseInfo(actor.id(), expiresAt, LeaseKind.WRITE);
         byte[] payload = codec.toBytes(entry);
         Long keyEpoch = null;
@@ -3009,7 +3042,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable {
             for (EntryRecord record : liveRecords()) {
                 if (record.entryId().equals(entryId)) {
                     return decodeIfMatches(template, record)
-                            .map(value -> new Taken<>(entryId, value, claim.epoch(), actor));
+                            .map(value -> new Taken<>(entryId, value, claim.epoch(), actor, record.tags()));
                 }
             }
         }
@@ -3152,7 +3185,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable {
                 takenEpochs.put(claimedId, myClaim.epoch());
             }
         }
-        Taken<T> won = new Taken<>(claimedId, claimedValue, myClaim.epoch(), actor);
+        Taken<T> won = new Taken<>(claimedId, claimedValue, myClaim.epoch(), actor, claimedRecord.tags());
         if (doneByOutbid) {
             acknowledgeOutbidCompletion(actor, won);
             return Optional.empty();
@@ -7610,12 +7643,19 @@ public final class ReplicatedSpace implements Space, AutoCloseable {
         private final T value;
         private final long epoch;
         private final AgentIdentity actor;
+        private final Map<String, String> tags;
 
-        private Taken(EntryId entryId, T value, long epoch, AgentIdentity actor) {
+        private Taken(EntryId entryId, T value, long epoch, AgentIdentity actor, Map<String, String> tags) {
             this.entryId = entryId;
             this.value = value;
             this.epoch = epoch;
             this.actor = actor;
+            this.tags = tags == null ? Map.of() : tags;
+        }
+
+        @Override
+        public Map<String, String> tags() {
+            return tags; // the record's tags, already unmodifiable (EntryRecord)
         }
 
         @Override

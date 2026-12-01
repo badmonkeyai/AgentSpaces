@@ -67,7 +67,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>Listeners run on the mutating thread after the mutation commits; they must
  * return promptly (see {@link SpaceListener}).
  */
-public final class LocalSpace implements Space, AutoCloseable {
+public final class LocalSpace implements Space, AutoCloseable,
+        ai.badmonkey.agentspaces.api.observation.InstrumentedSpace {
 
     private enum State {
         AVAILABLE, TAKEN
@@ -86,6 +87,9 @@ public final class LocalSpace implements Space, AutoCloseable {
 
     private final String name;
     private final SpaceId id;
+    /** srad/otel.md OT-I-03: observes writes; the no-op until a host binds an implementation. */
+    private volatile ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation instrumentation =
+            ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation.NOOP;
     private final AgentId issuer;
     private final InstantSource clock;
     /** The base of this space's subscription leases (EL-C-04, §10.18): see {@link #localMillis()}. */
@@ -523,7 +527,7 @@ public final class LocalSpace implements Space, AutoCloseable {
                             new LeaseInfo(issuer, stored.takeExpiryMillis, LeaseKind.TAKE));
                     T value = template.type().cast(stored.entry);
                     events.add(eventsFor(SpaceEvent.Kind.TAKEN, candidate.getKey(), stored));
-                    result = Optional.of(new Taken<>(candidate.getKey(), value, stored.takeToken));
+                    result = Optional.of(new Taken<>(candidate.getKey(), value, stored.takeToken, stored.record.tags()));
                     break outer;
                 }
             }
@@ -749,6 +753,30 @@ public final class LocalSpace implements Space, AutoCloseable {
 
     private EntryRecord buildRecord(EntryId entryId, Object entry, long writeExpiry,
                                     Map<String, String> tags, AgentId writer) {
+        ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation observing = instrumentation;
+        if (observing == ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation.NOOP) {
+            return buildSignedRecord(entryId, entry, writeExpiry, tags, writer);
+        }
+        // srad/otel.md OT-W-01: as ReplicatedSpace, the record carries the observation carrier's tags.
+        return observing.observe(
+                () -> new ai.badmonkey.agentspaces.api.observation.SpaceWriteContext(name, "",
+                        schemas.register(entry.getClass()), entryId.toString(), tags),
+                context -> buildSignedRecord(entryId, entry, writeExpiry,
+                        context == null ? tags : context.getCarrier(), writer));
+    }
+
+    @Override
+    public void instrumentation(ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation instrumentation) {
+        this.instrumentation = Objects.requireNonNull(instrumentation, "instrumentation");
+    }
+
+    @Override
+    public ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation instrumentation() {
+        return instrumentation;
+    }
+
+    private EntryRecord buildSignedRecord(EntryId entryId, Object entry, long writeExpiry,
+                                          Map<String, String> tags, AgentId writer) {
         String schemaName = schemas.register(entry.getClass());
         byte[] payload = codec.toBytes(entry);
         String payloadRef = null;
@@ -924,11 +952,18 @@ public final class LocalSpace implements Space, AutoCloseable {
         private final EntryId entryId;
         private final T value;
         private final long token;
+        private final Map<String, String> tags;
 
-        private Taken(EntryId entryId, T value, long token) {
+        private Taken(EntryId entryId, T value, long token, Map<String, String> tags) {
             this.entryId = entryId;
             this.value = value;
             this.token = token;
+            this.tags = tags == null ? Map.of() : tags;
+        }
+
+        @Override
+        public Map<String, String> tags() {
+            return tags;
         }
 
         @Override

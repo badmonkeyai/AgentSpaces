@@ -43,5 +43,11 @@
       <groupId>com.fasterxml.jackson.core</groupId>
       <artifactId>jackson-annotations</artifactId>
     </dependency>
+    <!-- The Observation API only (srad/otel.md OT-I-04), as Spring Framework and Embabel's agent API depend on it:
+         the instrumentation interface and its contexts extend Micrometer's types. No tracing, no OpenTelemetry. -->
+    <dependency>
+      <groupId>io.micrometer</groupId>
+      <artifactId>micrometer-observation</artifactId>
+    </dependency>
   </dependencies>
 </project>

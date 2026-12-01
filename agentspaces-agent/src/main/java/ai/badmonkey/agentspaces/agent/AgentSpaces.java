@@ -87,6 +87,9 @@ public final class AgentSpaces implements AutoCloseable {
             new ConcurrentHashMap<>();
     /** The registry groups registered from now on hand their binders; null for each binder's default. */
     private volatile SchemaRegistry schemaRegistry;
+    /** srad/otel.md OT-I-03: the instrumentation every group's binder and spaces observe with; the no-op by default. */
+    private volatile ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation instrumentation =
+            ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation.NOOP;
 
     /**
      * Creates the facade. Typed-client factories on the classpath are picked
@@ -178,6 +181,32 @@ public final class AgentSpaces implements AutoCloseable {
     public AgentSpaces schemaRegistry(SchemaRegistry schemaRegistry) {
         this.schemaRegistry = Objects.requireNonNull(schemaRegistry, "schemaRegistry");
         return this;
+    }
+
+    /**
+     * Sets the instrumentation that observes entry writes and take processing in every group, those registered
+     * already and those registered later (srad/otel.md OT-I-03), as Embabel's platform takes its
+     * {@code AgentInstrumentation}. {@link ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation#NOOP},
+     * the default, observes nothing; the {@code agentspaces-observability} module binds a Micrometer one.
+     *
+     * @param instrumentation the instrumentation
+     * @return this facade
+     */
+    public AgentSpaces instrumentation(ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation instrumentation) {
+        this.instrumentation = Objects.requireNonNull(instrumentation, "instrumentation");
+        for (GroupContext group : groups.values()) {
+            group.binder.instrumentation(instrumentation);
+        }
+        return this;
+    }
+
+    /**
+     * The instrumentation in use.
+     *
+     * @return the instrumentation, the no-op by default
+     */
+    public ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation instrumentation() {
+        return instrumentation;
     }
 
     /**
@@ -437,6 +466,10 @@ public final class AgentSpaces implements AutoCloseable {
             SchemaRegistry shared = schemaRegistry;
             if (shared != null) {
                 this.binder.schemas(shared);
+            }
+            ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation observing = instrumentation;
+            if (observing != ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation.NOOP) {
+                this.binder.instrumentation(observing); // OT-I-03: a group registered later observes too
             }
             // @CapabilityRef fields resolve through this group's typed clients.
             this.binder.clients(type -> clientFactories.containsKey(type) ? capability(type) : null);

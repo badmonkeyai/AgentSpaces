@@ -61,7 +61,7 @@ Build success should look like:
 
 ```
 [INFO] ------------------------------------------------------------------------
-[INFO] Reactor Summary for AgentSpaces 0.6.0:
+[INFO] Reactor Summary for AgentSpaces 0.7.0:
 [INFO]
 [INFO] AgentSpaces :: Dependencies (BOM) .................. SUCCESS [  0.044 s]
 [INFO] AgentSpaces ........................................ SUCCESS [  0.044 s]

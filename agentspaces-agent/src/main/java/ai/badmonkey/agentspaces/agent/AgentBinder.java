@@ -108,6 +108,9 @@ public final class AgentBinder implements AutoCloseable {
      * default names {@code <fqcn>#v1}, as the spaces do by default.
      */
     private volatile SchemaRegistry schemas = new SimpleSchemaRegistry();
+    /** srad/otel.md OT-I-03: observes every take's processing; the no-op until a host binds an implementation. */
+    private volatile ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation instrumentation =
+            ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation.NOOP;
     /** Set by the first bind; the registry is fixed from then on. */
     private volatile boolean everBound;
     private final AdvertisementSigner signer = new AdvertisementSigner();
@@ -640,7 +643,51 @@ public final class AgentBinder implements AutoCloseable {
      */
     public AgentBinder space(String name, Space space) {
         spaces.put(Objects.requireNonNull(name), Objects.requireNonNull(space));
+        ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation current = instrumentation;
+        if (current != ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation.NOOP
+                && space instanceof ai.badmonkey.agentspaces.api.observation.InstrumentedSpace instrumented) {
+            instrumented.instrumentation(current); // OT-I-03: a space registered later observes as the binder does
+        }
         return this;
+    }
+
+    /**
+     * Sets the instrumentation that observes this binder's take processing and every registered space's writes
+     * (srad/otel.md OT-I-03). {@link ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation#NOOP}, the
+     * default, observes nothing.
+     *
+     * @param instrumentation the instrumentation
+     * @return this binder
+     */
+    public AgentBinder instrumentation(ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation instrumentation) {
+        this.instrumentation = Objects.requireNonNull(instrumentation, "instrumentation");
+        for (Space space : spaces.values()) {
+            if (space instanceof ai.badmonkey.agentspaces.api.observation.InstrumentedSpace instrumented) {
+                instrumented.instrumentation(instrumentation);
+            }
+        }
+        return this;
+    }
+
+    /**
+     * The instrumentation in use.
+     *
+     * @return the instrumentation, the no-op by default
+     */
+    public ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation instrumentation() {
+        return instrumentation;
+    }
+
+    /** The context of one take's processing (srad/otel.md §3.2); built only when something observes it. */
+    private ai.badmonkey.agentspaces.api.observation.SpaceProcessContext processContext(String spaceName, Bound handle, TakenEntry<?> took) {
+        String type;
+        try {
+            type = schemas.schemaNameOf(took.entry().getClass());
+        } catch (RuntimeException unnamed) {
+            type = took.entry().getClass().getName();
+        }
+        return new ai.badmonkey.agentspaces.api.observation.SpaceProcessContext(spaceName, group == null ? "" : group.value(),
+                handle.agentId.localName(), type, String.valueOf(took.entryId()), took.tags());
     }
 
     /**
@@ -1532,10 +1579,16 @@ public final class AgentBinder implements AutoCloseable {
                         TakeContext context = new TakeContext(taken.get(), takeLease.duration(), handle.agentId,
                                 space.name(), () -> handle.running);
                         Optional<ai.badmonkey.agentspaces.agent.spi.TakeInvoker> invoker = invokerFor(agent, method);
-                        Object result = invoker.isPresent()
-                                ? invokeThrough(invoker.get(), context, agent, method, taken.get().entry())
-                                : invokeWithin(context, agent, method, taken.get().entry());
-                        dispatch(result, space, resultSpace, resultLease, taken.get(), handle, method, label);
+                        var took = taken.get();
+                        // srad/otel.md OT-P-02: the handler and its result's write run inside one process
+                        // observation, so the result entry carries the processing's trace context
+                        instrumentation.observe(() -> processContext(space.name(), handle, took), observed -> {
+                            Object result = invoker.isPresent()
+                                    ? invokeThrough(invoker.get(), context, agent, method, took.entry())
+                                    : invokeWithin(context, agent, method, took.entry());
+                            dispatch(result, space, resultSpace, resultLease, took, handle, method, label);
+                            return null;
+                        });
                     } catch (RuntimeException | Error e) {
                         // The crash idiom: no complete, the TAKE lease lapses, and the
                         // entry reappears for another worker (spec §7.2). Errors are
@@ -2444,27 +2497,33 @@ public final class AgentBinder implements AutoCloseable {
                     // stream) obeys the same end as the binder's own renewer: the agent unbound, the hold limit, or
                     // a take that lapsed (C05)
                     java.util.function.BooleanSupplier renewable = held::renewingFromInside;
-                    Object result;
-                    try {
-                        result = invokeWithin(new TakeContext(taken.get(),
-                                takeLease.duration(), handle.agentId, spaceName, renewable),
-                                agent, method, taken.get().entry());
-                    } finally {
-                        closeQuietly(woke);
-                        closeQuietly(late);
-                        closeQuietly(renewer);
-                        heldWatch.close();
-                    }
-                    if (held.lapsed()) {
-                        // C05: the take lapsed while the handler ran (its claim is no longer this taker's, or a sleep
-                        // outlasted its lease); another member may hold the entry now, so this result is late:
-                        // nothing completed, nothing written
-                        LOG.log(System.Logger.Level.WARNING, label + ": held entry " + taken.get().entryId()
-                                + " lapsed while its handler ran (" + held.lapseCause + "); the result is late and"
-                                + " is dropped: nothing completed, nothing written");
-                        continue;
-                    }
-                    dispatch(result, space, resultSpace, resultLease, taken.get(), handle, method, label);
+                    var took = taken.get();
+                    // srad/otel.md OT-P-02: as the @SpaceTake path, one process observation around the handler and
+                    // its result's write
+                    instrumentation.observe(() -> processContext(spaceName, handle, took), observed -> {
+                        Object result;
+                        try {
+                            result = invokeWithin(new TakeContext(took,
+                                    takeLease.duration(), handle.agentId, spaceName, renewable),
+                                    agent, method, took.entry());
+                        } finally {
+                            closeQuietly(woke);
+                            closeQuietly(late);
+                            closeQuietly(renewer);
+                            heldWatch.close();
+                        }
+                        if (held.lapsed()) {
+                            // C05: the take lapsed while the handler ran (its claim is no longer this taker's, or a
+                            // sleep outlasted its lease); another member may hold the entry now, so this result is
+                            // late: nothing completed, nothing written
+                            LOG.log(System.Logger.Level.WARNING, label + ": held entry " + took.entryId()
+                                    + " lapsed while its handler ran (" + held.lapseCause + "); the result is late and"
+                                    + " is dropped: nothing completed, nothing written");
+                            return null;
+                        }
+                        dispatch(result, space, resultSpace, resultLease, took, handle, method, label);
+                        return null;
+                    });
                 } catch (RuntimeException | Error e) {
                     // The crash idiom, exactly once: no complete, the TAKE lease
                     // lapses, and the log's next committed claim reassigns the entry.

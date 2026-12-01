@@ -44,7 +44,7 @@ Add the Spring Boot starter from Maven Central, or `agentspaces-agent` for plain
 <dependency>
   <groupId>ai.badmonkey.agentspaces</groupId>
   <artifactId>agentspaces-spring-boot-starter</artifactId>
-  <version>0.6.0</version>
+  <version>0.7.0</version>
 </dependency>
 ```
 

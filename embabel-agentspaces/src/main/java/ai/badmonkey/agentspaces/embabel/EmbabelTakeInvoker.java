@@ -60,10 +60,27 @@ public final class EmbabelTakeInvoker implements TakeInvoker {
 
     private final Mode mode;
     private final Duration maxRun;
+    /** srad/otel.md OT-E-01: carries the take's process observation to the served process's thread. */
+    private volatile java.util.function.Supplier<ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation> instrumentation =
+            () -> ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation.NOOP;
 
     public EmbabelTakeInvoker(Mode mode, Duration maxRun) {
         this.mode = Objects.requireNonNull(mode, "mode");
         this.maxRun = Objects.requireNonNull(maxRun, "maxRun");
+    }
+
+    /**
+     * Sets where the instrumentation comes from (srad/otel.md OT-E-01), resolved on every take so a host can bind
+     * it after this invoker is built; the served process then runs with the take's observation in scope, and
+     * Embabel's own spans nest under it.
+     *
+     * @param instrumentation supplies the instrumentation; the no-op when it supplies null
+     * @return this invoker
+     */
+    public EmbabelTakeInvoker instrumentation(
+            java.util.function.Supplier<ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation> instrumentation) {
+        this.instrumentation = Objects.requireNonNull(instrumentation, "instrumentation");
+        return this;
     }
 
     /** Attaches the platform served tasks run on; called when Spring creates the {@code AgentPlatform} bean. */
@@ -113,7 +130,11 @@ public final class EmbabelTakeInvoker implements TakeInvoker {
         Object scoped = scopedToResult(own, method.getReturnType());
         Object process = createProcess(platform, scoped, entry);
 
-        CompletableFuture<Object> run = CompletableFuture.supplyAsync(() -> {
+        ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation observing = instrumentation.get();
+        if (observing == null) {
+            observing = ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation.NOOP;
+        }
+        CompletableFuture<Object> run = CompletableFuture.supplyAsync(observing.wrap(() -> {
             // The take context rides the thread that runs the process, so an action Embabel executes on this
             // thread finds TakeContext.current() (renewal, the agent identity of nested writes).
             TakeContext.bind(context);
@@ -124,7 +145,7 @@ public final class EmbabelTakeInvoker implements TakeInvoker {
             } finally {
                 TakeContext.unbind();
             }
-        }, runnable -> Thread.ofVirtual().name("embabel-served-" + agentName + "." + method.getName()).start(runnable));
+        }), runnable -> Thread.ofVirtual().name("embabel-served-" + agentName + "." + method.getName()).start(runnable));
 
         long renewEvery = Math.max(250, context.lease().toMillis() / 3);
         long deadline = System.nanoTime() + maxRun.toNanos();

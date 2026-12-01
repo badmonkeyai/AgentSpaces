@@ -65,9 +65,13 @@ public class EmbabelAgentSpacesAutoConfiguration {
     @ConditionalOnMissingBean
     public static EmbabelBindingPostProcessor embabelBindingPostProcessor(
             ObjectProvider<AgentSpacesProperties> properties, ObjectProvider<AgentSpaces> spaces,
-            ObjectProvider<PeerIdentity> identity) {
+            ObjectProvider<PeerIdentity> identity,
+            ObjectProvider<ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation> instrumentation) {
+        // srad/otel.md OT-E-01: the served process runs with the take's observation in scope
+        java.util.function.Supplier<ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation> observing =
+                () -> instrumentation.getIfAvailable(() -> ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation.NOOP);
         return new EmbabelBindingPostProcessor(() -> readerSettings(properties.getObject()), true)
-                .invoker(() -> takeInvoker(properties.getObject()));
+                .invoker(() -> takeInvoker(properties.getObject()).map(invoker -> invoker.instrumentation(observing)));
     }
 
     /** The take invoker {@code agentspaces.embabel.take-mode} asks for (review §7.8), or empty under {@code direct}. */

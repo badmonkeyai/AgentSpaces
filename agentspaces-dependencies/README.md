@@ -17,7 +17,7 @@ BouncyCastle (`bcprov-jdk18on`, `bcpkix-jdk18on`).
     <dependency>
       <groupId>ai.badmonkey.agentspaces</groupId>
       <artifactId>agentspaces-dependencies</artifactId>
-      <version>0.2.0</version>
+      <version>0.7.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>

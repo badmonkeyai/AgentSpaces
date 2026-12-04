@@ -116,7 +116,12 @@ public final class ConstraintGate implements AutoCloseable {
                 scope == null ? "constraints" : scope, Objects.requireNonNull(clock, "clock"), by == null ? "gate" : by, cacheKeys);
         gate.reload();
         try {
-            gate.subscriptions.add(constraints.notify(Template.of(Object.class), ev -> gate.reload(), Lease.of(SUBSCRIPTION)));
+            // Reload on the rule books alone: what reload reads is the Vocabulary and Constraint entries. The space
+            // also holds the gate's own ConstraintViolated records (24 h each), jury motions and decisions; a reload on
+            // every one of those scanned the whole space per write, so a busy book's violations grew the cost of each
+            // write with the space and a member joining replayed n entries times an n scan (rules-basics, 2026-12-03).
+            gate.subscriptions.add(constraints.notify(Template.of(Vocabulary.class), ev -> gate.reload(), Lease.of(SUBSCRIPTION)));
+            gate.subscriptions.add(constraints.notify(Template.of(Constraint.class), ev -> gate.reload(), Lease.of(SUBSCRIPTION)));
         } catch (RuntimeException e) {
             gate.warn("constraints space does not notify: " + e);
         }

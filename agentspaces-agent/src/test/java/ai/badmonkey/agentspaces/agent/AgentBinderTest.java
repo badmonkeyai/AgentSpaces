@@ -388,6 +388,31 @@ class AgentBinderTest {
         }
     }
 
+    /**
+     * srad/card-deployer.md CDP-I-01: a voter that signs with its own key votes through its view of the decisions space
+     * (a rule agent's jury on a card host); its ballot is its attested record, so the tally counts it. A capability whose
+     * voter is not its view's writer is refused at once, since every ballot it cast would be dropped as forged.
+     */
+    @Test
+    void aBallotCastThroughAnAgentsOwnViewIsCounted() throws Exception {
+        try (ReplicatedFixture fx = new ReplicatedFixture("decisions")) {
+            ai.badmonkey.agentspaces.api.spi.AgentIdentity juror = identity.subordinate("rule-r1");
+            Space view = fx.space.as(juror);
+            VoteCapability vote = new VoteCapability(view, juror.id(), identity.peerId(), InstantSource.system());
+            vote.propose("m:1", "freeze the account?", List.of("yes", "no"), 1, Lease.of(Duration.ofMinutes(5)));
+            vote.castBallot("m:1", "yes", Lease.of(Duration.ofMinutes(10)));
+            await(() -> vote.tally("m:1").getOrDefault("yes", 0) == 1, Duration.ofSeconds(5));
+            assertThat(vote.tally("m:1")).containsEntry("yes", 1);
+            assertThat(fx.space.readAllIssued(ai.badmonkey.agentspaces.api.space.Template.of(VoteCapability.Ballot.class), 10))
+                    .singleElement().satisfies(b -> {
+                        assertThat(b.issuer()).isEqualTo(juror.id());
+                        assertThat(b.attestation()).isEqualTo(Space.Attestation.AGENT_ATTESTED);
+                    });
+            assertThatThrownBy(() -> new VoteCapability(view, identity.agent("app"), identity.peerId(), InstantSource.system()))
+                    .as("the rule agent voted as the group's writer over its own view before the fix").hasMessageContaining("would vote as");
+        }
+    }
+
     /** One in-JVM node and one replicated space named {@code name}; a second fixture shares the node. */
     private final class ReplicatedFixture implements AutoCloseable {
         final ai.badmonkey.agentspaces.peering.node.PeerNode node;

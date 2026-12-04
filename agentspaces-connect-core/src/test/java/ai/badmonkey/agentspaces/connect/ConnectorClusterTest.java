@@ -144,6 +144,28 @@ class ConnectorClusterTest {
                         Map.of("id", "3", "region", "eu", "amount", "45.50")));
     }
 
+    /** srad/connector-binder.md CB-B-01: a declared connector's provider served by the unchanged runtime, through the space. */
+    @Test
+    @Timeout(60)
+    void aDeclaredConnectorIsServedByTheUnchangedRuntime() throws Exception {
+        Wired ledgerPeer = newPeer("ledger-conn", 11);
+        Wired agent = newPeer("ledger-agent", 12, "ledger-conn");
+        tickAll(4);
+        connector = new ConnectorRuntime(ledgerPeer.data(), ledgerPeer.discovery(), ledgerPeer.identity(), "ledger-connector",
+                ConnectorBinder.bind(new ConnectorBinderTest.LedgerConnector()), groupId, clock, Duration.ofMinutes(1));
+        connector.start();
+        tickAll(2);
+        DataQueryClient client = new DataQueryClient(agent.data(), "analyst");
+        Optional<DataQueryClient.Fetched> anas = client.fetch("finance.accounts.by_owner", Map.of("owner", "ana"), Duration.ofSeconds(10));
+        assertThat(anas).isPresent();
+        assertThat(anas.get().result().error()).isNull();
+        assertThat(anas.get().result().servedBy()).isEqualTo("ledger-connector");
+        assertThat(anas.get().result().rows()).extracting(r -> r.get("id")).containsExactly("a-1", "a-2");
+        Optional<DataQueryClient.Fetched> refused = client.fetch("finance.accounts.by_owner", Map.of(), Duration.ofSeconds(10));
+        assertThat(refused).isPresent();
+        assertThat(refused.get().result().error()).isEqualTo("the asset finance.accounts.by_owner needs the parameter owner (it takes owner, status)");
+    }
+
     @Test
     @Timeout(60)
     void twoConnectorsOnOneDataSpaceAnswerOnlyTheirOwnAssets() throws Exception {

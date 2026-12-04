@@ -283,8 +283,20 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
     // ---- the change signal a waiting take or read sleeps on (IDLE-WORK 5a(a))
     /** Bumped with every change a waiting take or read could act on. Written under {@link #lock}; read anywhere. */
     private volatile long signals;
-    /** Threads waiting on {@link #lock} for a change; a change notifies only when there are any. Under {@link #lock}. */
-    private int waiters;
+    /**
+     * What a waiting take or read waits on, outside {@link #lock}: {@link #signal()} runs it after it bumps
+     * {@link #signals}. On a real-time source its waiters park, so a virtual thread never holds its carrier in
+     * {@code Object.wait}: forty connector loops waiting on one shared replica pinned every carrier of a card host and
+     * starved its other virtual threads (srad/card-deployer.md, the measurement hang of 2026-12-02).
+     */
+    private final ai.badmonkey.agentspaces.common.time.ChangeSignal changes;
+    /**
+     * The change signal of each entry type a take or read waits for (srad/card-deployer.md, 2026-12-02: forty connector
+     * loops on one shared replica all woke, and re-scanned under the lock, on every change of any type). A change to
+     * an entry of a known type wakes that type's waiters; a change whose types are not known (a sweep, an arrival, a
+     * claim before its entry) wakes every waiter, so no change a waiter could act on is missed.
+     */
+    private final Map<String, ai.badmonkey.agentspaces.common.time.ChangeSignal> typeSignals = new java.util.concurrent.ConcurrentHashMap<>();
     /**
      * The one take-wait rule (srad/agentspaces-event-loop.md EL-W-07, {@link ai.badmonkey.agentspaces.common.time.Waits}):
      * a waiting take or read waits for this space's change signal or the next time the expiry index says a claim or a
@@ -740,6 +752,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         this.clock = builder.clock;
         this.handClock = ai.badmonkey.agentspaces.common.time.Waits.movedByHand(clock);
         this.waits = ai.badmonkey.agentspaces.common.time.Waits.base(clock);
+        this.changes = new ai.badmonkey.agentspaces.common.time.ChangeSignal(waits);
         this.localTime = ai.badmonkey.agentspaces.common.time.TimeSources.of(clock);
         this.codec = CborCodec.defaultCodec();
         this.schemas = builder.schemas;
@@ -2295,6 +2308,10 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         /** An AUTHORIZER rule's answers by agent and scope, asked before the lock; null under any other rule. */
         final Map<String, Boolean> admitted;
         boolean changed;
+        /** The entry types the batch changed, when every change named its type ({@link #untyped} false). */
+        final Set<String> types = new java.util.HashSet<>();
+        /** Whether a change of the batch named no type, so its end wakes every waiter. */
+        boolean untyped;
 
         Batch(Map<String, Boolean> admitted) {
             this.admitted = admitted;
@@ -2594,7 +2611,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
 
     @Override
     public <T> Optional<T> read(Template<T> template, Duration timeout) {
-        return awaiting(timeout, () -> read(template));
+        return awaiting(timeout, template, () -> read(template));
     }
 
     @Override
@@ -2697,7 +2714,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         observeLease(takeLease.duration().toMillis());
         // Between attempts the take waits for a change that could let it succeed, not a 20 ms poll that scanned the
         // space fifty times a second for as long as it waited (IDLE-WORK 5a(a)).
-        return awaiting(timeout, () -> tryTakeOnce(actor, template, takeLease));
+        return awaiting(timeout, template, () -> tryTakeOnce(actor, template, takeLease));
     }
 
     @Override
@@ -5819,7 +5836,11 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
                     batch = null;
                     if (running.changed) {
                         generation++; // once for the whole delta
-                        signal();
+                        if (running.untyped) {
+                            signal();
+                        } else {
+                            signal(running.types);
+                        }
                     }
                     lastBatchLockedNanos = System.nanoTime() - lockedFrom;
                 }
@@ -6880,7 +6901,12 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
      */
     private void bump(EntryId entryId) {
         reindex(entryId, nowMillis());
-        bump();
+        bumpType(typeOf(entryId));
+    }
+
+    /** The type of an entry this replica holds, or null when it holds no record of it (a claim before its entry). */
+    private String typeOf(EntryId entryId) {
+        return crdt.state(entryId).map(EntryState::record).map(EntryRecord::type).orElse(null);
     }
 
     /**
@@ -6889,20 +6915,50 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
      * digest cache can see a delta half applied, and nobody waiting can run before the lock is released anyway.
      */
     private void bump() {
+        bumpType(null);
+    }
+
+    /** As {@link #bump()}, for a change to entries of one type ({@code null}: of any type). Callers hold {@link #lock}. */
+    private void bumpType(String type) {
         Batch running = batch;
         if (running != null && running.owner == Thread.currentThread()) {
             running.changed = true;
+            if (type == null) {
+                running.untyped = true;
+            } else {
+                running.types.add(type);
+            }
             return;
         }
         generation++;
-        signal();
+        if (type == null) {
+            signal();
+        } else {
+            signal(Set.of(type));
+        }
     }
 
     /** Wakes the takes and reads waiting for a change. Callers hold {@link #lock}. */
     private void signal() {
+        signal(null);
+    }
+
+    /**
+     * Wakes the waiters of the changed types ({@code null}: of every type) and every waiter of no type, and runs the
+     * change listeners. Callers hold {@link #lock}.
+     */
+    private void signal(Set<String> types) {
         signals++;
-        if (waiters > 0) {
-            lock.notifyAll();
+        changes.run();   // after the bump: a waiter that read the old count either sees the bump or is woken
+        if (types == null) {
+            typeSignals.values().forEach(ai.badmonkey.agentspaces.common.time.ChangeSignal::run);
+        } else {
+            for (String type : types) {
+                ai.badmonkey.agentspaces.common.time.ChangeSignal typed = typeSignals.get(type);
+                if (typed != null) {
+                    typed.run();
+                }
+            }
         }
         for (Runnable listener : changeListeners) {
             try {
@@ -6940,18 +6996,10 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
     public void awaitChange(long seen, Duration max) throws InterruptedException {
         Objects.requireNonNull(max, "max");
         long deadline = ai.badmonkey.agentspaces.common.time.Waits.deadline(waits, max); // one base (EL-C-10)
-        synchronized (lock) {
-            while (signals == seen) {
-                waiters++;
-                boolean early;
-                try {
-                    early = waits.waitOn(lock, deadline);
-                } finally {
-                    waiters--;
-                }
-                if (!early) {
-                    return;
-                }
+        while (true) {
+            long changed = changes.seen();   // before the check: a change after it wakes the wait below
+            if (signals != seen || !changes.await(changed, deadline)) {
+                return;
             }
         }
     }
@@ -7493,7 +7541,8 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
      * ends when a claim lapses by the clock (the expiry index knows when) and after {@link #lookSliceNanos} at
      * most, for what does not signal.
      */
-    private <V> Optional<V> awaiting(Duration timeout, java.util.function.Supplier<Optional<V>> poll) {
+    private <V> Optional<V> awaiting(Duration timeout, Template<?> template, java.util.function.Supplier<Optional<V>> poll) {
+        String type = null;   // the template's entry type, read once the first poll has registered its schema
         // The deadline and every wait on one base, the space's time source (EL-C-10, EL-W-01).
         long deadline = ai.badmonkey.agentspaces.common.time.Waits.deadline(waits, timeout);
         while (true) {
@@ -7509,7 +7558,10 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             if (result.isPresent() || waits.monoNanos() - deadline >= 0 || Thread.currentThread().isInterrupted()) {
                 return result;
             }
-            awaitSignal(seen, deadline);
+            if (type == null) {
+                type = candidateType(template);
+            }
+            awaitSignal(seen, deadline, type);
         }
     }
 
@@ -7520,9 +7572,14 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
      * kept status. The deadline and the wait are on one base, the space's time source (EL-C-10); the expiry index's
      * next due is wall time, converted to a span at the moment of the wait.
      */
-    private void awaitSignal(long seen, long deadlineNanos) {
+    private void awaitSignal(long seen, long deadlineNanos, String type) {
+        // a waiter of one entry type sleeps through changes to the others; one of no type wakes on every change
+        ai.badmonkey.agentspaces.common.time.ChangeSignal signal = type == null ? changes
+                : typeSignals.computeIfAbsent(type, t -> new ai.badmonkey.agentspaces.common.time.ChangeSignal(waits));
         boolean interrupted = Thread.interrupted();
         try {
+            long changed = signal.seen();   // before the check: a change of this type after it wakes the wait below
+            long wakeAt;
             synchronized (lock) {
                 if (signals != seen) {
                     return;
@@ -7537,13 +7594,11 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
                 if (untilDueMillis > 0 && untilDueMillis < until / 1_000_000L) {
                     until = untilDueMillis * 1_000_000L; // a claim lapsing by the clock makes its entry takeable unsignalled
                 }
-                waiters++;
-                try {
-                    waits.waitOn(lock, now + until);
-                } finally {
-                    waiters--;
-                }
+                wakeAt = now + until;
             }
+            // the wait is outside the space's lock, on the change signal: it parks on a real-time source (never pins a
+            // carrier), and no waiter holds the lock every reader and writer of the replica needs
+            signal.await(changed, wakeAt);
         } catch (InterruptedException e) {
             interrupted = true;
         } finally {
@@ -7742,6 +7797,9 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         @Override
         public void close() {
             closed = true;
+            // Leave the list now (srad/card-deployer.md CDP-F-20): the prune in fire() runs only at this space's next
+            // event, so on a quiet space a closed subscription kept its listener, and all it held, reachable.
+            subscriptions.remove(this);
         }
     }
 }

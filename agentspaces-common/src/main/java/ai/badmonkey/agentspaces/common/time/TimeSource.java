@@ -132,6 +132,19 @@ public interface TimeSource extends InstantSource {
     boolean virtual();
 
     /**
+     * Whether a wait on this source passes in real time, so a waiter may park ({@code java.util.concurrent}) instead
+     * of waiting on a monitor through {@link #waitOn} (srad/card-deployer.md, the measurement hang of 2026-12-02: a
+     * virtual thread in {@code Object.wait} can pin its carrier, and enough pinned waits starve every other virtual
+     * thread; a parked one always unmounts). False for a source whose waits a test's advance releases, which tracks
+     * its waiters through {@link #waitOn}; a source that delegates its waits to a base answers as its base.
+     *
+     * @return whether waits pass in real time; by default, when the source is not virtual
+     */
+    default boolean realTimeWaits() {
+        return !virtual();
+    }
+
+    /**
      * Registers a listener told when wall time moved against monotonic time by more than
      * {@link #WALL_STEP_THRESHOLD} between two of this source's checks (TS-6, srad/agentspaces-event-loop.md §3.1,
      * EL-C-12): an NTP step either way, or a suspend, which the monotonic clock does not count. The listener runs once

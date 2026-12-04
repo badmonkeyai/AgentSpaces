@@ -27,10 +27,14 @@ import ai.badmonkey.agentspaces.identity.PeerIdentity;
 import ai.badmonkey.agentspaces.space.local.LocalSpace;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.InstantSource;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -432,6 +436,44 @@ class ConstraintGateTest {
             }
         } finally {
             nodes.forEach(ai.badmonkey.agentspaces.peering.node.PeerNode::close);
+        }
+    }
+
+    /**
+     * The gate reloads on its rule books alone (rules-basics, 2026-12-03): its own violations, written into the same
+     * space for a day each, must not each start a reload, since a reload scans the space; a new version still does.
+     */
+    @Test
+    void violationsInTheConstraintsSpaceDoNotReloadTheGateButANewVersionDoes() {
+        Space local = space("constraints");
+        AtomicInteger bookReads = new AtomicInteger();
+        Space constraints = (Space) Proxy.newProxyInstance(Space.class.getClassLoader(), new Class<?>[] {Space.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("readAllEntries") && args != null && args[0] instanceof Template<?> t
+                            && t.type() == Vocabulary.class) {
+                        bookReads.incrementAndGet(); // one per reload: it reads the vocabularies first
+                    }
+                    try {
+                        return method.invoke(local, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        publish(constraints, precedence());
+        try (ConstraintGate gate = ConstraintGate.attach(constraints, null, "constraints", InstantSource.system(), "gate")) {
+            int afterAttach = bookReads.get();
+            assertThat(afterAttach).as("attach loads once").isEqualTo(1);
+
+            for (int i = 0; i < 200; i++) {
+                ConstraintViolated v = new ConstraintViolated(ConstraintViolated.VERSION, "rb-claims", 1, "k1", "c-" + i,
+                        Instant.now(), "gate", ConstraintViolated.RESULT);
+                constraints.write(v, Lease.of(ConstraintGate.VIOLATION_LEASE), Map.of());
+            }
+            assertThat(bookReads.get()).as("200 violations start no reload").isEqualTo(afterAttach);
+
+            Vocabulary v2 = new Vocabulary(1, "rb-claims", 2, "h2", Map.of("big", "exists(PaymentOrder where amount > 50000)"));
+            constraints.write(v2, Lease.of(Duration.ofDays(1)), v2.tags());
+            assertThat(bookReads.get()).as("a new version reloads").isGreaterThan(afterAttach);
         }
     }
 }

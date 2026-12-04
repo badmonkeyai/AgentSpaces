@@ -117,6 +117,11 @@ public final class LocalSpace implements Space, AutoCloseable,
     private final Object lock = new Object();
     /** Moves on every change this space signals its waiters with (srad/agentspaces-event-loop.md DW-2). */
     private final java.util.concurrent.atomic.AtomicLong changes = new java.util.concurrent.atomic.AtomicLong();
+    /**
+     * What a waiting take, read or {@link #awaitChange} waits on, outside {@link #lock}: it parks on a real-time clock,
+     * so a virtual thread never holds its carrier in {@code Object.wait} (srad/card-deployer.md, 2026-12-02).
+     */
+    private final ai.badmonkey.agentspaces.common.time.ChangeSignal waitSignal;
     /** Told after each change; each only wakes (a registration's wake or a flag). */
     private final java.util.List<Runnable> changeListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final Map<EntryId, Stored> entries = new HashMap<>();
@@ -135,6 +140,7 @@ public final class LocalSpace implements Space, AutoCloseable,
         this.id = SpaceId.local(builder.name);
         this.issuer = builder.issuer;
         this.clock = builder.clock;
+        this.waitSignal = new ai.badmonkey.agentspaces.common.time.ChangeSignal(ai.badmonkey.agentspaces.common.time.Waits.base(builder.clock));
         this.localTime = ai.badmonkey.agentspaces.common.time.TimeSources.of(builder.clock);
         this.hlc = new HybridLogicalClock(builder.clock, builder.issuer.encoded());
         this.codec = CborCodec.defaultCodec();
@@ -595,6 +601,7 @@ public final class LocalSpace implements Space, AutoCloseable,
         ai.badmonkey.agentspaces.common.time.TimeSource waits = ai.badmonkey.agentspaces.common.time.Waits.base(clock);
         long deadline = ai.badmonkey.agentspaces.common.time.Waits.deadline(waits, timeout);
         while (true) {
+            long seen = waitSignal.seen();   // before the look: a change after it wakes the wait below
             Optional<V> result = poll.get();
             if (result.isPresent()) {
                 return result;
@@ -603,13 +610,11 @@ public final class LocalSpace implements Space, AutoCloseable,
             if (deadline - now <= 0 || closed) {
                 return Optional.empty();
             }
-            synchronized (lock) {
-                try {
-                    waits.waitOn(lock, Math.min(deadline, now + AWAIT_LOOK_MILLIS * 1_000_000L));
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return Optional.empty();
-                }
+            try {
+                waitSignal.await(seen, Math.min(deadline, now + AWAIT_LOOK_MILLIS * 1_000_000L));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return Optional.empty();
             }
         }
     }
@@ -623,7 +628,7 @@ public final class LocalSpace implements Space, AutoCloseable,
      */
     private void signalChangeLocked() {
         changes.incrementAndGet();
-        lock.notifyAll();
+        waitSignal.run();   // after the bump: a waiter that read the old count either sees the bump or is woken
         for (Runnable listener : changeListeners) {
             try {
                 listener.run();
@@ -642,10 +647,12 @@ public final class LocalSpace implements Space, AutoCloseable,
     public void awaitChange(long seen, Duration max) throws InterruptedException {
         ai.badmonkey.agentspaces.common.time.TimeSource waits = ai.badmonkey.agentspaces.common.time.Waits.base(clock);
         long deadline = ai.badmonkey.agentspaces.common.time.Waits.deadline(waits, max);
-        synchronized (lock) {
-            while (changes.get() == seen && !closed && deadline - waits.monoNanos() > 0) {
-                waits.waitOn(lock, deadline);
+        while (changes.get() == seen && !closed && deadline - waits.monoNanos() > 0) {
+            long signalled = waitSignal.seen();
+            if (changes.get() != seen || closed) {
+                return;
             }
+            waitSignal.await(signalled, deadline);
         }
     }
 

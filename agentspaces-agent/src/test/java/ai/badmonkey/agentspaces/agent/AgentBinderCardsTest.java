@@ -130,6 +130,40 @@ class AgentBinderCardsTest {
     }
 
     /**
+     * A closed binding is no longer re-published (srad/card-deployer.md CDP-F-21): close() leaves the binder's list,
+     * so its card lapses at its TTL as an unbound one does, instead of being refreshed for as long as the binder runs.
+     */
+    @Test
+    void aClosedBindingIsNoLongerRefreshed() {
+        AgentBinder.Bound bound = binder.bind(new Researcher());
+        Instant issued = discovery.find(AgentCard.class, c -> true).get(0).issued();
+        bound.close();
+
+        clock.advance(Duration.ofMinutes(1));
+        binder.refreshCards();
+
+        assertThat(discovery.find(AgentCard.class, c -> true)).singleElement()
+                .satisfies(c -> assertThat(c.issued()).as("the closed binding's card was re-published").isEqualTo(issued));
+    }
+
+    /** The same for an adopted card (the prompted agent's and the rule agent's cards are adopted). */
+    @Test
+    void aClosedAdoptedCardIsNoLongerRefreshed() {
+        AgentCard adopted = binder.bind(new Researcher()).card();
+        binder.unbind(adopted.agent());
+        clock.advance(Duration.ofSeconds(1));
+        AgentBinder.Bound handle = binder.adopt(adopted);
+        Instant issued = discovery.find(AgentCard.class, c -> true).get(0).issued();
+        handle.close();
+
+        clock.advance(Duration.ofMinutes(1));
+        binder.refreshCards();
+
+        assertThat(discovery.find(AgentCard.class, c -> true)).singleElement()
+                .satisfies(c -> assertThat(c.issued()).as("the closed adopted card was re-published").isEqualTo(issued));
+    }
+
+    /**
      * The same-millisecond audit (srad/agentspaces-event-loop.md §10.16): a card issued again in the millisecond of the
      * last one, or less than a millisecond after it, is issued a millisecond later, so every cache takes it; the gossip
      * item is named by the issue millisecond, and a cache keeps the card it holds on an equal instant.

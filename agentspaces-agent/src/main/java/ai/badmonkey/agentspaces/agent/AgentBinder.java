@@ -260,6 +260,8 @@ public final class AgentBinder implements AutoCloseable {
      * its own, and then the spaces it is handed are per-agent views.
      */
     private volatile java.util.function.Function<String, ai.badmonkey.agentspaces.api.spi.AgentIdentity> identities;
+    /** The identities {@link #agentIdentity(String)} made, by local name, until the agent is unbound. */
+    private final Map<String, ai.badmonkey.agentspaces.api.spi.AgentIdentity> named = new ConcurrentHashMap<>();
 
     /**
      * Creates a binder.
@@ -1236,6 +1238,75 @@ public final class AgentBinder implements AutoCloseable {
      * @param card the card to publish and keep fresh
      * @return a handle; closing it stops refreshing the card
      */
+    /**
+     * The signing identity of an agent of this binder that is not bound from an annotated class (a card a runtime
+     * builds itself and {@link #adopt(AgentCard, ai.badmonkey.agentspaces.api.spi.AgentIdentity) adopts}): made by the
+     * binder's identity factory, as {@link #bind} makes a bound agent's, so with subordinate agent keys
+     * ({@code agentspaces.identity.agent-keys=subordinate}) the agent signs with a peer-certified key of its own, and
+     * with peer keys (the default) it is the peer-signed identity of today. One identity per name until
+     * {@link #forgetIdentity(AgentId)}, so the agent signs with one key throughout, across the unbind and adopt that
+     * replace its card when its configuration changes.
+     *
+     * @param localName the agent's local name
+     * @return the identity
+     */
+    public ai.badmonkey.agentspaces.api.spi.AgentIdentity agentIdentity(String localName) {
+        Objects.requireNonNull(localName, "localName");
+        return named.computeIfAbsent(localName, name -> {
+            ai.badmonkey.agentspaces.api.spi.AgentIdentity made = identities.apply(name);
+            if (!made.id().equals(identity.agent(name))) {
+                throw new IllegalStateException("identity factory returned " + made.id().encoded()
+                        + " for agent '" + name + "' of peer " + identity.peerId().display());
+            }
+            return made;
+        });
+    }
+
+    /**
+     * Adopts a card built elsewhere under the agent's own identity (srad/card-deployer.md CDP-I-01): as
+     * {@link #adopt(AgentCard)}, and when the identity has a key of its own the card carries that key and the
+     * certificate covering its issue time, renewed at every refresh as a bound agent's card is. A peer-signed identity
+     * publishes the card as {@link #adopt(AgentCard)} does.
+     *
+     * @param card the card to publish and keep fresh
+     * @param as   the agent's identity, usually {@link #agentIdentity(String)} of the card's agent
+     * @return a handle; closing it stops refreshing the card
+     * @throws IllegalArgumentException when the identity is not the card's agent
+     */
+    public Bound adopt(AgentCard card, ai.badmonkey.agentspaces.api.spi.AgentIdentity as) {
+        Objects.requireNonNull(card, "card");
+        Objects.requireNonNull(as, "as");
+        if (!as.id().equals(card.agent())) {
+            throw new IllegalArgumentException("the identity of " + as.id().encoded() + " cannot adopt the card of "
+                    + card.agent().encoded());
+        }
+        Bound handle = new Bound(as);
+        java.time.Instant issuedAt = cardIssues.next(card.id(), clock.instant());
+        handle.card = as.isSubordinate()
+                ? new AgentCard(card.id(), card.issuer(), card.group(), issuedAt, card.ttl(), card.agent(), card.description(),
+                        card.goals(), card.consumes(), card.produces(), card.costHints(), card.spaceBindings(), as.publicKey(),
+                        card.actions(), as.certificateCovering(issuedAt).orElse(null), card.ui(), null, card.threads())
+                : card;
+        if (!as.isSubordinate()) {
+            cardIssues.issued(card.id(), card.issued()); // a refresh is later than the adopted card
+        }
+        publishCard(handle);
+        bound.add(handle);
+        return handle;
+    }
+
+    /**
+     * Forgets the identity {@link #agentIdentity(String)} made for an agent, when the agent leaves for good (undeployed
+     * or retired, srad/card-deployer.md CDP-I-08): a later agent of that name signs with a fresh key, never the old one.
+     *
+     * @param agent the agent
+     * @return the identity forgotten, so its key can be revoked (CDP-I-08); empty when none was made
+     */
+    public Optional<ai.badmonkey.agentspaces.api.spi.AgentIdentity> forgetIdentity(AgentId agent) {
+        Objects.requireNonNull(agent, "agent");
+        return agent.peer().equals(identity.peerId()) ? Optional.ofNullable(named.remove(agent.localName())) : Optional.empty();
+    }
+
     public Bound adopt(AgentCard card) {
         Objects.requireNonNull(card, "card");
         Bound handle = new Bound(identity.agentIdentity(card.agent().localName()));
@@ -1287,7 +1358,10 @@ public final class AgentBinder implements AutoCloseable {
                 // the identity's current certificate, renewed above when due
                 current.agentPublicKey() == null ? null
                         : handle.identity.certificateCovering(issuedAt).orElse(null),
-                current.ui());
+                // the full card's ui and threads kept (a refresh through the short constructor dropped the threads,
+                // so a prompted agent's conversations left its card at the first refresh, found 2026-12-03); the spill
+                // reference is the publisher's to make again
+                current.ui(), null, current.threads());
         publishCard(handle);
     }
 
@@ -1377,6 +1451,10 @@ public final class AgentBinder implements AutoCloseable {
         @Override
         public void close() {
             running = false;
+            // Leave the binder's list (srad/card-deployer.md CDP-F-21): refreshCards() re-publishes every listed card,
+            // so a closed binding kept its card advertised for the binder's life; now it lapses at its TTL as an
+            // unbound one does.
+            bound.remove(this);
             threads.forEach(Thread::interrupt);
             subscriptions.forEach(Subscription::close);
             for (AutoCloseable closeable : closeables) {

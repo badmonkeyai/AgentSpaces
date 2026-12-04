@@ -16,6 +16,9 @@
 package ai.badmonkey.agentspaces.common.time;
 
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * A change counter a waiter can wait on through a time source (srad/agentspaces-event-loop.md EL-W-03): what turns a
@@ -23,27 +26,49 @@ import java.util.Objects;
  * {@link Runnable}, so it registers directly as a listener, such as a space's {@code onChangeSignal}); the waiter reads
  * {@link #seen()} before it looks and {@link #await} after, so a change between the look and the wait is never lost.
  *
- * <p>{@link #run()} takes only this object's own monitor, briefly, and calls nothing else, so it may be called while
- * the caller holds another lock (a space signals under its own); a waiter never calls out while it holds this monitor.
+ * <p>On a source whose waits pass in real time ({@link TimeSource#realTimeWaits()}) a waiter parks on a
+ * {@link Condition}, which always unmounts a virtual thread; an {@code Object.wait} could pin its carrier, and enough
+ * pinned waiters starved every other virtual thread of a card host (srad/card-deployer.md, 2026-12-02). On a virtual
+ * source a waiter waits on this object's monitor through {@link TimeSource#waitOn}, which the test's advance releases.
+ *
+ * <p>{@link #run()} takes only this object's own lock, briefly, and calls nothing else, so it may be called while
+ * the caller holds another lock (a space signals under its own); a waiter never calls out while it holds this lock.
  */
 public final class ChangeSignal implements Runnable {
 
     private final TimeSource time;
-    /** Guarded by this. */
-    private long count;
+    /** The real-time path's lock and condition; null on a virtual source, whose waiters use this object's monitor. */
+    private final ReentrantLock parking;
+    private final Condition changed;
+    /** Written under the path's lock; read anywhere. */
+    private volatile long count;
 
     /**
      * @param time the source waits are reckoned and parked on
      */
     public ChangeSignal(TimeSource time) {
         this.time = Objects.requireNonNull(time, "time");
+        this.parking = time.realTimeWaits() ? new ReentrantLock() : null;
+        this.changed = parking == null ? null : parking.newCondition();
     }
 
     /** Signals a change: every waiter wakes and looks again. */
     @Override
-    public synchronized void run() {
-        count++;
-        notifyAll();
+    public void run() {
+        if (parking != null) {
+            parking.lock();
+            try {
+                count++;
+                changed.signalAll();
+            } finally {
+                parking.unlock();
+            }
+            return;
+        }
+        synchronized (this) {
+            count++;
+            notifyAll();
+        }
     }
 
     /**
@@ -51,7 +76,7 @@ public final class ChangeSignal implements Runnable {
      *
      * @return the count
      */
-    public synchronized long seen() {
+    public long seen() {
         return count;
     }
 
@@ -63,13 +88,39 @@ public final class ChangeSignal implements Runnable {
      * @return true when a change came, false when the deadline passed first
      * @throws InterruptedException when interrupted
      */
-    public synchronized boolean await(long seen, long monoDeadlineNanos) throws InterruptedException {
-        while (count == seen) {
-            if (!time.waitOn(this, monoDeadlineNanos) && count == seen) {
-                return false;
+    public boolean await(long seen, long monoDeadlineNanos) throws InterruptedException {
+        if (parking != null) {
+            parking.lock();
+            try {
+                while (count == seen) {
+                    long left = monoDeadlineNanos - time.monoNanos();
+                    if (left <= 0) {
+                        return false;
+                    }
+                    changed.await(left, TimeUnit.NANOSECONDS);
+                }
+                return true;
+            } finally {
+                parking.unlock();
             }
         }
-        return true;
+        synchronized (this) {
+            while (count == seen) {
+                if (!time.waitOn(this, monoDeadlineNanos) && count == seen) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    /**
+     * Whether this signal's waiters park (a real-time source) rather than wait on a monitor.
+     *
+     * @return whether waits park
+     */
+    public boolean parks() {
+        return parking != null;
     }
 
     /**

@@ -1158,6 +1158,55 @@ public class AgentSpacesProperties {
         return watchdog;
     }
 
+    private Connectors connectors = new Connectors();
+
+    /** Declared connectors ({@code agentspaces.connectors.*}, srad/connector-binder.md §3.4). */
+    public Connectors getConnectors() {
+        return connectors;
+    }
+
+    public void setConnectors(Connectors connectors) {
+        this.connectors = connectors;
+    }
+
+    /**
+     * Declared connectors ({@code agentspaces.connectors.*}, srad/connector-binder.md CB-S-01): with {@code bind=true}
+     * every {@code @AssetSource} bean is bound and served in its group. Off by default (CB-S-02): a host that builds its
+     * own connector runtimes must not get a second one.
+     */
+    public static class Connectors {
+        /** Whether {@code @AssetSource} beans are bound and served. */
+        private boolean bind;
+        /** How often each connector publishes its cards again, and the result lease when a card names no freshness. */
+        private java.time.Duration refresh = java.time.Duration.ofMinutes(1);
+        /** The data space queries and results flow through; opened by the first connector when the group does not configure it. */
+        private String dataSpace = "data";
+
+        public boolean isBind() {
+            return bind;
+        }
+
+        public void setBind(boolean bind) {
+            this.bind = bind;
+        }
+
+        public java.time.Duration getRefresh() {
+            return refresh;
+        }
+
+        public void setRefresh(java.time.Duration refresh) {
+            this.refresh = refresh;
+        }
+
+        public String getDataSpace() {
+            return dataSpace;
+        }
+
+        public void setDataSpace(String dataSpace) {
+            this.dataSpace = dataSpace;
+        }
+    }
+
     private Ttl ttl = new Ttl();
 
     public Ttl getTtl() {

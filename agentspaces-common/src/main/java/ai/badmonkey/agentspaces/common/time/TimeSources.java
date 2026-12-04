@@ -173,6 +173,11 @@ public final class TimeSources {
             }
 
             @Override
+            public boolean realTimeWaits() {
+                return base.realTimeWaits();
+            }
+
+            @Override
             public AutoCloseable onWallStep(java.util.function.Consumer<Duration> step) {
                 return base.onWallStep(step);
             }
@@ -302,6 +307,12 @@ public final class TimeSources {
         @Override
         public boolean virtual() {
             return false;
+        }
+
+        /** Its waits are its base's ({@link #waitOn} delegates), so they pass as the base's do. */
+        @Override
+        public boolean realTimeWaits() {
+            return base.realTimeWaits();
         }
     }
 

@@ -1,3 +1,4 @@
 ai.badmonkey.agentspaces.spring.AgentSpacesAutoConfiguration
 ai.badmonkey.agentspaces.spring.AgentSpacesConsoleAutoConfiguration
 ai.badmonkey.agentspaces.spring.AgentSpacesA2aAutoConfiguration
+ai.badmonkey.agentspaces.spring.AgentSpacesConnectorsAutoConfiguration

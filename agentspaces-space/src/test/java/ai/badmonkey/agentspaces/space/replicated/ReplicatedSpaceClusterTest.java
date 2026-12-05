@@ -1050,6 +1050,117 @@ class ReplicatedSpaceClusterTest {
                 .isEmpty();
     }
 
+    // ------------------------------------------------ srad/provisional-take.md: TakeMode.PROVISIONAL
+
+    private static final Duration WINDOW = Duration.ofSeconds(2);   // long enough for the heal and the gossip below
+
+    private static ai.badmonkey.agentspaces.api.space.Settlement settled(TakenEntry<?> taken) throws Exception {
+        return taken.settlement().toCompletableFuture().get(20, java.util.concurrent.TimeUnit.SECONDS);
+    }
+
+    /** PT-C-02, PT-C-04: two provisional takes of one entry across a partition, both acting at once; one wins, and the loser's result is withdrawn everywhere. */
+    @Test
+    void provisionalTakesAcrossAPartitionSettleToOneWinnerAndTheLosersResultIsWithdrawn() throws Exception {
+        Peer a = newPeer("a", 1, WINDOW);
+        Peer b = newPeer("b", 2, WINDOW, "a");
+        Peer c = newPeer("c", 3, WINDOW, "a");
+        tickAll(4);
+        a.space().write(new TaskEntry("contested", 1), MINUTES_30);
+        assertThat(c.space().read(Template.of(TaskEntry.class))).isPresent();
+        network.partition("b", "c");
+        network.partition("a", "c");
+
+        long t0 = System.nanoTime();
+        TakenEntry<TaskEntry> byB = b.space().take(Template.of(TaskEntry.class), MINUTES_10, Duration.ZERO,
+                ai.badmonkey.agentspaces.api.space.TakeMode.PROVISIONAL).orElseThrow();
+        TakenEntry<TaskEntry> byC = c.space().take(Template.of(TaskEntry.class), MINUTES_10, Duration.ZERO,
+                ai.badmonkey.agentspaces.api.space.TakeMode.PROVISIONAL).orElseThrow();
+        assertThat(Duration.ofNanos(System.nanoTime() - t0)).as("neither waited its window").isLessThan(WINDOW);
+        assertThat(byB.provisional()).isTrue();
+        assertThat(byB.settlement().toCompletableFuture()).isNotDone();
+        b.space().complete(byB, new BigResult("from-b"), MINUTES_10);
+        c.space().complete(byC, new BigResult("from-c"), MINUTES_10);
+        assertThat(b.space().readAllEntries(Template.of(BigResult.class), 10)).singleElement()
+                .satisfies(e -> assertThat(e.tags()).containsEntry(ReplicatedSpace.PROVISIONAL_TAG, "provisional"));
+
+        network.heal();
+        tickAll(6);   // the claims meet; the lattice keeps one
+        ai.badmonkey.agentspaces.api.space.Settlement sb = settled(byB);
+        ai.badmonkey.agentspaces.api.space.Settlement sc = settled(byC);
+        assertThat(List.of(sb, sc)).as("one winner").containsExactlyInAnyOrder(ai.badmonkey.agentspaces.api.space.Settlement.WON,
+                ai.badmonkey.agentspaces.api.space.Settlement.LOST);
+        Peer loser = sb == ai.badmonkey.agentspaces.api.space.Settlement.LOST ? b : c;
+        String winning = sb == ai.badmonkey.agentspaces.api.space.Settlement.WON ? "from-b" : "from-c";
+        assertThat(loser.space().provisionalLost()).isEqualTo(1);
+        assertThat(loser.space().provisionalRetractions()).isEqualTo(1);
+        tickAll(6);   // the withdrawal reaches everyone
+        for (Peer p : List.of(a, b, c)) {
+            assertThat(p.space().readAll(Template.of(BigResult.class), 10)).as("only the winner's result, everywhere")
+                    .containsExactly(new BigResult(winning));
+        }
+    }
+
+    /** PT-C-04: a provisional take that has lost cannot complete; its work is void. */
+    @Test
+    void aProvisionalTakeThatLostCannotComplete() throws Exception {
+        Peer a = newPeer("a", 1, WINDOW);
+        Peer b = newPeer("b", 2, WINDOW, "a");
+        Peer c = newPeer("c", 3, WINDOW, "a");
+        tickAll(4);
+        a.space().write(new TaskEntry("contested", 1), MINUTES_30);
+        assertThat(c.space().read(Template.of(TaskEntry.class))).isPresent();
+        network.partition("b", "c");
+        network.partition("a", "c");
+        TakenEntry<TaskEntry> byB = b.space().take(Template.of(TaskEntry.class), MINUTES_10, Duration.ZERO,
+                ai.badmonkey.agentspaces.api.space.TakeMode.PROVISIONAL).orElseThrow();
+        TakenEntry<TaskEntry> byC = c.space().take(Template.of(TaskEntry.class), MINUTES_10, Duration.ZERO,
+                ai.badmonkey.agentspaces.api.space.TakeMode.PROVISIONAL).orElseThrow();
+        network.heal();
+        tickAll(6);
+        TakenEntry<TaskEntry> lost = settled(byB) == ai.badmonkey.agentspaces.api.space.Settlement.LOST ? byB : byC;
+        Peer loser = lost == byB ? b : c;
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> loser.space().complete(lost, new BigResult("late"), MINUTES_10))
+                .isInstanceOf(ai.badmonkey.agentspaces.api.error.LeaseExpiredException.class).hasMessageContaining("lost its race");
+        assertThat(loser.space().readAll(Template.of(BigResult.class), 10)).isEmpty();
+    }
+
+    /** PT-C-03, PT-C-02: a lone provisional take returns at once and settles WON; its result is tagged provisional. */
+    @Test
+    void aLoneProvisionalTakeReturnsAtOnceAndSettlesWon() throws Exception {
+        Peer a = newPeer("a", 1, WINDOW);
+        Peer b = newPeer("b", 2, WINDOW, "a");
+        tickAll(4);
+        a.space().write(new TaskEntry("alone", 1), MINUTES_30);
+        long t0 = System.nanoTime();
+        TakenEntry<TaskEntry> taken = b.space().take(Template.of(TaskEntry.class), MINUTES_10, Duration.ZERO,
+                ai.badmonkey.agentspaces.api.space.TakeMode.PROVISIONAL).orElseThrow();
+        assertThat(Duration.ofNanos(System.nanoTime() - t0)).isLessThan(WINDOW);
+        b.space().complete(taken, new BigResult("answer"), MINUTES_10);
+        tickAll(2);
+        assertThat(settled(taken)).isEqualTo(ai.badmonkey.agentspaces.api.space.Settlement.WON);
+        assertThat(b.space().provisionalTakes()).isEqualTo(1);
+        assertThat(b.space().provisionalRetractions()).isZero();
+        assertThat(a.space().readAll(Template.of(BigResult.class), 10)).containsExactly(new BigResult("answer"));
+        assertThat(a.space().read(Template.of(TaskEntry.class))).as("completed").isEmpty();
+        // a guarded take reports WON at once, as before
+        a.space().write(new TaskEntry("guarded", 2), MINUTES_30);
+        TakenEntry<TaskEntry> guarded = b.space().take(Template.of(TaskEntry.class), MINUTES_10, Duration.ZERO).orElseThrow();
+        assertThat(guarded.provisional()).isFalse();
+        assertThat(guarded.settlement().toCompletableFuture().getNow(null)).isEqualTo(ai.badmonkey.agentspaces.api.space.Settlement.WON);
+    }
+
+    /** PT-C-05: an AUCTION space takes a provisional take guarded. */
+    @Test
+    void anAuctionSpaceTakesAProvisionalTakeGuarded() throws Exception {
+        Peer a = newPeer("a", 1, Duration.ZERO, builder -> builder.strategy(ConflictStrategyType.AUCTION));
+        a.space().bidFunction(v -> 1.0);
+        a.space().write(new TaskEntry("bid", 1), MINUTES_30);
+        TakenEntry<TaskEntry> taken = a.space().take(Template.of(TaskEntry.class), MINUTES_10, Duration.ZERO,
+                ai.badmonkey.agentspaces.api.space.TakeMode.PROVISIONAL).orElseThrow();
+        assertThat(taken.provisional()).isFalse();
+        assertThat(a.space().provisionalTakes()).isZero();
+    }
+
     @Test
     void partitionedClaimsResolveToOneWinnerOnHeal() throws Exception {
         Peer a = newPeer("a", 1);

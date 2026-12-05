@@ -70,6 +70,14 @@ public final class RemoteAction {
                  Space taskSpace, Space resultSpace, Correlation correlation,
                  Lease writeLease, ai.badmonkey.agentspaces.api.ad.CardAction declared,
                  java.util.Map<String, String> tags) {
+        this(card, inputType, outputType, taskSpace, resultSpace, correlation, writeLease, declared, tags, "");
+    }
+
+    RemoteAction(AgentCard card, Class<?> inputType, Class<?> outputType,
+                 Space taskSpace, Space resultSpace, Correlation correlation,
+                 Lease writeLease, ai.badmonkey.agentspaces.api.ad.CardAction declared,
+                 java.util.Map<String, String> tags, String callerPeer) {
+        this.callerPeer = callerPeer == null ? "" : callerPeer;
         this.tags = java.util.Map.copyOf(tags);
         this.declared = declared;
         this.card = card;
@@ -84,6 +92,11 @@ public final class RemoteAction {
     /** Returns the advertising agent's card. */
     /** The tags every input this action writes carries: the address of an implied action (SPEC §10.6), else none. */
     private final java.util.Map<String, String> tags;
+    private final String callerPeer;
+
+    /** A result seen while waiting: the entry and its tags. */
+    private record Seen(Object entry, java.util.Map<String, String> tags) {
+    }
 
     /** What happens to the input entry when no result arrives in time (review §7.5). */
     public enum OnTimeout {
@@ -207,7 +220,7 @@ public final class RemoteAction {
         // Results observed while we wait. The subscription starts before the
         // write so no result can slip between the write and the watch; delivery
         // is at-least-once, which the correlation check tolerates.
-        ConcurrentLinkedQueue<Object> observed = new ConcurrentLinkedQueue<>();
+        ConcurrentLinkedQueue<Seen> observed = new ConcurrentLinkedQueue<>();
         // A result observed signals the waiter at once (srad/agentspaces-event-loop.md §10.35); the caller's timeout is
         // real time, on the system's time source (EL-C-08). It slept between looks.
         ai.badmonkey.agentspaces.common.time.ChangeSignal arrived = new ai.badmonkey.agentspaces.common.time.ChangeSignal(
@@ -220,27 +233,33 @@ public final class RemoteAction {
         Subscription subscription = subscribeResults(observed, arrived);
         ai.badmonkey.agentspaces.api.space.EntryHandle written = null;
         try {
-            written = tags.isEmpty() ? taskSpace.write(input, writeLease) : taskSpace.write(input, writeLease, tags);
+            // The call's reply tag, which the answering worker carries back, and this peer's name (SPEC §10.6,
+            // v0.1.39): a result tagged for another call is never this call's, whatever fields it shares.
+            String reply = java.util.UUID.randomUUID().toString().replace("-", "");
+            java.util.Map<String, String> inputTags = new java.util.LinkedHashMap<>(tags);
+            inputTags.put(RemoteActions.REPLY_TAG, reply);
+            if (!callerPeer.isEmpty()) {
+                inputTags.put(RemoteActions.CALLER_PEER_TAG, callerPeer);
+            }
+            written = taskSpace.write(input, writeLease, inputTags);
             // The caller's timeout, on the system's time source (EL-C-08).
             long deadline = ai.badmonkey.agentspaces.common.time.TimeSource.system().monoNanos() + timeout.toNanos();
             // The poll backstop backs off from 100 ms to 2 s (review §7.5, A5); a subscription event resets it.
             long backoffMillis = 100;
             while (ai.badmonkey.agentspaces.common.time.TimeSource.system().monoNanos() < deadline) {
                 long seen = arrived.seen(); // before the look: a result observed meanwhile ends the wait at once
-                Object event;
+                Seen event;
                 while ((event = observed.poll()) != null) {
-                    if (correlation.matches(input, event)) {
-                        return Optional.of(event);
+                    if (answers(input, reply, event)) {
+                        return Optional.of(event.entry());
                     }
                 }
                 // The poll backstop: triggers content-addressed block fetches
                 // and covers a subscription that lapsed mid-wait. Anything not
                 // present before the write is a candidate.
-                List<Object> current = new ArrayList<>(
-                        resultSpace.readAll(resultTemplate, 1_000));
-                for (Object candidate : newSince(baseline, current)) {
-                    if (correlation.matches(input, candidate)) {
-                        return Optional.of(candidate);
+                for (Seen candidate : newSince(baseline, current(resultTemplate))) {
+                    if (answers(input, reply, candidate)) {
+                        return Optional.of(candidate.entry());
                     }
                 }
                 long remaining = Math.max(1, (deadline - ai.badmonkey.agentspaces.common.time.TimeSource.system().monoNanos()) / 1_000_000);
@@ -286,15 +305,39 @@ public final class RemoteAction {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private Subscription subscribeResults(ConcurrentLinkedQueue<Object> observed,
+    private Subscription subscribeResults(ConcurrentLinkedQueue<Seen> observed,
                                           ai.badmonkey.agentspaces.common.time.ChangeSignal arrived) {
         return resultSpace.notify((Template) Template.of(outputType), event -> {
             SpaceEvent<?> spaceEvent = (SpaceEvent<?>) event;
             if (spaceEvent.kind() == SpaceEvent.Kind.WRITTEN) {
-                observed.add(spaceEvent.entry());
+                observed.add(new Seen(spaceEvent.entry(), spaceEvent.tags()));
                 arrived.run();
             }
         }, Lease.of(Duration.ofMinutes(10)));
+    }
+
+    /**
+     * Whether a result answers this call: by its reply tag when it carries one (SPEC §10.6, v0.1.39), else by the
+     * correlation, as for a worker that copies no tags.
+     */
+    private boolean answers(Object input, String reply, Seen candidate) {
+        String tagged = candidate.tags() == null ? null : candidate.tags().get(RemoteActions.REPLY_TAG);
+        return tagged != null ? tagged.equals(reply) : correlation.matches(input, candidate.entry());
+    }
+
+    /** The results present now, with their tags where the space lists entries. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private List<Seen> current(Template<?> resultTemplate) {
+        try {
+            List<Seen> seen = new ArrayList<>();
+            for (Object listed : resultSpace.readAllEntries((Template) resultTemplate, 1_000)) {
+                Space.Entry<?> entry = (Space.Entry<?>) listed;
+                seen.add(new Seen(entry.value(), entry.tags()));
+            }
+            return seen;
+        } catch (UnsupportedOperationException e) {
+            return resultSpace.readAll(resultTemplate, 1_000).stream().map(v -> new Seen(v, null)).toList();
+        }
     }
 
     /**
@@ -317,11 +360,11 @@ public final class RemoteAction {
     }
 
     /** Multiset difference: entries in {@code current} beyond their baseline count. */
-    private static List<Object> newSince(List<Object> baseline, List<Object> current) {
+    private static List<Seen> newSince(List<Object> baseline, List<Seen> current) {
         List<Object> remaining = new ArrayList<>(baseline);
-        List<Object> fresh = new ArrayList<>();
-        for (Object candidate : current) {
-            if (!remaining.remove(candidate)) {
+        List<Seen> fresh = new ArrayList<>();
+        for (Seen candidate : current) {
+            if (!remaining.remove(candidate.entry())) {
                 fresh.add(candidate);
             }
         }

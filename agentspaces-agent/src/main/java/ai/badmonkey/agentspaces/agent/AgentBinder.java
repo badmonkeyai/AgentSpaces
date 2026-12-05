@@ -3322,6 +3322,20 @@ public final class AgentBinder implements AutoCloseable {
      */
     private void dispatch(Object result, Space space, Space resultSpace, Lease resultLease,
                           TakenEntry<?> taken, Bound handle, Method site, String label) {
+        dispatch(result, space, resultSpace, resultLease, taken, handle, site, label, replyOf(taken));
+    }
+
+    /** The input's {@code aspace.reply}, which every result answering it carries (SPEC §10.6, v0.1.39). */
+    private static String replyOf(TakenEntry<?> taken) {
+        if (taken == null) {
+            return null;
+        }
+        Map<String, String> tags = taken.tags();
+        return tags == null ? null : tags.get(ai.badmonkey.agentspaces.agent.remote.RemoteActions.REPLY_TAG);
+    }
+
+    private void dispatch(Object result, Space space, Space resultSpace, Lease resultLease,
+                          TakenEntry<?> taken, Bound handle, Method site, String label, String reply) {
         if (result == null) {
             if (taken != null) {
                 space.complete(taken);
@@ -3339,7 +3353,7 @@ public final class AgentBinder implements AutoCloseable {
                 if (element instanceof Entries) {
                     throw new IllegalArgumentException(label + " returned a fork inside a fork");
                 }
-                dispatch(element, null, resultSpace, resultLease, null, handle, site, label);
+                dispatch(element, null, resultSpace, resultLease, null, handle, site, label, reply);
             }
             return;
         }
@@ -3373,6 +3387,12 @@ public final class AgentBinder implements AutoCloseable {
             Map<String, String> merged = new LinkedHashMap<>(handle.recordTags);
             merged.putAll(tags);
             tags = merged;
+        }
+        if (reply != null && !tags.containsKey(ai.badmonkey.agentspaces.agent.remote.RemoteActions.REPLY_TAG)) {
+            // the answer carries its call's reply tag, unless the handler tagged it itself (SPEC §10.6, v0.1.39)
+            Map<String, String> answered = new LinkedHashMap<>(tags);
+            answered.put(ai.badmonkey.agentspaces.agent.remote.RemoteActions.REPLY_TAG, reply);
+            tags = answered;
         }
         gateResult(entry, tags);
         if (taken != null && resultSpace == space) {

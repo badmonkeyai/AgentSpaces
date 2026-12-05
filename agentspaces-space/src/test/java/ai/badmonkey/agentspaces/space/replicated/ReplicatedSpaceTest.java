@@ -227,6 +227,22 @@ class ReplicatedSpaceTest {
     }
 
     /**
+     * The replica behind a space (srad/card-deployer.md phase 7): a replica is its own, a per-agent view stands for
+     * its replica, so a capability that reads a taken entry's record can be handed an agent's view; a space that is no
+     * replica has none.
+     */
+    @Test
+    void theReplicaOfAViewIsTheReplicaItViews() {
+        Space view = space.as(identity.subordinate("card", clock.instant(), Duration.ofHours(1)));
+        assertThat(view).isNotSameAs(space);
+        assertThat(ReplicatedSpace.replicaOf(space)).containsSame(space);
+        assertThat(ReplicatedSpace.replicaOf(view)).containsSame(space);
+        try (ai.badmonkey.agentspaces.space.local.LocalSpace local = ai.badmonkey.agentspaces.space.local.LocalSpace.builder("local", identity.agent("t")).build()) {
+            assertThat(ReplicatedSpace.replicaOf(local)).isEmpty();
+        }
+    }
+
+    /**
      * The writer-filtered read: the writer is judged before the limit, so entries another
      * agent wrote, however many, never push the trusted writer's out of the result (the
      * card deployer's security review of 2026-12-05, S-8); the per-agent view does the same.

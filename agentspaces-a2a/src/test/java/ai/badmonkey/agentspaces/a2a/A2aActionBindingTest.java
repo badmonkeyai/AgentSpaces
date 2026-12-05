@@ -171,7 +171,7 @@ class A2aActionBindingTest {
         assertThat(entry.value()).isEqualTo(new Disruption("T1", "storm"));
         assertThat(entry.tags()).containsEntry("aspace.action", "rebooker.rebook")
                 .containsEntry(A2aActionBinding.TASK_TAG, taskId)
-                .containsEntry(A2aActionBinding.SESSION_TAG, "trip-42")
+                .containsEntry(A2aActionBinding.SESSION_TAG, "ana/trip-42")
                 .containsEntry(A2aActionBinding.CALLER_TAG, "ana");
 
         TakenEntry<Disruption> taken = takeDisruption(taskId);

@@ -55,7 +55,42 @@ public final class DataQueryClient {
      * @param result    the result entry
      * @param fromCache whether a live space result answered with no new query
      */
-    public record Fetched(DataResult result, boolean fromCache) {
+    public record Fetched(DataResult result, boolean fromCache, java.util.concurrent.CompletionStage<Confirmation> confirmation) {
+
+        /** A result that needs no confirmation: written by a guarded take, or read before provisional takes. */
+        public Fetched(DataResult result, boolean fromCache) {
+            this(result, fromCache, CompletableFuture.completedFuture(Confirmation.CONFIRMED));
+        }
+    }
+
+    /**
+     * Whether a result stands (srad/provisional-take.md PT-Q-03). A connector that answers provisionally writes its
+     * result before its take's race is judged; if the take lost, the connector withdraws the result, and the caller
+     * that used it drops it and asks again (the winner's answer of the same query is then found by its hash).
+     */
+    public enum Confirmation {
+        /** No withdrawal within the retraction window: the result stands. */
+        CONFIRMED,
+        /** The connector's take lost its race and withdrew this result: drop what was taken from it and ask again. */
+        RETRACTED
+    }
+
+    /** The settle window plus a margin for the withdrawal to arrive (decision 2: the default 200 ms window and 100 ms). */
+    public static final Duration DEFAULT_RETRACTION_WINDOW = Duration.ofMillis(300);
+    private volatile Duration retractionWindow = DEFAULT_RETRACTION_WINDOW;
+    /** How the confirmation waits its window: the system's time unless a test's virtual time is given (thread policy, EL-X-07). */
+    private volatile ai.badmonkey.agentspaces.common.time.TimeSource time = ai.badmonkey.agentspaces.common.time.TimeSource.system();
+
+    /** Sets the time the confirmation waits by: a test's virtual time; the system's by default. */
+    public DataQueryClient timeSource(ai.badmonkey.agentspaces.common.time.TimeSource time) {
+        this.time = Objects.requireNonNull(time, "time");
+        return this;
+    }
+
+    /** Sets the retraction window: the data space's settle window plus a margin. */
+    public DataQueryClient retractionWindow(Duration window) {
+        this.retractionWindow = Objects.requireNonNull(window, "window");
+        return this;
     }
 
     private final Space dataSpace;
@@ -146,18 +181,18 @@ public final class DataQueryClient {
         String hash = DataQueryEntries.canonicalHash(asset, parameters);
         Template<DataResult> results =
                 Template.of(DataResult.class).where("queryHash", eq(hash));
-        Optional<DataResult> live = readTrusted(results);
+        Optional<Space.Entry<DataResult>> live = readTrustedEntry(results);
         if (live.isPresent()) {
             cacheHits.incrementAndGet();
-            return Optional.of(new Fetched(live.get(), true));
+            return Optional.of(new Fetched(live.get().value(), true, confirmationOf(live.get(), results)));
         }
         // Subscribe before writing the query so the answer cannot slip between
         // the write and the wait; the listener applies the same issuer filter.
-        CompletableFuture<DataResult> answer = new CompletableFuture<>();
+        CompletableFuture<Space.Entry<DataResult>> answer = new CompletableFuture<>();
         try (Subscription sub = dataSpace.notify(results, event -> {
             if (event.kind() == SpaceEvent.Kind.WRITTEN
                     && trusted(event.issuer(), event.entry())) {
-                answer.complete(event.entry());
+                readTrustedEntry(results).ifPresent(answer::complete);   // the entry with its id and tags
             }
         }, Lease.of(timeout.plus(Duration.ofMinutes(1))))) {
             queriesSent.incrementAndGet();
@@ -165,8 +200,9 @@ public final class DataQueryClient {
                     Lease.of(Duration.ofMinutes(1)));
             // The result may have landed between the cache check and the
             // subscription; re-check once now that we are subscribed.
-            readTrusted(results).ifPresent(answer::complete);
-            return Optional.of(new Fetched(await(answer, results, timeout), false));
+            readTrustedEntry(results).ifPresent(answer::complete);
+            Space.Entry<DataResult> got = await(answer, results, timeout);
+            return Optional.of(new Fetched(got.value(), false, confirmationOf(got, results)));
         } catch (TimeoutException e) {
             return Optional.empty();
         } catch (InterruptedException e) {
@@ -187,7 +223,7 @@ public final class DataQueryClient {
      * once the block is held locally, so the periodic read is what pulls the
      * block through the {@code BlockExchange} and completes the answer.
      */
-    private DataResult await(CompletableFuture<DataResult> answer,
+    private Space.Entry<DataResult> await(CompletableFuture<Space.Entry<DataResult>> answer,
                              Template<DataResult> results, Duration timeout)
             throws InterruptedException, TimeoutException,
             java.util.concurrent.ExecutionException {
@@ -201,16 +237,87 @@ public final class DataQueryClient {
                 return answer.get(Math.min(remaining, READ_THROUGH_INTERVAL.toNanos()),
                         TimeUnit.NANOSECONDS);
             } catch (TimeoutException slice) {
-                readTrusted(results).ifPresent(answer::complete);
+                readTrustedEntry(results).ifPresent(answer::complete);
             }
         }
     }
 
-    private Optional<DataResult> readTrusted(Template<DataResult> template) {
-        return dataSpace.readAllIssued(template, 16).stream()
-                .filter(r -> trusted(r.issuer(), r.entry()))
-                .map(Space.Issued::entry)
-                .findFirst();
+    private Optional<Space.Entry<DataResult>> readTrustedEntry(Template<DataResult> template) {
+        try {
+            return dataSpace.readAllEntries(template, 16).stream()
+                    .filter(r -> trusted(r.issuer(), r.value()))
+                    .findFirst();
+        } catch (UnsupportedOperationException noEntries) {
+            // a space that offers no entry view (a wrapper of the older API): its results carry no tags, so none is
+            // provisional to this client, and each is confirmed at once
+            return dataSpace.readAllIssued(template, 16).stream()
+                    .filter(r -> trusted(r.issuer(), r.entry()))
+                    .findFirst()
+                    .map(r -> (Space.Entry<DataResult>) new Plain(r.entry(), r.issuer(), r.attestation()));
+        }
+    }
+
+    /** A result read through a space with no entry view: no id, no tags, so never provisional to this client. */
+    private record Plain(DataResult value, AgentId issuer, Space.Attestation attestation) implements Space.Entry<DataResult> {
+        @Override
+        public ai.badmonkey.agentspaces.api.entry.EntryId entryId() {
+            return null;
+        }
+
+        @Override
+        public Map<String, String> tags() {
+            return Map.of();
+        }
+
+        @Override
+        public ai.badmonkey.agentspaces.api.entry.LeaseInfo lease() {
+            return null;
+        }
+
+        @Override
+        public ai.badmonkey.agentspaces.common.hlc.HlcTimestamp issued() {
+            return null;
+        }
+    }
+
+    /**
+     * PT-Q-03: a result a connector wrote provisionally is confirmed once the retraction window passes with it still
+     * there, off the caller's path; any other is confirmed at once.
+     */
+    private java.util.concurrent.CompletionStage<Confirmation> confirmationOf(Space.Entry<DataResult> got, Template<DataResult> results) {
+        if (!"provisional".equals(got.tags().get("aspace.take"))) {
+            return CompletableFuture.completedFuture(Confirmation.CONFIRMED);
+        }
+        CompletableFuture<Confirmation> confirmed = new CompletableFuture<>();
+        Duration window = retractionWindow;
+        Thread.ofVirtual().name("confirm-" + requester).start(() -> {
+            try {
+                time.sleep(window);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            boolean stands = dataSpace.readAllEntries(results, 64).stream().anyMatch(e -> e.entryId().equals(got.entryId()));
+            confirmed.complete(stands ? Confirmation.CONFIRMED : Confirmation.RETRACTED);
+        });
+        return confirmed;
+    }
+
+    /**
+     * PT-Q-04: a result the caller may act on irreversibly. Waits for the answer's confirmation; if it was withdrawn,
+     * asks once more, which finds the winner's answer of the same query by its hash.
+     */
+    public Optional<Fetched> fetchConfirmed(String asset, Map<String, String> parameters, Duration timeout) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            Optional<Fetched> f = fetch(asset, parameters, timeout);
+            if (f.isEmpty()) {
+                return f;
+            }
+            Confirmation c = f.get().confirmation().toCompletableFuture().join();
+            if (c == Confirmation.CONFIRMED) {
+                return f;
+            }
+        }
+        return Optional.empty();
     }
 
     private boolean trusted(AgentId issuer, DataResult result) {

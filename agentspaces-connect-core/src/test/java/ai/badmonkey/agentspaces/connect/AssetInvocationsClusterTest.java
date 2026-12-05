@@ -209,6 +209,8 @@ class AssetInvocationsClusterTest {
         assertThat(provider.reserved).as("the target ran once, with the invocation id")
                 .containsExactly(result.invocationId());
         assertThat(connector.invoked()).isEqualTo(1);
+        // PT-Q-02 (srad/provisional-take.md): an invocation has side effects, so its take is never provisional.
+        assertThat(connectorPeer.data().provisionalTakes()).as("invocations are taken guarded").isZero();
         // The take completed: the invocation is live nowhere.
         tickAll(2);
         assertThat(agent.data().read(Template.of(AssetInvocation.class))).isEmpty();
@@ -225,6 +227,44 @@ class AssetInvocationsClusterTest {
         assertThat(connector.invoked()).isEqualTo(1);
         tickAll(2);
         assertThat(resultsFor(agent.data(), result.invocationId())).as("one result per invocationId").hasSize(1);
+    }
+
+    /**
+     * The card deployer's phase 7: a connector that takes and answers through its own per-agent view of the replica (as
+     * every connector card on a card host does) still judges an asker by the key the asker signed with. Before
+     * {@code ReplicatedSpace.replicaOf} it could not see the record behind the view, judged the peer instead, and an
+     * authorizer that grants by the agent's key refused every invocation.
+     */
+    @Test
+    @Timeout(300)
+    void aConnectorOnItsOwnViewJudgesTheAskerByTheKeyItSignedWith() throws Exception {
+        Wired connectorPeer = newPeer("conn", 1);
+        Wired agent = newPeer("agent", 2, "conn");
+        tickAll(4);
+        InventoryProvider provider = new InventoryProvider();
+        ai.badmonkey.agentspaces.api.spi.Authorizer byKeyOnly = new ai.badmonkey.agentspaces.api.spi.Authorizer() {
+            @Override
+            public boolean permits(ai.badmonkey.agentspaces.common.id.PeerId peer, Operation operation, String scope) {
+                return operation != Operation.CONNECTOR_INVOKE;   // it may serve its assets; a peer's word invokes nothing
+            }
+
+            @Override
+            public boolean permits(ai.badmonkey.agentspaces.common.id.AgentId agentId, byte[] attestingKey, Operation operation, String scope) {
+                return attestingKey != null && "asker".equals(agentId.localName());
+            }
+        };
+        ai.badmonkey.agentspaces.api.space.Space connectorView = connectorPeer.data().as(connectorPeer.identity().subordinate("cell-connector", clock.instant(), Duration.ofHours(1)));
+        connector = new ConnectorRuntime(connectorView, connectorPeer.discovery(), connectorPeer.identity(),
+                "cell-connector", provider, groupId, clock, Duration.ofMinutes(1)).authorizer(byKeyOnly);
+        connector.start();
+        tickAll(2);
+
+        ai.badmonkey.agentspaces.api.space.Space asker = agent.data().as(agent.identity().subordinate("asker", clock.instant(), Duration.ofHours(1)));
+        AssetCard card = agent.discovery().find(AssetCard.class, c -> c.asset().equals("inventory")).getFirst();
+        AssetInvocationResult result = answered("connect.invoke.view", AssetInvocations.invoke(asker, card, "reserve",
+                Map.of("sku", "A-1", "qty", "1"), Duration.ofSeconds(30)));
+        assertThat(result.ok()).as("judged by the asker's own key: " + result.error()).isTrue();
+        assertThat(provider.reserved).containsExactly(result.invocationId());
     }
 
     @Test

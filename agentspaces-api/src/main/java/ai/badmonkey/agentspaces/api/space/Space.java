@@ -161,6 +161,24 @@ public interface Space {
     <T> List<Issued<T>> readAllIssued(Template<T> template, int limit);
 
     /**
+     * Takes as {@link #take(Template, Lease, Duration)} does, in the given mode (srad/provisional-take.md). A
+     * {@link TakeMode#PROVISIONAL} take returns as soon as its claim is published, and its race is judged after the
+     * settle window ({@link TakenEntry#settlement()}); a result it completes with is withdrawn if it lost. This default
+     * takes guarded, which is correct for any space; a replicated lease-race space implements the provisional take.
+     *
+     * @param template  the template to match
+     * @param takeLease the take lease
+     * @param timeout   how long to wait for a match
+     * @param mode      guarded or provisional
+     * @param <T>       the entry type
+     * @return the taken entry, or empty
+     */
+    default <T> Optional<TakenEntry<T>> take(Template<T> template, Lease takeLease, Duration timeout, TakeMode mode) {
+        java.util.Objects.requireNonNull(mode, "mode");
+        return take(template, takeLease, timeout);
+    }
+
+    /**
      * Non-destructive match returning up to {@code limit} entries present now whose
      * authenticated writer {@code issuer} accepts, each paired with that writer. The
      * writer is judged before the limit applies, so entries other members wrote never

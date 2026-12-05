@@ -68,4 +68,19 @@ public interface TakenEntry<T> {
     default Map<String, String> tags() {
         return Map.of();
     }
+
+    /**
+     * How this take's race was judged (srad/provisional-take.md). A guarded take is judged before it returns, so its
+     * settlement is {@link Settlement#WON} at once; a provisional take's completes after the space's settle window.
+     *
+     * @return the settlement, complete or to come
+     */
+    default java.util.concurrent.CompletionStage<Settlement> settlement() {
+        return java.util.concurrent.CompletableFuture.completedFuture(Settlement.WON);
+    }
+
+    /** Whether this take was returned before its race was judged ({@link TakeMode#PROVISIONAL}). */
+    default boolean provisional() {
+        return false;
+    }
 }

@@ -1392,6 +1392,22 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         return actor.id().equals(issuer) && actor == writer ? this : new View(actor);
     }
 
+    /**
+     * The replica a space is or stands for: the space itself when it is a replica, the replica behind it when it is a
+     * per-agent view ({@link #as}), else empty. A capability that judges a taken entry by its record (the claim, the
+     * attesting key) reads the replica, while the agent writes through its own view (srad/card-deployer.md phase 7:
+     * several agents of one peer share one replica of a space, each writing under its own key).
+     *
+     * @param space a space
+     * @return its replica, if it has one
+     */
+    public static Optional<ReplicatedSpace> replicaOf(Space space) {
+        if (space instanceof ReplicatedSpace replicated) {
+            return Optional.of(replicated);
+        }
+        return space instanceof View view ? Optional.of(view.owner()) : Optional.empty();
+    }
+
     /** The delegating view: identity differs, everything else is the replica. */
     private final class View implements Space {
 
@@ -1474,6 +1490,12 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         public <T> Optional<TakenEntry<T>> take(Template<T> template, Lease takeLease,
                                                 Duration timeout) {
             return takeAs(actor, template, takeLease, timeout);
+        }
+
+        @Override
+        public <T> Optional<TakenEntry<T>> take(Template<T> template, Lease takeLease, Duration timeout,
+                                                ai.badmonkey.agentspaces.api.space.TakeMode mode) {
+            return takeAs(actor, template, takeLease, timeout, mode);
         }
 
         @Override
@@ -2709,6 +2731,43 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
     }
 
     /**
+     * {@inheritDoc}
+     *
+     * <p>srad/provisional-take.md: on a {@code LEASE_RACE} space a provisional take returns the entry as soon as its
+     * claim is merged and published, and a virtual thread judges the claim after the settle window by the guarded
+     * take's rule, less its "still present" clause (the take may have completed it already). A result the take
+     * completed with before a {@link ai.badmonkey.agentspaces.api.space.Settlement#LOST} judgement is withdrawn. On
+     * {@code AUCTION} and {@code ORDERED} spaces the take is guarded.
+     */
+    @Override
+    public <T> Optional<TakenEntry<T>> take(Template<T> template, Lease takeLease, Duration timeout,
+                                            ai.badmonkey.agentspaces.api.space.TakeMode mode) {
+        return takeAs(writer, template, takeLease, timeout, mode);
+    }
+
+    /** Provisional takes returned, provisional takes judged lost, and results withdrawn (srad/provisional-take.md PT-C-07). */
+    private final java.util.concurrent.atomic.AtomicLong provisionalTakes = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong provisionalLost = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong provisionalRetractions = new java.util.concurrent.atomic.AtomicLong();
+    /** Whether a provisional take on a space of another strategy was logged (once). */
+    private final java.util.concurrent.atomic.AtomicBoolean provisionalFallbackLogged = new java.util.concurrent.atomic.AtomicBoolean();
+
+    /** Provisional takes this replica returned. */
+    public long provisionalTakes() {
+        return provisionalTakes.get();
+    }
+
+    /** Provisional takes this replica judged lost after returning them. */
+    public long provisionalLost() {
+        return provisionalLost.get();
+    }
+
+    /** Results this replica withdrew because the provisional take that wrote them lost. */
+    public long provisionalRetractions() {
+        return provisionalRetractions.get();
+    }
+
+    /**
      * Refuses a take whose lease cannot outlast the settle window (SPEC §7.4). The race is judged right after the
      * window and only a live claim wins, so with a lease no longer than the window every claim had lapsed when it was
      * judged: the take came back empty at its timeout as if it had lost every race, while each doomed claim held the
@@ -2728,6 +2787,20 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
 
     private <T> Optional<TakenEntry<T>> takeAs(AgentIdentity actor, Template<T> template,
                                                Lease takeLease, Duration timeout) {
+        return takeAs(actor, template, takeLease, timeout, ai.badmonkey.agentspaces.api.space.TakeMode.GUARDED);
+    }
+
+    private <T> Optional<TakenEntry<T>> takeAs(AgentIdentity actor, Template<T> template,
+                                               Lease takeLease, Duration timeout, ai.badmonkey.agentspaces.api.space.TakeMode mode) {
+        Objects.requireNonNull(mode, "mode");
+        boolean provisional = mode == ai.badmonkey.agentspaces.api.space.TakeMode.PROVISIONAL;
+        if (provisional && strategy != ai.badmonkey.agentspaces.api.space.ConflictStrategyType.LEASE_RACE) {
+            if (provisionalFallbackLogged.compareAndSet(false, true)) {
+                LOG.log(System.Logger.Level.INFO, "space ''{0}'' runs {1}: a provisional take is taken guarded here (PT-C-05)", name, strategy);
+            }
+            provisional = false;
+        }
+        boolean asked = provisional;
         Objects.requireNonNull(template, "template");
         Objects.requireNonNull(takeLease, "takeLease");
         Objects.requireNonNull(timeout, "timeout");
@@ -2737,7 +2810,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         observeLease(takeLease.duration().toMillis());
         // Between attempts the take waits for a change that could let it succeed, not a 20 ms poll that scanned the
         // space fifty times a second for as long as it waited (IDLE-WORK 5a(a)).
-        return awaiting(timeout, template, () -> tryTakeOnce(actor, template, takeLease));
+        return awaiting(timeout, template, () -> tryTakeOnce(actor, template, takeLease, asked));
     }
 
     @Override
@@ -3142,6 +3215,11 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
 
     private <T> Optional<TakenEntry<T>> tryTakeOnce(AgentIdentity actor, Template<T> template,
                                                     Lease takeLease) {
+        return tryTakeOnce(actor, template, takeLease, false);
+    }
+
+    private <T> Optional<TakenEntry<T>> tryTakeOnce(AgentIdentity actor, Template<T> template,
+                                                    Lease takeLease, boolean provisional) {
         if (actorRevoked(actor)) {
             return Optional.empty(); // v0.1.13: a revoked agent takes nothing, even locally
         }
@@ -3219,6 +3297,18 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         }
         publishDelta(new SpaceWire.Delta(null, claimedId, sign(myClaim, actor)),
                 "c:" + claimedId + ":" + myClaim.stamp().encoded());
+        if (provisional) {
+            // srad/provisional-take.md: the entry now; the race after the window, off the taker's path
+            synchronized (lock) {
+                takenEpochs.put(claimedId, myClaim.epoch());
+            }
+            Taken<T> now = new Taken<>(claimedId, claimedValue, myClaim.epoch(), actor, claimedRecord.tags(), true);
+            provisionalTakes.incrementAndGet();
+            fire(SpaceEvent.Kind.TAKEN, claimedId, claimedValue, claimedRecord.issuer(), claimedRecord.issuer(), claimedRecord);
+            TakeClaim mine = myClaim;
+            Thread.ofVirtual().name("settle-" + name).start(() -> judgeProvisional(now, mine));
+            return Optional.of(now);
+        }
         settle(settleWindow);
         boolean doneByOutbid;
         synchronized (lock) {
@@ -3254,6 +3344,32 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
     }
 
     /**
+     * The race of a provisional take, judged after the settle window (srad/provisional-take.md PT-C-02): it won when the
+     * claim the lattice keeps for the entry is still this take's, for its holder and epoch. Unlike the guarded rule the
+     * entry need not be present, since the take may have completed it already. A loser withdraws the result it
+     * completed with, if any (PT-C-04).
+     */
+    private void judgeProvisional(Taken<?> taken, TakeClaim mine) {
+        settle(settleWindow);
+        boolean won;
+        synchronized (lock) {
+            TakeClaim winner = claimOf(taken.entryId);
+            won = winner != null && winner.holder().equals(mine.holder()) && winner.epoch() == mine.epoch();
+            if (!won && Objects.equals(takenEpochs.get(taken.entryId), mine.epoch())) {
+                takenEpochs.remove(taken.entryId);
+            }
+        }
+        if (won) {
+            taken.settled.complete(ai.badmonkey.agentspaces.api.space.Settlement.WON);
+            return;
+        }
+        provisionalLost.incrementAndGet();
+        taken.lost = true;
+        taken.retract();
+        taken.settled.complete(ai.badmonkey.agentspaces.api.space.Settlement.LOST);
+    }
+
+    /**
      * Completes, with no result, an entry this replica's claim holds after the holder it displaced completed it
      * (see {@link #outbidCompletions}). The completion is signed under the claim every replica holds, so the
      * replicas that dropped the displaced holder's completion converge on this one, and that holder's result stays
@@ -3281,6 +3397,15 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         requireAdmitted(actor, "complete", SpaceAdmission.Scope.TAKE);
         if (result != null) {
             requireWritable(actor, "complete with result", SpaceAdmission.Scope.WRITE);
+        }
+        if (t.provisional && t.lost) {
+            throw new LeaseExpiredException("provisional take of entry " + t.entryId() + " lost its race; its work is void");
+        }
+        if (t.provisional && result != null && !t.settled.isDone()) {
+            // PT-C-04: a result written before the race is judged says so, so a reader may wait for its confirmation
+            Map<String, String> marked = new java.util.LinkedHashMap<>(tags == null ? Map.of() : tags);
+            marked.put(PROVISIONAL_TAG, "provisional");
+            tags = Map.copyOf(marked);
         }
         // #2 atomicity: build and validate the result record BEFORE committing
         // the completion, so a result that cannot be written (oversize on a
@@ -3329,8 +3454,18 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             throw new LeaseExpiredException("entry " + t.entryId() + " was completed first by the holder this take"
                     + " outbid or out-raced; this take acknowledged that completion and wrote no result");
         }
-        return preparedResult == null ? null : commitWrite(preparedResult);
+        EntryHandle written = preparedResult == null ? null : commitWrite(preparedResult);
+        if (t.provisional && written != null) {
+            t.result = written;
+            if (t.lost) {
+                t.retract();   // judged lost while the result was being written
+            }
+        }
+        return written;
     }
+
+    /** The tag a result written by a provisional take before its race was judged carries (srad/provisional-take.md). */
+    public static final String PROVISIONAL_TAG = "aspace.take";
 
     // ------------------------------------------------------------ delta handling
 
@@ -7740,13 +7875,52 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         private final long epoch;
         private final AgentIdentity actor;
         private final Map<String, String> tags;
+        /** Returned before its race was judged (srad/provisional-take.md). */
+        private final boolean provisional;
+        private final java.util.concurrent.CompletableFuture<ai.badmonkey.agentspaces.api.space.Settlement> settled =
+                new java.util.concurrent.CompletableFuture<>();
+        /** The result a provisional take completed with, withdrawn if it lost. */
+        private volatile EntryHandle result;
+        private volatile boolean lost;
+        private final java.util.concurrent.atomic.AtomicBoolean retracted = new java.util.concurrent.atomic.AtomicBoolean();
 
         private Taken(EntryId entryId, T value, long epoch, AgentIdentity actor, Map<String, String> tags) {
+            this(entryId, value, epoch, actor, tags, false);
+        }
+
+        private Taken(EntryId entryId, T value, long epoch, AgentIdentity actor, Map<String, String> tags, boolean provisional) {
             this.entryId = entryId;
             this.value = value;
             this.epoch = epoch;
             this.actor = actor;
             this.tags = tags == null ? Map.of() : tags;
+            this.provisional = provisional;
+            if (!provisional) {
+                settled.complete(ai.badmonkey.agentspaces.api.space.Settlement.WON);
+            }
+        }
+
+        @Override
+        public java.util.concurrent.CompletionStage<ai.badmonkey.agentspaces.api.space.Settlement> settlement() {
+            return settled;
+        }
+
+        @Override
+        public boolean provisional() {
+            return provisional;
+        }
+
+        /** Withdraws the result this lost take wrote, once. */
+        private void retract() {
+            EntryHandle r = result;
+            if (r != null && retracted.compareAndSet(false, true)) {
+                try {
+                    r.cancel();
+                    provisionalRetractions.incrementAndGet();
+                } catch (RuntimeException gone) {
+                    // lapsed or taken already: nothing left to withdraw
+                }
+            }
         }
 
         @Override

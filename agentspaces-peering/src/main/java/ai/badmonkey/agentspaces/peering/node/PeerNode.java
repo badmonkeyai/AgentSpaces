@@ -8149,39 +8149,10 @@ public final class PeerNode implements AutoCloseable {
             return; // ASF-047: a revoked peer is not re-admitted by anyone's copy of its ad
         }
         boolean admission = runtime.membership().member(ad.issuer()).isEmpty();
-        runtime.membership().onPeerAdvertisement(ad);
-        lastEndpoints.put(ad.issuer(), List.copyOf(ad.endpoints()));
-        long issuedMillis = ad.issued().toEpochMilli();
-        Long previousIssue = lastAdIssued.get(ad.issuer());
-        if (previousIssue == null || issuedMillis > previousIssue) {
-            lastAdSeenLocal.put(ad.issuer(), localMillis()); // the drop bound counts from the newest card's arrival
-        }
-        lastAdIssued.merge(ad.issuer(), issuedMillis, Math::max);
-        Map<PeerId, Long> lost = lostMembers.get(runtime.id());
-        if (lost != null) {
-            lost.remove(ad.issuer());
-        }
-        Map<PeerId, Long> lostIssued = lostAdIssued.get(runtime.id());
-        if (lostIssued != null) {
-            lostIssued.remove(ad.issuer());
-        }
-        Map<PeerId, Backoff> schedule = lostSchedule.get(runtime.id());
-        if (schedule != null) {
-            schedule.remove(ad.issuer());
-        }
-        if (retirementList.remove(runtime.id(), ad.issuer())) {
-            LOG.log(System.Logger.Level.INFO, "group " + runtime.id().value() + ": " + ad.issuer().display()
-                    + " is back from retirement");
-        }
-        lastResortSchedule.remove(runtime.id()); // somebody is here: the last resort starts afresh next time
-        if (admission && runtime.membership().member(ad.issuer()).isPresent()) {
-            // The redial table is not reset by an admission: only the end of a link that held 5 s resets it (SeedRedial).
-            newlyAdmitted.computeIfAbsent(runtime.id(), g -> ConcurrentHashMap.newKeySet()).add(ad.issuer());
-            admittedAtMillis.putIfAbsent(new GroupPeer(runtime.id(), ad.issuer()), localMillis());
-            runtime.gossip().topologyChanged();
-            runtime.gossip().memberAdmitted(ad.issuer());
-            wake(runtime.id()); // the newcomer's introduction and its targeted round (EL-L-07, EL-SP-09)
-        }
+        // The card's hints are recorded before the member enters the view: admission wakes the loop, whose
+        // newcomer round (and any periodic round that picks the member) reads its form from these sets, so a
+        // member is never seen without its current card (RE-Q-REL-09; a round toward a wire.ae=2 member in the
+        // text form made its first reconciliation fall back to a text pull).
         if ("1".equals(ad.resourceHints().get(BATCH_HINT))) {
             batchPeers.add(ad.issuer());
         } else {
@@ -8233,6 +8204,39 @@ public final class PeerNode implements AutoCloseable {
         if ((before == null ? 1 : before) != level) {
             appCardVersion.incrementAndGet();
             hintMoved = true;
+        }
+        runtime.membership().onPeerAdvertisement(ad);
+        lastEndpoints.put(ad.issuer(), List.copyOf(ad.endpoints()));
+        long issuedMillis = ad.issued().toEpochMilli();
+        Long previousIssue = lastAdIssued.get(ad.issuer());
+        if (previousIssue == null || issuedMillis > previousIssue) {
+            lastAdSeenLocal.put(ad.issuer(), localMillis()); // the drop bound counts from the newest card's arrival
+        }
+        lastAdIssued.merge(ad.issuer(), issuedMillis, Math::max);
+        Map<PeerId, Long> lost = lostMembers.get(runtime.id());
+        if (lost != null) {
+            lost.remove(ad.issuer());
+        }
+        Map<PeerId, Long> lostIssued = lostAdIssued.get(runtime.id());
+        if (lostIssued != null) {
+            lostIssued.remove(ad.issuer());
+        }
+        Map<PeerId, Backoff> schedule = lostSchedule.get(runtime.id());
+        if (schedule != null) {
+            schedule.remove(ad.issuer());
+        }
+        if (retirementList.remove(runtime.id(), ad.issuer())) {
+            LOG.log(System.Logger.Level.INFO, "group " + runtime.id().value() + ": " + ad.issuer().display()
+                    + " is back from retirement");
+        }
+        lastResortSchedule.remove(runtime.id()); // somebody is here: the last resort starts afresh next time
+        if (admission && runtime.membership().member(ad.issuer()).isPresent()) {
+            // The redial table is not reset by an admission: only the end of a link that held 5 s resets it (SeedRedial).
+            newlyAdmitted.computeIfAbsent(runtime.id(), g -> ConcurrentHashMap.newKeySet()).add(ad.issuer());
+            admittedAtMillis.putIfAbsent(new GroupPeer(runtime.id(), ad.issuer()), localMillis());
+            runtime.gossip().topologyChanged();
+            runtime.gossip().memberAdmitted(ad.issuer());
+            wake(runtime.id()); // the newcomer's introduction and its targeted round (EL-L-07, EL-SP-09)
         }
         if (hintMoved) {
             // A card carried by RUMOR wakes nothing (wakes(kind)), so the spaces' horizon judgement and the AppCard

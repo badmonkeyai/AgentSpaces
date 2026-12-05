@@ -58,6 +58,19 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class RemoteActions {
 
+    /**
+     * The tag that addresses a result to one call (SPEC §10.6, v0.1.39): an invocation writes it on its input with a
+     * fresh value, and a worker carries it onto the answer.
+     */
+    public static final String REPLY_TAG = "aspace.reply";
+
+    /**
+     * The tag naming the calling peer (SPEC §10.6, v0.1.39): a runtime that can cancel work or waits for answers
+     * takes them only from that peer or from its own replicas.
+     */
+    public static final String CALLER_PEER_TAG = "aspace.caller-peer";
+
+
     private final DiscoveryService discovery;
     private final PeerId self;
     private final Map<String, Space> spaces;
@@ -215,7 +228,7 @@ public final class RemoteActions {
                             .orElse(taskSpace);
                     actions.add(new RemoteAction(card, input.get(), output.get(),
                             taskSpace, resultSpace, correlation, writeLease, pair.action(),
-                            addressTags(card, pair.action())));
+                            addressTags(card, pair.action()), self.value()));
                 });
             }
         }

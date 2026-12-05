@@ -127,6 +127,56 @@ class AgentBinderTagsTest {
                 .hasMessageContaining("work");
     }
 
+    public record ReplyTask(String id) {
+    }
+
+    public record ForkTask(String id) {
+    }
+
+    public record OwnTask(String id) {
+    }
+
+    @AgentSpec(name = "answerer", description = "Answers in three ways", goals = {"answer"})
+    public static class Answerer {
+        @SpaceTake(space = "tasks", pollTimeout = "50ms")
+        public Done plain(ReplyTask task) {
+            return new Done(task.id(), "plain");
+        }
+
+        @SpaceTake(space = "tasks", resultSpace = "results", pollTimeout = "50ms")
+        public Entries fork(ForkTask task) {
+            return Entries.of(new Done(task.id() + "-a", "fork"), new Done(task.id() + "-b", "fork"));
+        }
+
+        @SpaceTake(space = "tasks", pollTimeout = "50ms")
+        public Tagged<Done> own(OwnTask task) {
+            return Tagged.of(new Done(task.id(), "own"), "aspace.reply", "the-handlers-own");
+        }
+    }
+
+    /** SPEC §10.6, v0.1.39: an answer carries its input's aspace.reply, unless the handler tagged it itself. */
+    @Test
+    void anAnswerCarriesItsInputsReplyTagOnEveryPath() throws Exception {
+        binder.bind(new Answerer());
+        tasks.write(new ReplyTask("r1"), HOUR, Map.of("aspace.reply", "call-1"));
+        tasks.write(new ForkTask("f1"), HOUR, Map.of("aspace.reply", "call-2"));
+        tasks.write(new OwnTask("o1"), HOUR, Map.of("aspace.reply", "call-3"));
+        tasks.write(new ReplyTask("r2"), HOUR); // an input without the tag: its answer has none
+        await(() -> tasks.readAll(Template.of(Done.class), 10).size() == 3
+                && results.readAll(Template.of(Done.class), 10).size() == 2, Duration.ofSeconds(5));
+
+        Map<String, String> replies = new java.util.HashMap<>();
+        for (Space.Entry<Done> e : tasks.readAllEntries(Template.of(Done.class), 10)) {
+            replies.put(e.value().id(), String.valueOf(e.tags().get("aspace.reply")));
+        }
+        for (Space.Entry<Done> e : results.readAllEntries(Template.of(Done.class), 10)) {
+            replies.put(e.value().id(), String.valueOf(e.tags().get("aspace.reply")));
+        }
+        assertThat(replies).containsEntry("r1", "call-1").containsEntry("f1-a", "call-2")
+                .containsEntry("f1-b", "call-2").containsEntry("o1", "the-handlers-own")
+                .containsEntry("r2", "null");
+    }
+
     @AgentSpec(name = "labeller", description = "Labels what it writes", goals = {"label"})
     public static class Labeller {
         @SpaceTake(space = "tasks", pollTimeout = "50ms")

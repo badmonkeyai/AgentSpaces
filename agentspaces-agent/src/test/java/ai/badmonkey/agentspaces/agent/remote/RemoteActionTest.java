@@ -86,6 +86,33 @@ class RemoteActionTest {
         assertThat(action.goals().get(0)).isEqualTo("goal 0");
     }
 
+    /**
+     * SPEC §10.6, v0.1.39: an invocation writes a fresh aspace.reply and its peer's aspace.caller-peer, and a result
+     * tagged for another call is never taken, even when its shared fields match.
+     */
+    @Test
+    void anInvocationIsTaggedAndTakesOnlyTheResultTaggedForIt() throws Exception {
+        RemoteAction base = action("d", List.of("g"));
+        RemoteAction action = new RemoteAction(base.card(), Task.class, Finding.class, space, space,
+                Correlation.sharedFields(), Lease.of(Duration.ofMinutes(10)), null, Map.of(), "zCallerPeer");
+        Map<String, String> seen = new java.util.concurrent.ConcurrentHashMap<>();
+        Thread worker = Thread.ofVirtual().start(() -> {
+            var taken = space.take(ai.badmonkey.agentspaces.api.space.Template.of(Task.class),
+                    Lease.of(Duration.ofMinutes(1)), Duration.ofSeconds(10)).orElseThrow();
+            seen.putAll(taken.tags());
+            // another call's answer, with matching fields, lands first
+            space.write(new Finding(taken.entry().topic(), "decoy"), Lease.of(Duration.ofMinutes(1)),
+                    Map.of(RemoteActions.REPLY_TAG, "someone-else"));
+            space.complete(taken, new Finding(taken.entry().topic(), "answer"), Lease.of(Duration.ofMinutes(1)),
+                    Map.of(RemoteActions.REPLY_TAG, taken.tags().get(RemoteActions.REPLY_TAG)));
+        });
+        assertThat(action.invoke(new Task("t", 1), Finding.class, Duration.ofSeconds(10)))
+                .contains(new Finding("t", "answer"));
+        worker.join();
+        assertThat(seen).containsEntry(RemoteActions.CALLER_PEER_TAG, "zCallerPeer");
+        assertThat(seen.get(RemoteActions.REPLY_TAG)).hasSize(32);
+    }
+
     /** SPEC §10.6: the action is typed end to end; wrong input or result types fail fast. */
     @Test
     void invocationIsTypedEndToEnd() {

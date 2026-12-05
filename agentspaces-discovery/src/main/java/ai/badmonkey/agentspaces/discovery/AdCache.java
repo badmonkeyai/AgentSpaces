@@ -53,6 +53,10 @@ import java.util.function.Predicate;
  */
 public final class AdCache {
 
+    /** Cards refused for their certificate, logged once each (bounded). */
+    private final java.util.Set<String> refusedCards = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+
     /**
      * The wire form of a cached advertisement: type tag, the exact canonical
      * bytes, the issuer's raw key, and the signature over those bytes.
@@ -290,6 +294,13 @@ public final class AdCache {
                 && card.agentCertificate() != null
                 && !CERTIFICATES.verifyAt(card.agentCertificate(), stored.publicKey(), card.agent(),
                         card.issued(), clock.instant())) {
+            // Said once per card: a client whose card never arrives can see why (a card issued before its
+            // certificate is the usual cause: an issue time rounded down to the second).
+            if (refusedCards.size() < 1024 && refusedCards.add(card.id())) {
+                System.getLogger(AdCache.class.getName()).log(System.Logger.Level.WARNING, "refused card "
+                        + card.id() + " of " + card.agent() + ": its agent certificate does not cover the card's"
+                        + " issue time " + card.issued() + " under the issuer's key");
+            }
             return Optional.empty();
         }
         if (ad instanceof ai.badmonkey.agentspaces.api.ad.AgentCard card

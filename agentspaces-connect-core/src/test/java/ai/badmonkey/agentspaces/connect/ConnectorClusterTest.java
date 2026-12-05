@@ -164,6 +164,13 @@ class ConnectorClusterTest {
         Optional<DataQueryClient.Fetched> refused = client.fetch("finance.accounts.by_owner", Map.of(), Duration.ofSeconds(10));
         assertThat(refused).isPresent();
         assertThat(refused.get().result().error()).isEqualTo("the asset finance.accounts.by_owner needs the parameter owner (it takes owner, status)");
+        // srad/provisional-take.md PT-Q-01, PT-Q-03: the connector took the queries provisionally, and the answer, used at
+        // once, is confirmed in the background with no rival to lose to
+        assertThat(ledgerPeer.data().provisionalTakes()).as("queries taken provisionally").isGreaterThanOrEqualTo(2);
+        assertThat(anas.get().confirmation().toCompletableFuture().get(10, java.util.concurrent.TimeUnit.SECONDS))
+                .isEqualTo(DataQueryClient.Confirmation.CONFIRMED);
+        assertThat(ledgerPeer.data().provisionalRetractions()).isZero();
+        assertThat(client.fetchConfirmed("finance.accounts.by_owner", Map.of("owner", "bob"), Duration.ofSeconds(10))).isPresent();
     }
 
     @Test
@@ -207,6 +214,42 @@ class ConnectorClusterTest {
         } finally {
             second.close();
         }
+    }
+
+    /**
+     * srad/provisional-take.md PT-Q-03 and §5.4, a scripted spoiler: a member answers provisionally, as a connector
+     * whose take will lose; the client returns that answer at once; the member withdraws it, as a lost take does, and
+     * the winner's answer lands. The confirmation says RETRACTED, and asking again finds the winner's answer.
+     */
+    @Test
+    @Timeout(60)
+    void aRetractedProvisionalAnswerIsReportedAndAskingAgainFindsTheWinners() throws Exception {
+        Wired loser = newPeer("loser", 1);
+        Wired agent = newPeer("agent", 2, "loser");
+        tickAll(4);
+        String hash = DataQueryEntries.canonicalHash("orders", Map.of("region", "eu"));
+        var lost = loser.data().write(new DataQueryEntries.DataResult(hash, "orders", List.of(Map.of("id", "1", "by", "loser")), null, "pg-connector"),
+                Lease.of(Duration.ofMinutes(5)), Map.of("queryHash", hash, "aspace.take", "provisional"));
+        tickAll(4);
+
+        DataQueryClient client = new DataQueryClient(agent.data(), "analyst").retractionWindow(Duration.ofSeconds(3));
+        Optional<DataQueryClient.Fetched> first = client.fetch("orders", Map.of("region", "eu"), Duration.ofSeconds(10));
+        assertThat(first).isPresent();
+        assertThat(first.get().result().rows()).singleElement().satisfies(r -> assertThat(r).containsEntry("by", "loser"));
+        assertThat(first.get().confirmation().toCompletableFuture()).as("not judged before the window").isNotDone();
+
+        lost.cancel();   // the retraction, by the result's own writer
+        loser.data().write(new DataQueryEntries.DataResult(hash, "orders", List.of(Map.of("id", "1", "by", "winner")), null, "pg-connector"),
+                Lease.of(Duration.ofMinutes(5)), Map.of("queryHash", hash));
+        tickAll(4);
+        assertThat(first.get().confirmation().toCompletableFuture().get(10, java.util.concurrent.TimeUnit.SECONDS))
+                .isEqualTo(DataQueryClient.Confirmation.RETRACTED);
+
+        Optional<DataQueryClient.Fetched> again = client.fetch("orders", Map.of("region", "eu"), Duration.ofSeconds(10));
+        assertThat(again).isPresent();
+        assertThat(again.get().result().rows()).singleElement().satisfies(r -> assertThat(r).containsEntry("by", "winner"));
+        assertThat(again.get().confirmation().toCompletableFuture().get(10, java.util.concurrent.TimeUnit.SECONDS))
+                .as("a guarded answer is confirmed at once").isEqualTo(DataQueryClient.Confirmation.CONFIRMED);
     }
 
     @Test

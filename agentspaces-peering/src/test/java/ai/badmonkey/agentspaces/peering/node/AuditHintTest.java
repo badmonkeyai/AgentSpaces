@@ -21,6 +21,7 @@ import ai.badmonkey.agentspaces.api.space.ConflictStrategyType;
 import ai.badmonkey.agentspaces.common.codec.CborCodec;
 import ai.badmonkey.agentspaces.common.id.GroupId;
 import ai.badmonkey.agentspaces.identity.PeerIdentity;
+import ai.badmonkey.agentspaces.peering.gossip.GossipBus;
 import ai.badmonkey.agentspaces.peering.membership.GroupMembership;
 import ai.badmonkey.agentspaces.peering.wire.Bodies;
 import ai.badmonkey.agentspaces.peering.wire.Envelope;
@@ -98,6 +99,29 @@ class AuditHintTest {
         assertThat(rb.gossip().audits(a.peerId())).as("b audits nobody").isFalse();
         assertThat(ra.gossip().auditSessions()).isEqualTo(4);
         assertThat(ra.gossip().auditBudget()).isEqualTo(1L << 20);
+    }
+
+    /**
+     * A member enters the view already read as on {@code wire.ae=2}: admission wakes the node's loop (the view's change
+     * signal, then the newcomer round), and a round toward the newcomer reads its form from the card's hints, so those
+     * are recorded first. Read at the change signal itself, the moment the loop is woken, the form is the audit's. When
+     * the hints came after admission, the newcomer round could go out in the hashed form toward an auditing member,
+     * which answered a root, and the stream fell back to a text pull (the Rust interop audit's rare failure).
+     */
+    @Test
+    void aMemberEntersTheViewWithItsCardsFormAlreadyRead() throws IOException {
+        PeerNode a = node("a", 1, true);
+        PeerNode c = node("c", 3, true);
+        GroupRuntime ra = a.joinGroup(groupAd, GroupMembership.Config.defaults(), List.of());
+        Map<String, GossipBus.Form> atAdmission = new java.util.concurrent.ConcurrentHashMap<>();
+        // Stands in for the node's own wake: the test drives the loop by tick(), and reads the form when woken.
+        ra.membership().onChange(() -> ra.membership().allMembers().stream()
+                .filter(m -> !m.id().equals(a.peerId()))
+                .forEach(m -> atAdmission.putIfAbsent(m.id().value(), ra.gossip().formToward(m.id()))));
+        c.joinGroup(groupAd, GroupMembership.Config.defaults(), List.of(new PeerAdvertisement.Endpoint("mem", "a", 0)));
+        tickAll(4);
+        assertThat(atAdmission).as("the view changed with c in it").containsKey(c.peerId().value());
+        assertThat(atAdmission.get(c.peerId().value())).isEqualTo(GossipBus.Form.TREE);
     }
 
     @Test

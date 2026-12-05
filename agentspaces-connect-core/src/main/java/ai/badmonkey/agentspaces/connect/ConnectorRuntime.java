@@ -520,7 +520,10 @@ public final class ConnectorRuntime implements AutoCloseable {
                     awaitAssets(serveAssets, seen);
                     continue;
                 }
-                taken = dataSpace.take(mine, Lease.of(QUERY_TAKE_LEASE), Duration.ofSeconds(1));
+                // srad/provisional-take.md PT-Q-01: a query is a read, so it is answered at once and its race settles
+                // after; an invocation, which acts, keeps the guarded take (PT-Q-02)
+                taken = dataSpace.take(mine, Lease.of(QUERY_TAKE_LEASE), Duration.ofSeconds(1),
+                        ai.badmonkey.agentspaces.api.space.TakeMode.PROVISIONAL);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
@@ -659,7 +662,7 @@ public final class ConnectorRuntime implements AutoCloseable {
                 // it is claimed (issue #16 §9.3), and the scope is judged against the requesting
                 // entry's signer (appendix F).
                 requesters = new HashMap<>();
-                if (!(space instanceof ReplicatedSpace)) {
+                if (ReplicatedSpace.replicaOf(space).isEmpty()) {   // a per-agent view reads its replica's records
                     for (Space.Issued<AssetInvocation> issued : space.readAllIssued(mine, 64)) {
                         requesters.put(issued.entry().invocationId(), issued.issuer().peer());
                     }
@@ -716,7 +719,9 @@ public final class ConnectorRuntime implements AutoCloseable {
         PeerId requester;
         AgentId signer = null;
         byte[] signerKey = null;
-        if (space instanceof ReplicatedSpace replicated) {
+        Optional<ReplicatedSpace> replica = ReplicatedSpace.replicaOf(space);   // the replica, or the one behind this agent's view
+        if (replica.isPresent()) {
+            ReplicatedSpace replicated = replica.get();
             Optional<ai.badmonkey.agentspaces.api.entry.EntryRecord> record = replicated.recordOf(taken.entryId());
             signer = record.map(ai.badmonkey.agentspaces.api.entry.EntryRecord::issuer).orElse(null);
             requester = signer == null ? null : signer.peer();

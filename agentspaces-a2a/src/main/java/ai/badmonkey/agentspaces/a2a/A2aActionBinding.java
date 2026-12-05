@@ -56,8 +56,8 @@ import java.util.function.Supplier;
  *   <li>A data part decodes to the consumed record, strictly (every component, nothing it does not name); a lone text
  *       part fills a record with one {@code String} component; anything else is refused naming the record.</li>
  *   <li>The entry is written into the action's space, addressed as its kind requires ({@code aspace.action} for an
- *       {@code embabel-action}), with {@code a2a.task}, {@code aspace.session} (the caller's {@code contextId}, which
- *       continues one conversation across tasks) and {@code a2a.caller}.</li>
+ *       {@code embabel-action}), with {@code a2a.task}, {@code aspace.session} (the caller's {@code contextId}
+ *       under the caller's name, which continues one conversation across tasks) and {@code a2a.caller}.</li>
  *   <li>State reads out of the space: the entry readable is {@code submitted}, claimed is {@code working}, a result of
  *       the produced type tagged with the task is {@code completed} with one artifact of one part (a text part for a
  *       record of one {@code String}, else a data part, as Spring AI Agent's own A2A server answers), and an entry
@@ -74,8 +74,23 @@ public final class A2aActionBinding implements A2aTasks {
     public static final String TASK_TAG = "a2a.task";
     /** The tag naming the authenticated caller. */
     public static final String CALLER_TAG = "a2a.caller";
-    /** The tag naming the conversation: the caller's {@code contextId}. */
+    /** The tag naming the peer that wrote a task's entry, the only peer besides the runtime that may cancel it. */
+    public static final String CALLER_PEER_TAG = "aspace.caller-peer";
+
+    /** The tag naming the conversation: the caller's {@code contextId}, scoped to the caller. */
     public static final String SESSION_TAG = "aspace.session";
+
+    /**
+     * The session a task's entries carry: an authenticated caller's {@code contextId} under the caller's name, so one
+     * partner naming another's {@code contextId} never joins that conversation; the bare {@code contextId} otherwise.
+     *
+     * @param caller    the authenticated subject, or null or blank
+     * @param contextId the caller's {@code contextId}
+     * @return the session id
+     */
+    public static String sessionOf(String caller, String contextId) {
+        return caller == null || caller.isBlank() ? contextId : caller + "/" + contextId;
+    }
     /** The tag addressing an {@code embabel-action}'s input (SPEC §10.6). */
     public static final String ACTION_TAG = "aspace.action";
 
@@ -122,6 +137,8 @@ public final class A2aActionBinding implements A2aTasks {
      * @param loader    where the actions' record classes are loaded from
      * @param clock     the space's clock
      */
+    private volatile String callerPeer = "";
+
     public A2aActionBinding(Supplier<List<AgentCard>> cards, Function<String, Space> spaces, Lease taskLease,
                             ClassLoader loader, InstantSource clock) {
         this.cards = Objects.requireNonNull(cards, "cards");
@@ -129,6 +146,18 @@ public final class A2aActionBinding implements A2aTasks {
         this.taskLease = Objects.requireNonNull(taskLease, "taskLease");
         this.loader = Objects.requireNonNull(loader, "loader");
         this.clock = Objects.requireNonNull(clock, "clock");
+    }
+
+    /**
+     * Names this gateway's peer on every entry it writes ({@link #CALLER_PEER_TAG}), so a runtime that honours the tag
+     * takes cancels and answers for those runs only from this peer, which also writes them.
+     *
+     * @param peerId this peer's id
+     * @return this binding
+     */
+    public A2aActionBinding callerPeer(String peerId) {
+        this.callerPeer = peerId == null ? "" : peerId;
+        return this;
     }
 
     /**
@@ -180,7 +209,10 @@ public final class A2aActionBinding implements A2aTasks {
             tags.put(ACTION_TAG, chosen.card().agent().localName() + "." + chosen.action().name());
         }
         tags.put(TASK_TAG, taskId);
-        tags.put(SESSION_TAG, contextId);
+        tags.put(SESSION_TAG, sessionOf(caller, contextId));
+        if (!callerPeer.isEmpty()) {
+            tags.put(CALLER_PEER_TAG, callerPeer);
+        }
         if (caller != null && !caller.isBlank()) {
             tags.put(CALLER_TAG, caller);
         }
@@ -303,7 +335,7 @@ public final class A2aActionBinding implements A2aTasks {
         }
         Map<String, String> tags = new LinkedHashMap<>();
         tags.put(TASK_TAG, message.taskId());
-        tags.put(SESSION_TAG, tracked.contextId());
+        tags.put(SESSION_TAG, sessionOf(tracked.caller(), tracked.contextId()));
         if (!tracked.caller().isEmpty()) {
             tags.put(CALLER_TAG, tracked.caller());
         }

@@ -46,8 +46,12 @@ class SpaceDefaultsTest {
             return Optional.empty();
         }
         @Override public <T> List<T> readAll(Template<T> template, int limit) { return List.of(); }
+        /** What readAllIssued returns, in order, cut at its limit; empty unless a test fills it. */
+        List<Issued<?>> issued = List.of();
+
+        @SuppressWarnings({"unchecked", "rawtypes"})
         @Override public <T> List<Issued<T>> readAllIssued(Template<T> template, int limit) {
-            return List.of();
+            return (List) issued.subList(0, Math.min(limit, issued.size()));
         }
         @Override public <T> Optional<TakenEntry<T>> take(Template<T> template, Lease takeLease,
                                                           Duration timeout) {
@@ -94,5 +98,25 @@ class SpaceDefaultsTest {
     void writerStaysEmptyByDefault() {
         org.assertj.core.api.Assertions.assertThat(new Minimal().writer())
                 .isEqualTo(Optional.<AgentId>empty());
+    }
+
+    /** The writer-filtered read's default: correct for any space, the writer judged before the limit (S-8, 2026-12-05). */
+    @Test
+    void theWriterFilteredReadsDefaultJudgesTheWriterBeforeTheLimit() {
+        Minimal space = new Minimal();
+        ai.badmonkey.agentspaces.common.id.AgentId trusted = new ai.badmonkey.agentspaces.common.id.AgentId(ai.badmonkey.agentspaces.common.id.PeerId.of("zTrusted"), "console");
+        ai.badmonkey.agentspaces.common.id.AgentId other = new ai.badmonkey.agentspaces.common.id.AgentId(ai.badmonkey.agentspaces.common.id.PeerId.of("zOther"), "flooder");
+        List<Space.Issued<?>> all = new java.util.ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            all.add(new Space.Issued<>("junk-" + i, other));
+        }
+        all.add(new Space.Issued<>("placement", trusted));
+        space.issued = all;
+
+        org.assertj.core.api.Assertions.assertThat(space.readAllIssued(Template.of(String.class), trusted::equals, 1))
+                .extracting(Space.Issued::entry).containsExactly("placement");
+        org.assertj.core.api.Assertions.assertThat(space.readAllIssued(Template.of(String.class), other::equals, 3)).hasSize(3);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> space.readAllIssued(Template.of(String.class), trusted::equals, 0))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

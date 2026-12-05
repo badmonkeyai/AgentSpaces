@@ -646,6 +646,29 @@ public final class AgentSpaces implements AutoCloseable {
             return binder.bind(agent, name);
         }
 
+        /**
+         * Binds an agent made of typed takes: work that is not an annotated method, such as a Spring AI Agent built by
+         * a builder or a closure (srad/agentspaces-springai-agent.md §3.7). One card, one action per take.
+         *
+         * @param takes the agent
+         * @return the binding
+         */
+        public AgentBinder.Bound bindTakes(ai.badmonkey.agentspaces.agent.spi.TypedTakes takes) {
+            return binder.bindTakes(null, takes);
+        }
+
+        /**
+         * Binds typed takes as one agent under a name.
+         *
+         * @param agentName the agent's local name
+         * @param takes     the takes
+         * @return the binding
+         */
+        public AgentBinder.Bound bindTakes(String agentName, List<ai.badmonkey.agentspaces.agent.spi.TypedTake> takes) {
+            return binder.bindTakes(agentName, new ai.badmonkey.agentspaces.agent.spi.TypedTakes(agentName, "", List.of(),
+                    Map.of(), takes));
+        }
+
         // -------------------------------------------------- capabilities (§10.5)
 
         /**

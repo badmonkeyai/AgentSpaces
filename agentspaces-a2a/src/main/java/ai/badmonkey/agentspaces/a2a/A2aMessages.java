@@ -69,22 +69,65 @@ public final class A2aMessages {
         public static final String CANCELED = "canceled";
         /** The entry's write lease lapsed before any agent took it. */
         public static final String FAILED = "failed";
+        /** The run waits for the caller's answer: a follow-up message on the task resumes it. */
+        public static final String INPUT_REQUIRED = "input-required";
 
         private States() {
         }
     }
 
     /**
-     * One content part; the v0.1 binding speaks text parts.
+     * One content part: text, or structured data (a typed action's record as JSON).
      *
-     * @param kind {@code "text"}
-     * @param text the content
+     * @param kind     {@code "text"} or {@code "data"}
+     * @param text     a text part's content, or null
+     * @param data     a data part's content (a JSON tree or a map), or null
+     * @param metadata the part's metadata, or null
      */
-    public record Part(String kind, String text) {
+    @com.fasterxml.jackson.annotation.JsonInclude(
+            com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    public record Part(String kind, String text, Object data, Map<String, Object> metadata) {
+
+        /** A part of the text binding's shape. */
+        public Part(String kind, String text) {
+            this(kind, text, null, null);
+        }
 
         /** Returns a text part. */
         public static Part text(String text) {
             return new Part("text", text);
+        }
+
+        /** Returns a data part. */
+        public static Part ofData(Object data) {
+            return new Part("data", null, data, null);
+        }
+    }
+
+    /**
+     * A message as a caller sent it: on a new task, or, with {@code taskId}, a follow-up on one.
+     *
+     * @param taskId    the task it follows up, or null for a new task
+     * @param contextId the caller's context, or null for a new one
+     * @param parts     its parts, text and data
+     */
+    public record Incoming(String taskId, String contextId, List<Part> parts) {
+
+        /** Normalizes absent parts. */
+        public Incoming {
+            parts = parts == null ? List.of() : List.copyOf(parts);
+        }
+
+        /** The first text part's text, if any. */
+        public java.util.Optional<String> firstText() {
+            return parts.stream().filter(p -> "text".equals(p.kind()) && p.text() != null).map(Part::text)
+                    .findFirst();
+        }
+
+        /** The first data part's content, if any. */
+        public java.util.Optional<Object> firstData() {
+            return parts.stream().filter(p -> "data".equals(p.kind()) && p.data() != null).map(Part::data)
+                    .findFirst();
         }
     }
 

@@ -91,11 +91,13 @@ class A2aTranslatorTest {
         AgentCard source = card(List.of("research"));
         A2aAgentCard a2a = A2aTranslator.translate(source, "http://gw:8080", "Acme");
 
-        // A2A 1.0: both interfaces at the agent's one URL, 1.0 preferred; 0.3's
-        // top-level fields describe the 0.3 interface for 0.3 clients
+        // A2A 1.0: every interface at the agent's one URL, JSON-RPC first (1.0, then
+        // 0.3), then 1.0's HTTP+JSON binding (0.8.0); 0.3's top-level fields
+        // describe the 0.3 interface for 0.3 clients
         assertThat(a2a.supportedInterfaces()).containsExactly(
                 new A2aAgentCard.Interface("http://gw:8080/agents/researcher", "JSONRPC", "1.0"),
-                new A2aAgentCard.Interface("http://gw:8080/agents/researcher", "JSONRPC", "0.3"));
+                new A2aAgentCard.Interface("http://gw:8080/agents/researcher", "JSONRPC", "0.3"),
+                new A2aAgentCard.Interface("http://gw:8080/agents/researcher", "HTTP+JSON", "1.0"));
         assertThat(a2a.protocolVersion()).isEqualTo("0.3");
         assertThat(a2a.url()).isEqualTo("http://gw:8080/agents/researcher");
         assertThat(a2a.preferredTransport()).isEqualTo("JSONRPC");

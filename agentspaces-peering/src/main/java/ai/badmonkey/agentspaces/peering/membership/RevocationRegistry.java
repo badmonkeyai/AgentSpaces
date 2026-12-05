@@ -207,6 +207,18 @@ public final class RevocationRegistry implements ReconcilableState {
      * @param rotated the revoked peer
      * @return the replacement identity, when known
      */
+    /**
+     * The signed revocation this registry accepted for a peer, as every member verifies it: what a member sends the
+     * revoked peer itself, so it learns why the group cut it off (srad/card-deployer.md SP-11).
+     *
+     * @param peer the revoked peer
+     * @return the signed revocation, or empty when the peer is not revoked here
+     */
+    public Optional<SignedRevocation> signedFor(PeerId peer) {
+        Accepted a = accepted.get(peer);
+        return a == null ? Optional.empty() : Optional.of(a.signed());
+    }
+
     public Optional<PeerId> successorOf(PeerId rotated) {
         Accepted entry = accepted.get(rotated);
         return entry == null ? Optional.empty()

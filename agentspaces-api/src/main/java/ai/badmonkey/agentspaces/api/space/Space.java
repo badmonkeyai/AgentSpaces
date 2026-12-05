@@ -161,6 +161,40 @@ public interface Space {
     <T> List<Issued<T>> readAllIssued(Template<T> template, int limit);
 
     /**
+     * Non-destructive match returning up to {@code limit} entries present now whose
+     * authenticated writer {@code issuer} accepts, each paired with that writer. The
+     * writer is judged before the limit applies, so entries other members wrote never
+     * push a trusted writer's entries out of the result: a reader that trusts one
+     * writer (a configuration issuer, a console's bridge) cannot be flooded by the
+     * rest of the group. Local only; nothing crosses the wire.
+     *
+     * <p>This default reads every match and filters, which is correct for any space;
+     * the spaces of this library judge the writer while they scan, before decoding.
+     *
+     * @param template the template to match
+     * @param issuer   the writers whose entries count; called with each entry's authenticated issuer
+     * @param limit    the maximum number of entries to return
+     * @param <T>      the entry type
+     * @return the matching entries the issuer test accepts, possibly empty
+     */
+    default <T> List<Issued<T>> readAllIssued(Template<T> template, java.util.function.Predicate<AgentId> issuer, int limit) {
+        java.util.Objects.requireNonNull(issuer, "issuer");
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be positive: " + limit);
+        }
+        List<Issued<T>> out = new java.util.ArrayList<>();
+        for (Issued<T> i : readAllIssued(template, Integer.MAX_VALUE)) {
+            if (i.issuer() != null && issuer.test(i.issuer())) {
+                out.add(i);
+                if (out.size() == limit) {
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
      * One matched entry with the metadata its record carries (issue #16 §9.2):
      * the decoded value, the entry id, the authenticated issuer and how far it
      * is attested, the tags, the lease in force, and the issue stamp. An

@@ -142,6 +142,27 @@ public interface Authorizer {
     }
 
     /**
+     * Whether an agent, authenticated by the key it signed with, may perform an
+     * operation in a scope (srad/card-deployer.md CDP-I-03): the question an
+     * enforcement point asks when it holds the signed request itself, as a
+     * connector does for an invocation. {@code attestingKey} is the agent's own
+     * key the replica verified the request against and the agent's peer
+     * certified (an {@code AGENT_ATTESTED} entry), or null for a request its
+     * peer asserted. A peer can certify keys for any name of its own, so an
+     * authorizer that binds a privilege to one agent binds it to that key, not
+     * to the name alone. The default is today's answer, the agent's peer's.
+     *
+     * @param agent        the agent that signed the request
+     * @param attestingKey its raw public key that signed it, or null
+     * @param operation    the privileged operation
+     * @param scope        the operation's scope
+     * @return whether the agent is permitted
+     */
+    default boolean permits(AgentId agent, byte[] attestingKey, Operation operation, String scope) {
+        return permits(agent.peer(), operation, scope);
+    }
+
+    /**
      * The granularity at which this authorizer answers for an operation and
      * scope; {@link Granularity#PEER} unless agent-level grants exist.
      *

@@ -124,8 +124,20 @@ class A2aVersionOneTest {
     private static String send(String method, String text) {
         return """
                 {"jsonrpc":"2.0","id":1,"method":"%s","params":{"message":
-                {"role":"ROLE_USER","parts":[{"text":"%s"}],"messageId":"m1"}}}"""
+                {"role":"ROLE_USER","parts":[{"text":"%s"}],"messageId":"m1"},
+                "configuration":{"returnImmediately":true}}}"""
                 .formatted(method, text);
+    }
+
+    @Test
+    void sendMessageWaitsForTheTaskToEndUnlessAskedToReturnImmediately() throws Exception {
+        // A2A 1.0 §3.2.2: returnImmediately defaults to false, so the send returns the finished task
+        work("done", 200, 100);
+        JsonNode sent = rpc("1.0", """
+                {"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":
+                {"role":"ROLE_USER","parts":[{"text":"wait for me"}],"messageId":"m2"}}}""");
+        assertThat(sent.path("result").path("task").path("status").path("state").asText())
+                .isEqualTo("TASK_STATE_COMPLETED");
     }
 
     private static String call(String method, String params) {
@@ -159,7 +171,9 @@ class A2aVersionOneTest {
         JsonNode card = json.readTree(http.send(HttpRequest.newBuilder(URI.create(endpoint())).build(),
                 HttpResponse.BodyHandlers.ofString()).body());
         JsonNode interfaces = card.get("supportedInterfaces");
-        assertThat(interfaces).hasSize(2);
+        assertThat(interfaces).hasSize(3);
+        assertThat(interfaces.get(2).get("protocolBinding").asText()).isEqualTo("HTTP+JSON");
+        assertThat(interfaces.get(2).get("protocolVersion").asText()).isEqualTo("1.0");
         String advertised = interfaces.get(0).get("url").asText();
         assertThat(advertised).endsWith(":" + port + "/agents/worker");
         assertThat(interfaces.get(0).get("protocolBinding").asText()).isEqualTo("JSONRPC");

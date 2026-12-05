@@ -3667,7 +3667,7 @@ public final class PeerNode implements AutoCloseable {
         }
         RevocationRegistry revocations = new RevocationRegistry(groupAd,
                 revocationValidator, codec, time,
-                ad -> onPeerRevoked(membership, ad));
+                ad -> onPeerRevoked(groupId, membership, ad));
         ai.badmonkey.agentspaces.peering.membership.CredentialRevocationRegistry credentialRevocations =
                 new ai.badmonkey.agentspaces.peering.membership.CredentialRevocationRegistry(groupAd,
                         credentialRevocationValidator, codec, time);
@@ -7287,14 +7287,41 @@ public final class PeerNode implements AutoCloseable {
         }
     }
 
-    /** Enforcement when a revocation lands: evict, cut the link, and log. */
-    private void onPeerRevoked(GroupMembership membership,
+    /** How long a link to a revoked peer stays open after the notice is sent, so the notice is written before it closes. */
+    static final Duration REVOKED_NOTICE_GRACE = Duration.ofSeconds(1);
+
+    /**
+     * Enforcement when a revocation lands: tell the revoked peer, evict, cut the link, and log. The notice (SP-11 of
+     * srad/card-deployer.md) is the signed revocation itself, on the revocation stream with no hops left, so the revoked
+     * peer records why the group cut it off and its host can stop what it runs for the group; before it, a revoked peer
+     * was cut off by every member and never learned of it. The link closes {@link #REVOKED_NOTICE_GRACE} later so the
+     * notice is written first; meanwhile nothing the peer sends is taken (it is evicted, and its frames are refused at
+     * dispatch). A node that learns of its own revocation records it and does nothing more.
+     */
+    private void onPeerRevoked(GroupId groupId, GroupMembership membership,
                                ai.badmonkey.agentspaces.api.ad.RevocationAdvertisement ad) {
+        if (ad.revoked().equals(peerId())) {
+            LOG.log(System.Logger.Level.ERROR, "this peer was revoked from group " + groupId.value()
+                    + " by the trust root (" + ad.reason() + ")");
+            return;
+        }
+        GroupRuntime runtime = groups.get(groupId);
+        if (runtime != null) {
+            runtime.revocations().signedFor(ad.revoked()).ifPresent(signed -> {
+                try {
+                    // straight onto the link still open: a coalesced frame drains by peer later, after the link is gone
+                    sendNow(groupId, ad.revoked(), Envelope.Kind.RUMOR, new Bodies.Rumor(REVOCATION_STREAM,
+                            "revocation:" + ad.revoked().value(), 0, codec.toBytes(signed)), null);
+                } catch (RuntimeException e) {
+                    LOG.log(System.Logger.Level.DEBUG, "the revocation notice to " + ad.revoked().display() + " was not sent: " + e);
+                }
+            });
+        }
         membership.evict(ad.revoked());
         TransportConnection connection = connections.remove(ad.revoked());
         if (connection != null) {
             linksChanged();
-            connection.close();
+            time.schedule(REVOKED_NOTICE_GRACE, connection::close);
         }
         LOG.log(System.Logger.Level.WARNING,
                 "peer " + ad.revoked().display() + " revoked by the trust root ("

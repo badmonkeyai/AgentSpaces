@@ -306,6 +306,13 @@ public final class Authorizers {
                         && all().stream().anyMatch(a -> a.permits(agent, operation, scope));
             }
 
+            @Override
+            public boolean permits(AgentId agent, byte[] attestingKey, Operation operation, String scope) {
+                return views().stream().noneMatch(v -> v.revoked(agent.peer())
+                        || attestingKey != null && v.revoked(agent, attestingKey))
+                        && all().stream().anyMatch(a -> a.permits(agent, attestingKey, operation, scope));
+            }
+
             /** The union speaks per agent as soon as any group's authorizer does. */
             @Override
             public Granularity granularity(Operation operation, String scope) {

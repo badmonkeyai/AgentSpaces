@@ -301,6 +301,60 @@ class AssetInvocationsClusterTest {
     }
 
     /**
+     * srad/card-deployer.md CDP-I-03: on a replica the gate judges the agent that signed the invocation with the key it
+     * signed with, so two agents of one peer (two cards of one card host) hold different privileges. A peer can certify
+     * keys for any of its names, so a second key it mints under the granted agent's name earns nothing, and neither does
+     * the peer itself.
+     */
+    @Test
+    @Timeout(300)
+    void theGateJudgesTheSigningAgentByTheKeyItSignedWith() throws Exception {
+        Wired connectorPeer = newPeer("conn", 1);
+        Wired host = newPeer("host", 2, "conn");
+        tickAll(4);
+        PeerId connectorId = connectorPeer.identity().peerId();
+        ai.badmonkey.agentspaces.api.spi.AgentIdentity helperA = host.identity().renewingSubordinate("helper-a", Duration.ofHours(1), clock);
+        ai.badmonkey.agentspaces.api.spi.AgentIdentity helperB = host.identity().renewingSubordinate("helper-b", Duration.ofHours(1), clock);
+        ai.badmonkey.agentspaces.api.spi.AgentIdentity forged = host.identity().renewingSubordinate("helper-a", Duration.ofHours(1), clock);   // the peer's second key for the name
+        assertThat(forged.publicKey()).isNotEqualTo(helperA.publicKey());
+        List<String> asked = new CopyOnWriteArrayList<>();
+        Authorizer authorizer = new Authorizer() {
+            @Override
+            public boolean permits(PeerId peer, Operation operation, String scope) {
+                return operation == Operation.CONNECTOR_SERVE && connectorId.equals(peer);
+            }
+
+            @Override
+            public boolean permits(ai.badmonkey.agentspaces.common.id.AgentId agent, byte[] attestingKey, Operation operation, String scope) {
+                asked.add(agent.localName() + (attestingKey == null ? " (asserted)" : java.util.Arrays.equals(attestingKey, helperA.publicKey())
+                        ? " (helper-a's key)" : java.util.Arrays.equals(attestingKey, helperB.publicKey()) ? " (helper-b's key)" : " (another key)"));
+                return operation == Operation.CONNECTOR_INVOKE && agent.equals(helperA.id()) && java.util.Arrays.equals(attestingKey, helperA.publicKey());
+            }
+        };
+        InventoryProvider provider = new InventoryProvider();
+        connector = new ConnectorRuntime(connectorPeer.data(), connectorPeer.discovery(), connectorPeer.identity(),
+                "cell-connector", provider, groupId, clock, Duration.ofMinutes(1)).authorizer(authorizer);
+        connector.start();
+        tickAll(2);
+        AssetCard card = host.discovery().find(AssetCard.class, c -> true).getFirst();
+
+        AssetInvocationResult granted = answered("connect.invoke.agent-key", AssetInvocations.invoke(host.data().as(helperA), card, "reserve",
+                Map.of("qty", "1"), Duration.ofSeconds(30)));
+        assertThat(granted.ok()).as("helper-a, signing with its own key").isTrue();
+        for (var who : List.of(helperB, forged)) {
+            AssetInvocationResult refused = answered("connect.invoke.agent-key-refused", AssetInvocations.invoke(host.data().as(who), card,
+                    "reserve", Map.of("qty", "1"), Duration.ofSeconds(30)));
+            assertThat(refused.error()).as("%s", who.id()).isEqualTo("refused-scope");
+        }
+        AssetInvocationResult asserted = answered("connect.invoke.peer-asserted", AssetInvocations.invoke(host.data(), card, "reserve",
+                Map.of("qty", "1"), Duration.ofSeconds(30)));
+        assertThat(asserted.error()).as("the peer itself, asserting").isEqualTo("refused-scope");
+        assertThat(provider.reserved).as("only helper-a's ran").hasSize(1);
+        assertThat(asked).as("the gate saw each signer and its key").contains("helper-a (helper-a's key)", "helper-b (helper-b's key)",
+                "helper-a (another key)").anyMatch(a -> a.endsWith("(asserted)"));
+    }
+
+    /**
      * The requester is the signer of the invocation the connector took (PDT 2 follow-ups, 2026-11-09, adversary of
      * F1: a store's {@code pin} invoke charges the invocation's signer). A writer that copies another member's
      * invocation id under its own parameters runs them under its own name, so it borrows no grant.

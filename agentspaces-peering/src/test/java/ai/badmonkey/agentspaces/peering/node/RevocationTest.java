@@ -126,6 +126,27 @@ class RevocationTest {
                 .isTrue();
     }
 
+    /**
+     * srad/card-deployer.md SP-11: the revoked peer is told. Every member that accepts the revocation sends the signed
+     * revocation to the revoked peer before it cuts the link, so the revoked peer records why the group cut it off (and
+     * its host can stop what it runs there); before, it was cut off by everyone and never learned of it.
+     */
+    @Test
+    void theRevokedPeerLearnsOfItsOwnRevocation() throws Exception {
+        Peer founder = peer(founderId, "f", 1);
+        Peer victim = peer(PeerIdentity.generate(), "v", 3, "f");
+        tickAll(6);
+        assertThat(victim.runtime().revocationView().revoked(victim.node().peerId())).isFalse();
+
+        assertThat(founder.runtime().revoke(victim.node().peerId(), "evicted")).isPresent();
+        tickAll(4);
+
+        assertThat(victim.runtime().revocationView().revoked(victim.node().peerId()))
+                .as("the revoked peer holds the founder's revocation of itself").isTrue();
+        assertThat(founder.runtime().membership().member(victim.node().peerId()))
+                .as("and is evicted as before").isEmpty();
+    }
+
     @Test
     void aNonFounderRevocationIsRefusedEverywhere() throws Exception {
         Peer founder = peer(founderId, "f", 1);

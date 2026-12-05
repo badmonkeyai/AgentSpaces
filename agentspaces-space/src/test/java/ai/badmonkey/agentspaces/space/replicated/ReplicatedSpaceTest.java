@@ -226,6 +226,32 @@ class ReplicatedSpaceTest {
         assertThat(reappeared.details().lease().kind()).isEqualTo(LeaseKind.WRITE);
     }
 
+    /**
+     * The writer-filtered read: the writer is judged before the limit, so entries another
+     * agent wrote, however many, never push the trusted writer's out of the result (the
+     * card deployer's security review of 2026-12-05, S-8); the per-agent view does the same.
+     */
+    @Test
+    void aWriterFilteredReadIsNeverFloodedOutByOtherWriters() {
+        Space flooder = space.as(identity.subordinate("flooder", clock.instant(), Duration.ofHours(1)));
+        for (int i = 0; i < 20; i++) {
+            flooder.write(new TaskEntry("junk-" + i, i), MINUTES_30);
+        }
+        space.write(new TaskEntry("trusted", 99), MINUTES_30);
+        java.util.function.Predicate<ai.badmonkey.agentspaces.common.id.AgentId> worker = identity.agent("worker")::equals;
+
+        assertThat(space.readAllIssued(Template.of(TaskEntry.class), 5)).as("the unfiltered read, flooded")
+                .extracting(i -> i.entry().topic()).doesNotContain("trusted");
+        assertThat(space.readAllIssued(Template.of(TaskEntry.class), worker, 5)).singleElement().satisfies(i -> {
+            assertThat(i.entry().topic()).isEqualTo("trusted");
+            assertThat(i.issuer()).isEqualTo(identity.agent("worker"));
+        });
+        assertThat(flooder.readAllIssued(Template.of(TaskEntry.class), worker, 5)).as("through a per-agent view")
+                .extracting(i -> i.entry().topic()).containsExactly("trusted");
+        assertThat(space.readAllIssued(Template.of(TaskEntry.class), identity.agent("flooder")::equals, 3)).hasSize(3);
+        assertThatThrownBy(() -> space.readAllIssued(Template.of(TaskEntry.class), worker, 0)).isInstanceOf(IllegalArgumentException.class);
+    }
+
     /** readAllEntries returns the record's metadata with the readAll visibility rule; readAllIssued is unchanged. */
     @Test
     void readAllEntriesReturnsTheRecordsMetadata() {

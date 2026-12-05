@@ -144,7 +144,15 @@ final class A2aWire {
 
     private ObjectNode part(A2aMessages.Part part) {
         ObjectNode out = json.createObjectNode();
-        out.put("text", part.text());
+        if ("data".equals(part.kind())) {
+            out.set("data", json.valueToTree(part.data()));
+            out.put("mediaType", "application/json");
+        } else {
+            out.put("text", part.text());
+        }
+        if (part.metadata() != null && !part.metadata().isEmpty()) {
+            out.set("metadata", json.valueToTree(part.metadata()));
+        }
         return out;
     }
 

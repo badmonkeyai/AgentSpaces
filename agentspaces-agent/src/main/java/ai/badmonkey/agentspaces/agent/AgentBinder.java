@@ -866,6 +866,10 @@ public final class AgentBinder implements AutoCloseable {
      */
     public Bound bind(Object agent, String name, Map<String, String> overrides, Map<String, String> recordTags) {
         Objects.requireNonNull(agent, "agent");
+        if (agent instanceof ai.badmonkey.agentspaces.agent.spi.TypedTakes typed) {
+            // A flow places typed takes as stages in its lane (srad/agentspaces-springai-agent.md SAA-S-08).
+            return bindTakes(name, typed.asStages(), overrides, recordTags);
+        }
         Map<String, String> effective = overrides == null ? Map.of() : Map.copyOf(overrides);
         if (!effective.isEmpty()) {
             Overrides.check(agent.getClass(), effective);
@@ -884,6 +888,9 @@ public final class AgentBinder implements AutoCloseable {
 
     public Bound bind(Object agent, String name) {
         Objects.requireNonNull(agent, "agent");
+        if (agent instanceof ai.badmonkey.agentspaces.agent.spi.TypedTakes typed) {
+            return bindTakes(name, typed, Map.of(), Map.of());
+        }
         everBound = true;
         Class<?> type = agent.getClass();
         Spec spec = findSpec(type);
@@ -1227,6 +1234,183 @@ public final class AgentBinder implements AutoCloseable {
         publishCard(handle);
         bound.add(handle);
         return handle;
+    }
+
+    /** The attributes a flow may override on a typed take, keyed {@code <take>.<attribute>} or {@code <attribute>}. */
+    private static final Set<String> TYPED_TAKE_OVERRIDES = Set.of("space", "lease", "pollTimeout", "concurrency",
+            "resultSpace", "resultLease", "description", "cost");
+
+    /**
+     * Binds an agent made of {@link ai.badmonkey.agentspaces.agent.spi.TypedTake}s (srad/agentspaces-springai-agent.md
+     * §3.7, decision 2): one card under the agent's name, one action per take (kind {@code take}, or
+     * {@code embabel-action} for a scoped take), and one take loop per take and unit of concurrency, run through the
+     * same loop, crash semantics and result writing as a {@code @SpaceTake} method. No wire change: the card carries the
+     * actions it would carry for annotated methods.
+     *
+     * @param name       the agent's local name, or null for the bundle's
+     * @param takes      the agent
+     * @param overrides  attribute overrides ({@code <take>.<attribute>} or {@code <attribute>}; a flow's lane arrives as
+     *                   {@code space}); an attribute a typed take cannot take is refused by name
+     * @param recordTags tags added to every record the binding writes (a flow's {@code flow}, {@code flowVersion})
+     * @return the binding
+     */
+    public Bound bindTakes(String name, ai.badmonkey.agentspaces.agent.spi.TypedTakes takes, Map<String, String> overrides,
+                           Map<String, String> recordTags) {
+        Objects.requireNonNull(takes, "takes");
+        Map<String, String> effective = overrides == null ? Map.of() : Map.copyOf(overrides);
+        Set<String> names = new java.util.HashSet<>();
+        takes.takes().forEach(t -> names.add(t.name()));
+        for (String key : effective.keySet()) {
+            int dot = key.indexOf('.');
+            String attribute = dot < 0 ? key : key.substring(dot + 1);
+            if (!TYPED_TAKE_OVERRIDES.contains(attribute) || (dot >= 0 && !names.contains(key.substring(0, dot)))) {
+                throw new IllegalArgumentException("override '" + key + "' names no attribute of agent " + takes.name()
+                        + "'s typed takes " + names + " (allowed: " + TYPED_TAKE_OVERRIDES + ")");
+            }
+        }
+        everBound = true;
+        String agentName = name == null || name.isEmpty() ? takes.name() : name;
+        ai.badmonkey.agentspaces.api.spi.AgentIdentity agentIdentity = identities.apply(agentName);
+        if (!agentIdentity.id().equals(identity.agent(agentName))) {
+            throw new IllegalStateException("identity factory returned " + agentIdentity.id().encoded()
+                    + " for agent '" + agentName + "' of peer " + identity.peerId().display());
+        }
+        for (Bound prior : bound) {
+            if (prior.running && prior.agentId.localName().equals(agentName)) {
+                throw new IllegalStateException("an agent named '" + agentName + "' is already bound on this peer ("
+                        + prior.agentId.encoded() + "); bind the typed takes under another name");
+            }
+        }
+        Bound handle = new Bound(agentIdentity);
+        handle.boundClass = ai.badmonkey.agentspaces.agent.spi.TypedTakes.class;
+        if (recordTags != null && !recordTags.isEmpty()) {
+            handle.recordTags.putAll(recordTags);
+        }
+        Set<String> consumes = new LinkedHashSet<>();
+        Set<String> produces = new LinkedHashSet<>();
+        Map<String, String> spaceBindings = new LinkedHashMap<>();
+        Map<String, String> producedBindings = new LinkedHashMap<>();
+        List<CardAction> actions = new ArrayList<>();
+        Map<String, Set<String>> takenTypes = new LinkedHashMap<>(); // per space: entry types taken unscoped, as stages
+        try {
+            for (ai.badmonkey.agentspaces.agent.spi.TypedTake typed : takes.takes()) {
+                SpaceTake take = typedSpaceTake(typed, agentName, effective);
+                String label = agentName + "." + typed.name();
+                String takeSpace = resolveSpaceName(take.space(), label);
+                if (!typed.scoped() && !takenTypes.computeIfAbsent(takeSpace, k -> new LinkedHashSet<>())
+                        .add(typed.entryType().getName())) {
+                    throw new IllegalArgumentException("two unscoped takes of " + agentName + " take "
+                            + typed.entryType().getName() + " from '" + takeSpace + "'; scope one, or give it its own space");
+                }
+                String schema = schemas.register(typed.entryType());
+                String producedSchema = schemas.register(typed.resultType());
+                consumes.add(schema);
+                produces.add(producedSchema);
+                spaceBindings.putIfAbsent(schema, takeSpace);
+                String resultSpace = take.resultSpace().isEmpty() ? takeSpace : resolveSpaceName(take.resultSpace(), label);
+                if (!resultSpace.equals(takeSpace)) {
+                    producedBindings.putIfAbsent(producedSchema, resultSpace);
+                }
+                actions.add(new CardAction(typed.name(), take.description(), List.of(schema), List.of(producedSchema),
+                        takeSpace, typed.kind(), CardAction.Contract.of(typed.pre(), typed.post(), take.cost())));
+                TakeSite site = new TakeSite(label, typed.entryType(), label, null, (context, entry) -> {
+                    TakeContext.bind(context);
+                    try {
+                        return typed.handler().handle(entry, context);
+                    } catch (RuntimeException | Error e) {
+                        throw e;
+                    } catch (Exception e) {
+                        throw new IllegalStateException(label + " failed", e);
+                    } finally {
+                        TakeContext.unbind();
+                    }
+                });
+                int loops = Math.max(1, take.concurrency());
+                for (int i = 0; i < loops; i++) {
+                    handle.threads.add(startTakeLoop(site, take, handle));
+                }
+            }
+        } catch (RuntimeException e) {
+            handle.close();
+            throw e;
+        }
+        producedBindings.forEach(spaceBindings::putIfAbsent);
+        handle.card = buildCard(agentIdentity, new Spec(agentName, takes.description(), takes.goals()), consumes,
+                produces, spaceBindings, takes.meta()).withActions(declared(actions));
+        publishCard(handle);
+        bound.add(handle);
+        LOG.log(System.Logger.Level.INFO, "bound " + takes.takes().size() + " typed take(s) as " + agentName
+                + " " + actions.stream().map(a -> a.name() + ":" + a.kind()).toList());
+        return handle;
+    }
+
+    /**
+     * Binds an agent of typed takes with no overrides or record tags.
+     *
+     * @param name  the agent's local name, or null for the bundle's
+     * @param takes the agent
+     * @return the binding
+     */
+    public Bound bindTakes(String name, ai.badmonkey.agentspaces.agent.spi.TypedTakes takes) {
+        return bindTakes(name, takes, Map.of(), Map.of());
+    }
+
+    /**
+     * Binds typed takes as one agent under a name, with no description, goals or meta.
+     *
+     * @param name  the agent's local name
+     * @param takes the takes
+     * @return the binding
+     */
+    public Bound bindTakes(String name, List<ai.badmonkey.agentspaces.agent.spi.TypedTake> takes) {
+        Objects.requireNonNull(name, "name");
+        return bindTakes(name, new ai.badmonkey.agentspaces.agent.spi.TypedTakes(name, "", List.of(), Map.of(), takes));
+    }
+
+    /** A typed take as the {@code @SpaceTake} the take loop reads, with a flow's overrides applied. */
+    private static SpaceTake typedSpaceTake(ai.badmonkey.agentspaces.agent.spi.TypedTake typed, String agentName,
+                                            Map<String, String> overrides) {
+        Map<String, Object> values = new java.util.HashMap<>();
+        values.put("space", typed.space());
+        values.put("lease", typed.lease());
+        values.put("pollTimeout", typed.pollTimeout());
+        values.put("concurrency", typed.concurrency());
+        values.put("description", typed.description());
+        values.put("cost", typed.cost());
+        values.put("pre", typed.pre().toArray(String[]::new));
+        values.put("post", typed.post().toArray(String[]::new));
+        if (typed.scoped()) {
+            values.put("tags", new String[]{ai.badmonkey.agentspaces.agent.spi.ImpliedBinding.tagFor(agentName,
+                    typed.name())});
+        }
+        overrides.forEach((key, value) -> {
+            int dot = key.indexOf('.');
+            if (dot < 0 || key.substring(0, dot).equals(typed.name())) {
+                String attribute = dot < 0 ? key : key.substring(dot + 1);
+                values.put(attribute, attribute.equals("concurrency") ? Integer.parseInt(value) : value);
+            }
+        });
+        // Parse now, so a bad duration is refused at bind time naming the take, as @SpaceTake's are.
+        for (String attribute : List.of("lease", "pollTimeout")) {
+            try {
+                Durations.parse((String) values.get(attribute));
+            } catch (RuntimeException e) {
+                throw new IllegalArgumentException(agentName + "." + typed.name() + ": bad " + attribute + " '"
+                        + values.get(attribute) + "'", e);
+            }
+        }
+        return (SpaceTake) java.lang.reflect.Proxy.newProxyInstance(SpaceTake.class.getClassLoader(),
+                new Class<?>[]{SpaceTake.class}, (proxy, m, args) -> {
+                    switch (m.getName()) {
+                        case "annotationType": return SpaceTake.class;
+                        case "toString": return "@SpaceTake(typed " + values + ")";
+                        case "hashCode": return System.identityHashCode(proxy);
+                        case "equals": return proxy == args[0];
+                        default:
+                            Object value = values.get(m.getName());
+                            return value != null ? value : m.getDefaultValue();
+                    }
+                });
     }
 
     /**
@@ -1584,16 +1768,40 @@ public final class AgentBinder implements AutoCloseable {
         }
     }
 
+    /**
+     * Where a take loop's entries go (srad/agentspaces-springai-agent.md §3.7): its label, the entry type it matches,
+     * the site its errors name (the method, or the typed take's label), the method when there is one (for a result's
+     * dispatch), and the body that runs one taken entry with its {@link TakeContext} bound.
+     */
+    private record TakeSite(String label, Class<?> entryType, Object site, Method method, TakeBody body) {
+    }
+
+    /** Runs one taken entry; a runtime exception lets the lease lapse (the crash idiom). */
+    @FunctionalInterface
+    private interface TakeBody {
+        Object run(TakeContext context, Object entry);
+    }
+
     private Thread startTakeLoop(Object agent, Method method, SpaceTake take, Bound handle) {
-        Space space = spaceFor(handle.identity, take.space(), method);
+        return startTakeLoop(new TakeSite(handle.agentId.localName() + "." + method.getName(),
+                method.getParameterTypes()[0], method, method, (context, entry) -> {
+                    Optional<ai.badmonkey.agentspaces.agent.spi.TakeInvoker> invoker = invokerFor(agent, method);
+                    return invoker.isPresent()
+                            ? invokeThrough(invoker.get(), context, agent, method, entry)
+                            : invokeWithin(context, agent, method, entry);
+                }), take, handle);
+    }
+
+    private Thread startTakeLoop(TakeSite site, SpaceTake take, Bound handle) {
+        Space space = spaceFor(handle.identity, take.space(), site.site());
         Space resultSpace = take.resultSpace().isEmpty() ? space
-                : spaceFor(handle.identity, take.resultSpace(), method);
-        Class<?> entryType = method.getParameterTypes()[0];
+                : spaceFor(handle.identity, take.resultSpace(), site.site());
+        Class<?> entryType = site.entryType();
         Lease takeLease = Lease.of(Durations.parse(take.lease()));
         Duration pollTimeout = Durations.parse(take.pollTimeout());
         Lease resultLease = Lease.of(Durations.parse(take.resultLease()));
-        String label = handle.agentId.localName() + "." + method.getName();
-        Template<?> template = templateFor(entryType, take.tags(), take.where(), method);
+        String label = site.label();
+        Template<?> template = templateFor(entryType, take.tags(), take.where(), site.site());
 
         return Thread.ofVirtual().name("space-take-" + label).start(() -> {
             TakeFailures failures = new TakeFailures(label, false, waits());
@@ -1656,15 +1864,12 @@ public final class AgentBinder implements AutoCloseable {
                         // §10.33: a renewal from inside the method ends with the binding, as the ordered path's does
                         TakeContext context = new TakeContext(taken.get(), takeLease.duration(), handle.agentId,
                                 space.name(), () -> handle.running);
-                        Optional<ai.badmonkey.agentspaces.agent.spi.TakeInvoker> invoker = invokerFor(agent, method);
                         var took = taken.get();
                         // srad/otel.md OT-P-02: the handler and its result's write run inside one process
                         // observation, so the result entry carries the processing's trace context
                         instrumentation.observe(() -> processContext(space.name(), handle, took), observed -> {
-                            Object result = invoker.isPresent()
-                                    ? invokeThrough(invoker.get(), context, agent, method, took.entry())
-                                    : invokeWithin(context, agent, method, took.entry());
-                            dispatch(result, space, resultSpace, resultLease, took, handle, method, label);
+                            Object result = site.body().run(context, took.entry());
+                            dispatch(result, space, resultSpace, resultLease, took, handle, site.method(), label);
                             return null;
                         });
                     } catch (RuntimeException | Error e) {

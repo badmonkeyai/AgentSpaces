@@ -18,6 +18,7 @@ package ai.badmonkey.agentspaces.a2a;
 import ai.badmonkey.agentspaces.a2a.A2aMessages.A2aTaskEntry;
 import ai.badmonkey.agentspaces.a2a.A2aMessages.A2aTaskResult;
 import ai.badmonkey.agentspaces.a2a.A2aMessages.Artifact;
+import ai.badmonkey.agentspaces.a2a.A2aMessages.Incoming;
 import ai.badmonkey.agentspaces.a2a.A2aMessages.Message;
 import ai.badmonkey.agentspaces.a2a.A2aMessages.Part;
 import ai.badmonkey.agentspaces.a2a.A2aMessages.States;
@@ -72,7 +73,7 @@ import static ai.badmonkey.agentspaces.api.space.Matchers.eq;
  * deterministic tests drive a {@code TestClock} with no sleeping. The
  * constructors without a clock use {@link InstantSource#system()}.
  */
-public final class A2aTaskBinding {
+public final class A2aTaskBinding implements A2aTasks {
 
     /**
      * One task the binding created. {@code deadline} is when the entry's write
@@ -263,5 +264,35 @@ public final class A2aTaskBinding {
         }
         tasks.put(taskId, tracked.canceledCopy());
         return get(taskId);
+    }
+
+    // ------------------------------------------------------------ A2aTasks
+
+    /** The text binding serves every agent: any agent that takes {@link A2aTaskEntry} may answer. */
+    @Override
+    public boolean serves(String agentName) {
+        return true;
+    }
+
+    /**
+     * A new text task from the message's first text part. A follow-up names no task here: the text binding has no
+     * run that waits for an answer, so every message starts a task, as before 0.8.0.
+     */
+    @Override
+    public Task send(String agentName, Incoming message, String caller) {
+        return send(agentName, message.firstText().orElseThrow(() ->
+                A2aRequestException.invalidParams("params.message.parts must contain a text part")));
+    }
+
+    /** Callers are not told apart by the text binding. */
+    @Override
+    public Optional<Task> get(String taskId, String caller) {
+        return get(taskId);
+    }
+
+    /** Callers are not told apart by the text binding. */
+    @Override
+    public Optional<Task> cancel(String taskId, String caller) {
+        return cancel(taskId);
     }
 }

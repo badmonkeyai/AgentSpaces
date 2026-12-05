@@ -114,6 +114,22 @@ public record A2aAgentCard(
                 new Interface(url, JSONRPC, LEGACY_PROTOCOL_VERSION));
     }
 
+    /** A2A's HTTP+JSON binding (REST). */
+    public static final String HTTP_JSON = "HTTP+JSON";
+
+    /**
+     * Every interface the gateway serves at one URL (srad/agentspaces-springai-agent.md SAA-A-15): JSON-RPC first,
+     * 1.0 then 0.3, then A2A 1.0's HTTP+JSON binding.
+     *
+     * @param url the endpoint
+     * @return the interfaces, in preference order
+     */
+    public static List<Interface> jsonRpcAndRest(String url) {
+        return List.of(new Interface(url, JSONRPC, PROTOCOL_VERSION),
+                new Interface(url, JSONRPC, LEGACY_PROTOCOL_VERSION),
+                new Interface(url, HTTP_JSON, PROTOCOL_VERSION));
+    }
+
     /**
      * The interface a client of this module calls (A2A 1.0 §8.3.2): the first
      * JSON-RPC interface whose version it speaks, in the card's preference order.

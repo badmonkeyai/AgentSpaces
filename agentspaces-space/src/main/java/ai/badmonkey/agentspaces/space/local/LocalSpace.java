@@ -364,7 +364,17 @@ public final class LocalSpace implements Space, AutoCloseable,
 
     @Override
     public <T> List<Issued<T>> readAllIssued(Template<T> template, int limit) {
+        return readAllIssued(template, ANY_ISSUER, limit);
+    }
+
+    /** Every writer, for the unfiltered read. */
+    private static final java.util.function.Predicate<AgentId> ANY_ISSUER = issuer -> true;
+
+    /** {@inheritDoc} The writer is judged while the scan runs, before the limit. */
+    @Override
+    public <T> List<Issued<T>> readAllIssued(Template<T> template, java.util.function.Predicate<AgentId> issuer, int limit) {
         Objects.requireNonNull(template, "template");
+        Objects.requireNonNull(issuer, "issuer");
         if (limit <= 0) {
             throw new IllegalArgumentException("limit must be positive: " + limit);
         }
@@ -376,7 +386,9 @@ public final class LocalSpace implements Space, AutoCloseable,
             outer:
             for (LinkedHashMap<EntryId, Stored> bucket : bucketsFor(template.type())) {
                 for (Stored stored : bucket.values()) {
-                    if (stored.state == State.AVAILABLE && matchesLocked(template, stored)) {
+                    if (stored.state == State.AVAILABLE
+                            && (issuer == ANY_ISSUER || (stored.record.issuer() != null && issuer.test(stored.record.issuer())))
+                            && matchesLocked(template, stored)) {
                         results.add(new Issued<>(template.type().cast(stored.entry),
                                 stored.record.issuer(), stored.attested
                                         ? Attestation.AGENT_ATTESTED : Attestation.PEER_ASSERTED));
@@ -1074,6 +1086,9 @@ public final class LocalSpace implements Space, AutoCloseable,
         }
         @Override public <T> List<Issued<T>> readAllIssued(Template<T> template, int limit) {
             return LocalSpace.this.readAllIssued(template, limit);
+        }
+        @Override public <T> List<Issued<T>> readAllIssued(Template<T> template, java.util.function.Predicate<AgentId> issuer, int limit) {
+            return LocalSpace.this.readAllIssued(template, issuer, limit);
         }
         @Override public <T> Optional<TakenEntry<T>> take(Template<T> template, Lease takeLease,
                                                           Duration timeout) {

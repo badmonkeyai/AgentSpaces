@@ -1466,6 +1466,11 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         }
 
         @Override
+        public <T> List<Issued<T>> readAllIssued(Template<T> template, java.util.function.Predicate<AgentId> issuer, int limit) {
+            return ReplicatedSpace.this.readAllIssued(template, issuer, limit);
+        }
+
+        @Override
         public <T> Optional<TakenEntry<T>> take(Template<T> template, Lease takeLease,
                                                 Duration timeout) {
             return takeAs(actor, template, takeLease, timeout);
@@ -2639,7 +2644,22 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
 
     @Override
     public <T> List<Issued<T>> readAllIssued(Template<T> template, int limit) {
+        return readAllIssued(template, ANY_ISSUER, limit);
+    }
+
+    /** Every writer, for the unfiltered read. */
+    private static final java.util.function.Predicate<AgentId> ANY_ISSUER = issuer -> true;
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The writer is judged off the entry record before the entry is decoded, so a
+     * flood of other members' entries costs a comparison each, never a decode.
+     */
+    @Override
+    public <T> List<Issued<T>> readAllIssued(Template<T> template, java.util.function.Predicate<AgentId> issuer, int limit) {
         Objects.requireNonNull(template, "template");
+        Objects.requireNonNull(issuer, "issuer");
         if (limit <= 0) {
             throw new IllegalArgumentException("limit must be positive: " + limit);
         }
@@ -2652,6 +2672,9 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         // verified against that issuer's key, so it is the authenticated writer.
         List<Issued<T>> results = new ArrayList<>();
         for (EntryRecord record : candidates) {
+            if (issuer != ANY_ISSUER && (record.issuer() == null || !issuer.test(record.issuer()))) {
+                continue;
+            }
             decodeIfMatches(template, record).ifPresent(value ->
                     results.add(new Issued<>(value, record.issuer(),
                             issuerCertificates.containsKey(record.entryId())
@@ -2791,6 +2814,24 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
      */
     public Optional<EntryRecord> recordOf(EntryId entryId) {
         return recordOf(entryId, false);
+    }
+
+    /**
+     * The agent key that signed an entry, when its writer signed with a key of
+     * its own that its peer certified (an {@code AGENT_ATTESTED} entry): the key
+     * this replica verified the entry's signature against. Empty for an entry
+     * its peer asserted, or one this replica does not hold (srad/card-deployer.md
+     * CDP-I-03: an authorizer binds an agent's privileges to this key).
+     *
+     * @param entryId the entry
+     * @return a copy of the agent's raw public key, when the entry is attested
+     */
+    public Optional<byte[]> attestingKey(EntryId entryId) {
+        Objects.requireNonNull(entryId, "entryId");
+        synchronized (lock) {
+            AgentCertificate certificate = issuerCertificates.get(entryId);
+            return certificate == null ? Optional.empty() : Optional.of(certificate.agentPublicKey().clone());
+        }
     }
 
     /**

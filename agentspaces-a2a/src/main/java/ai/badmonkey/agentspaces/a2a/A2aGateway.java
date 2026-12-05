@@ -119,6 +119,7 @@ public final class A2aGateway implements AutoCloseable {
     private volatile String requiredScope = CLIENT_SCOPE;
     private volatile String externalBaseUrl;
     private volatile A2aTaskBinding binding;
+    private final List<A2aTasks> actionBindings = new java.util.concurrent.CopyOnWriteArrayList<>();
     private HttpServer server;
 
     /**
@@ -152,6 +153,19 @@ public final class A2aGateway implements AutoCloseable {
         this.fleetName = Objects.requireNonNull(fleetName, "fleetName");
         this.provider = Objects.requireNonNull(provider, "provider");
         this.cards = Objects.requireNonNull(cards, "cards");
+    }
+
+    /**
+     * Attaches a typed binding (srad/agentspaces-springai-agent.md §3.10): the agents it serves are reached through it
+     * before the text binding. {@link A2aActionBinding} serves every invocable card action whose records this peer
+     * holds.
+     *
+     * @param actions the binding
+     * @return this gateway
+     */
+    public A2aGateway actionBinding(A2aTasks actions) {
+        this.actionBindings.add(Objects.requireNonNull(actions, "actions"));
+        return this;
     }
 
     /**
@@ -341,7 +355,7 @@ public final class A2aGateway implements AutoCloseable {
     private A2aAgentCard.Capabilities endpointCapabilities() {
         // With a task binding attached, SSE streaming and webhook push both
         // work; discovery-only gateways advertise nothing.
-        return binding == null ? A2aAgentCard.Capabilities.none()
+        return binding == null && actionBindings.isEmpty() ? A2aAgentCard.Capabilities.none()
                 : new A2aAgentCard.Capabilities(true, true);
     }
 
@@ -379,6 +393,12 @@ public final class A2aGateway implements AutoCloseable {
             return;
         }
         String name = path.substring("/agents/".length());
+        int restAt = indexOfAny(name, '/', ':');
+        if (restAt > 0) {
+            // A2A 1.0's HTTP+JSON binding at the same agent URL (SAA-A-15)
+            serveRest(exchange, name.substring(0, restAt), name.substring(restAt));
+            return;
+        }
         if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
             serveRpc(exchange, name);
             return;
@@ -396,22 +416,151 @@ public final class A2aGateway implements AutoCloseable {
 
     // ------------------------------------------------------- JSON-RPC task surface
 
-    private void serveRpc(HttpExchange exchange, String agentName) throws IOException {
+    /**
+     * The request's caller: the bearer's subject, or empty when the gateway has no gate. Null when the request was
+     * refused, its 401 or 403 already sent.
+     */
+    private String authorize(HttpExchange exchange) throws IOException {
         BearerAuthenticator gate = bearer;
-        if (gate != null) {
-            Optional<Principal> principal = authenticate(gate, exchange);
-            if (principal.isEmpty()) {
-                exchange.getResponseHeaders().set("WWW-Authenticate", "Bearer");
-                respond(exchange, 401, json.writeValueAsBytes(
-                        java.util.Map.of("error", "missing or invalid bearer token")));
+        if (gate == null) {
+            return "";
+        }
+        Optional<Principal> principal = authenticate(gate, exchange);
+        if (principal.isEmpty()) {
+            exchange.getResponseHeaders().set("WWW-Authenticate", "Bearer");
+            respond(exchange, 401, json.writeValueAsBytes(
+                    java.util.Map.of("error", "missing or invalid bearer token")));
+            return null;
+        }
+        String scope = requiredScope;
+        if (!principal.get().permitsScope(scope)) {
+            respond(exchange, 403, json.writeValueAsBytes(java.util.Map.of(
+                    "error", "the scope '" + scope + "' is required")));
+            return null;
+        }
+        return principal.get().subject();
+    }
+
+    /**
+     * A2A 1.0's HTTP+JSON binding (§11; paths as the A2A Java SDK 1.4's REST transport calls them): each resource is
+     * the JSON-RPC 1.0 method of the same name, answered through {@link A2aRestExchange}.
+     */
+    private void serveRest(HttpExchange exchange, String agentName, String resource) throws IOException {
+        String caller = authorize(exchange);
+        if (caller == null) {
+            return;
+        }
+        String requested = requestedVersion(exchange);
+        String method = exchange.getRequestMethod().toUpperCase(java.util.Locale.ROOT);
+        ObjectNode params = json.createObjectNode();
+        JsonNode body = json.createObjectNode();
+        if ("POST".equals(method)) {
+            byte[] raw = exchange.getRequestBody().readNBytes(MAX_RPC_BODY_BYTES + 1);
+            if (raw.length > MAX_RPC_BODY_BYTES) {
+                respond(exchange, 413, json.writeValueAsBytes(java.util.Map.of("error",
+                        "request body exceeds " + MAX_RPC_BODY_BYTES + " bytes")));
                 return;
             }
-            String scope = requiredScope;
-            if (!principal.get().permitsScope(scope)) {
-                respond(exchange, 403, json.writeValueAsBytes(java.util.Map.of(
-                        "error", "the scope '" + scope + "' is required")));
+            try {
+                body = raw.length == 0 ? json.createObjectNode() : json.readTree(raw);
+            } catch (IOException e) {
+                respond(exchange, 400, json.writeValueAsBytes(new A2aRestExchange(exchange, json).restError(
+                        json.createObjectNode().put("code", -32700).put("message", "Parse error"))));
                 return;
             }
+        }
+        String rpcMethod = null;
+        String[] parts = resource.split("/");
+        // resource is ":verb" or "/x/y..." after the agent name
+        if (resource.equals("/message:send") && "POST".equals(method)) {
+            rpcMethod = "SendMessage";
+            params = body.deepCopy() instanceof ObjectNode o ? o : params;
+        } else if (resource.equals("/message:stream") && "POST".equals(method)) {
+            rpcMethod = "SendStreamingMessage";
+            params = body.deepCopy() instanceof ObjectNode o ? o : params;
+        } else if (resource.equals("/tasks") && "GET".equals(method)) {
+            rpcMethod = "ListTasks";
+        } else if (resource.equals("/extendedAgentCard") && "GET".equals(method)) {
+            rpcMethod = "GetExtendedAgentCard";
+        } else if (parts.length >= 3 && parts[1].equals("tasks")) {
+            String task = parts[2];
+            if (parts.length == 3 && task.endsWith(":cancel") && "POST".equals(method)) {
+                rpcMethod = "CancelTask";
+                params.put("id", task.substring(0, task.length() - ":cancel".length()));
+            } else if (parts.length == 3 && task.endsWith(":subscribe") && ("POST".equals(method)
+                    || "GET".equals(method))) {
+                rpcMethod = "SubscribeToTask";
+                params.put("id", task.substring(0, task.length() - ":subscribe".length()));
+            } else if (parts.length == 3 && "GET".equals(method)) {
+                rpcMethod = "GetTask";
+                params.put("id", task);
+                String history = queryParameter(exchange, "historyLength");
+                if (history != null) {
+                    params.put("historyLength", Integer.parseInt(history));
+                }
+            } else if (parts.length >= 4 && parts[3].equals("pushNotificationConfigs")) {
+                params.put("taskId", task);
+                ObjectNode pc = params;
+                if (parts.length == 4 && "POST".equals(method)) {
+                    rpcMethod = "CreateTaskPushNotificationConfig";
+                    body.fields().forEachRemaining(f -> {
+                        if (!f.getKey().equals("taskId")) {
+                            pc.set(f.getKey(), f.getValue());
+                        }
+                    });
+                    if (body.has("pushNotificationConfig")) { // the SDK nests the config
+                        body.path("pushNotificationConfig").fields().forEachRemaining(f ->
+                                pc.set(f.getKey(), f.getValue()));
+                    }
+                } else if (parts.length == 4 && "GET".equals(method)) {
+                    rpcMethod = "ListTaskPushNotificationConfigs";
+                } else if (parts.length == 5 && ("GET".equals(method) || "DELETE".equals(method))) {
+                    rpcMethod = "GET".equals(method) ? "GetTaskPushNotificationConfig"
+                            : "DeleteTaskPushNotificationConfig";
+                    params.put("id", parts[4]);
+                }
+            }
+        }
+        if (rpcMethod == null) {
+            respond(exchange, 404, json.writeValueAsBytes(new A2aRestExchange(exchange, json).restError(
+                    json.createObjectNode().put("code", -32601).put("message",
+                            "no HTTP+JSON resource " + method + " " + resource))));
+            return;
+        }
+        ObjectNode request = json.createObjectNode();
+        request.put("jsonrpc", "2.0");
+        request.put("id", 0);
+        request.put("method", rpcMethod);
+        request.set("params", params);
+        // the HTTP+JSON binding is A2A 1.0's: a request that names no version is 1.0
+        dispatch(new A2aRestExchange(exchange, json), agentName, request, caller,
+                requested == null ? A2aAgentCard.PROTOCOL_VERSION : requested);
+    }
+
+    private static int indexOfAny(String text, char a, char b) {
+        int i = text.indexOf(a);
+        int j = text.indexOf(b);
+        return i < 0 ? j : j < 0 ? i : Math.min(i, j);
+    }
+
+    private static String queryParameter(HttpExchange exchange, String name) {
+        String query = exchange.getRequestURI().getRawQuery();
+        if (query == null) {
+            return null;
+        }
+        for (String pair : query.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq > 0 && pair.substring(0, eq).equals(name)) {
+                return java.net.URLDecoder.decode(pair.substring(eq + 1), java.nio.charset.StandardCharsets.UTF_8);
+            }
+        }
+        return null;
+    }
+
+    private void serveRpc(HttpExchange exchange, String agentName) throws IOException {
+        String caller = authorize(exchange);
+        if (caller == null) {
+            return;
         }
         JsonNode request;
         try {
@@ -429,10 +578,15 @@ public final class A2aGateway implements AutoCloseable {
                     rpcError(json.getNodeFactory().nullNode(), -32700, "Parse error"));
             return;
         }
+        dispatch(exchange, agentName, request, caller, requestedVersion(exchange));
+    }
+
+    /** One JSON-RPC request, from either binding. */
+    private void dispatch(HttpExchange exchange, String agentName, JsonNode request, String caller,
+                          String requested) throws IOException {
         JsonNode id = request.path("id");
         String method = request.path("method").asText("");
         // A2A 1.0 §3.6: the request names its version; none means 0.3
-        String requested = requestedVersion(exchange);
         Optional<A2aVersion> version = A2aVersion.negotiate(requested);
         if (version.isEmpty()) {
             respond(exchange, 200, rpcError(id, -32009, "A2A version " + requested
@@ -444,18 +598,22 @@ public final class A2aGateway implements AutoCloseable {
                                     + A2aAgentCard.LEGACY_PROTOCOL_VERSION))));
             return;
         }
-        A2aTaskBinding taskBinding = binding;
-        if (taskBinding == null) {
+        if (binding == null && actionBindings.isEmpty()) {
             respond(exchange, 200, rpcError(id, -32601,
                     "this gateway serves discovery only; no task binding attached"));
             return;
         }
+        Tasks taskBinding = new Tasks(caller);
         try {
             if (version.get() == A2aVersion.V1_0) {
                 rpc10(exchange, id, method, request.path("params"), agentName, taskBinding);
             } else {
                 rpc03(exchange, id, method, request, agentName, taskBinding);
             }
+        } catch (A2aRequestException e) {
+            respond(exchange, 200, version.get() == A2aVersion.V1_0
+                    ? rpcError(id, e.code(), e.getMessage(), wire.errorInfo(e.reason(), java.util.Map.of()))
+                    : rpcError(id, e.code(), e.getMessage()));
         } catch (RuntimeException e) {
             // Internal detail stays server-side (ASF-036).
             LOG.log(System.Logger.Level.WARNING, "rpc '" + method + "' failed", e);
@@ -493,13 +651,13 @@ public final class A2aGateway implements AutoCloseable {
 
     /** The A2A 0.3 methods, as the gateway has always served them. */
     private void rpc03(HttpExchange exchange, JsonNode id, String method, JsonNode request,
-                       String agentName, A2aTaskBinding taskBinding) throws IOException {
+                       String agentName, Tasks taskBinding) throws IOException {
         switch (method) {
             case "message/send" -> {
-                Optional<String> text = firstTextPart(request.path("params"), A2aVersion.V0_3);
-                if (text.isEmpty()) {
+                Optional<A2aMessages.Incoming> message = incoming(request.path("params"), A2aVersion.V0_3);
+                if (message.isEmpty()) {
                     respond(exchange, 200, rpcError(id, -32602,
-                            "params.message.parts must contain a text part"));
+                            "params.message.parts must contain a text or data part"));
                     return;
                 }
                 if (translated().stream().noneMatch(c -> c.name().equals(agentName))) {
@@ -508,17 +666,17 @@ public final class A2aGateway implements AutoCloseable {
                     return;
                 }
                 respond(exchange, 200,
-                        rpcResult(id, taskBinding.send(agentName, text.get())));
+                        rpcResult(id, taskBinding.send(agentName, message.get())));
             }
             case "tasks/get" -> respondTask(exchange, id,
                     taskBinding.get(request.path("params").path("id").asText("")));
             case "tasks/cancel" -> respondTask(exchange, id,
                     taskBinding.cancel(request.path("params").path("id").asText("")));
             case "message/stream" -> {
-                Optional<String> text = firstTextPart(request.path("params"), A2aVersion.V0_3);
-                if (text.isEmpty()) {
+                Optional<A2aMessages.Incoming> message = incoming(request.path("params"), A2aVersion.V0_3);
+                if (message.isEmpty()) {
                     respond(exchange, 200, rpcError(id, -32602,
-                            "params.message.parts must contain a text part"));
+                            "params.message.parts must contain a text or data part"));
                     return;
                 }
                 if (translated().stream().noneMatch(c -> c.name().equals(agentName))) {
@@ -527,7 +685,7 @@ public final class A2aGateway implements AutoCloseable {
                     return;
                 }
                 streamTask(exchange, id, taskBinding,
-                        taskBinding.send(agentName, text.get()).id(), A2aVersion.V0_3, MISSING);
+                        taskBinding.send(agentName, message.get()).id(), A2aVersion.V0_3, MISSING);
             }
             case "tasks/resubscribe" -> {
                 String taskId = request.path("params").path("id").asText("");
@@ -594,13 +752,13 @@ public final class A2aGateway implements AutoCloseable {
      * no extended card.
      */
     private void rpc10(HttpExchange exchange, JsonNode id, String method, JsonNode params,
-                       String agentName, A2aTaskBinding taskBinding) throws IOException {
+                       String agentName, Tasks taskBinding) throws IOException {
         switch (method) {
             case "SendMessage", "SendStreamingMessage" -> {
-                Optional<String> text = firstTextPart(params, A2aVersion.V1_0);
-                if (text.isEmpty()) {
+                Optional<A2aMessages.Incoming> message = incoming(params, A2aVersion.V1_0);
+                if (message.isEmpty()) {
                     respond(exchange, 200, rpcError(id, -32602,
-                            "params.message.parts must contain a text part"));
+                            "params.message.parts must contain a text or data part"));
                     return;
                 }
                 if (translated().stream().noneMatch(c -> c.name().equals(agentName))) {
@@ -609,8 +767,13 @@ public final class A2aGateway implements AutoCloseable {
                     return;
                 }
                 JsonNode historyLength = params.path("configuration").path("historyLength");
-                A2aMessages.Task task = taskBinding.send(agentName, text.get());
+                A2aMessages.Task task = taskBinding.send(agentName, message.get());
                 if ("SendMessage".equals(method)) {
+                    // A2A 1.0 §3.2.2: unless the caller asks to return immediately, SendMessage waits until the
+                    // task ends or stops for input (bounded by the stream cap)
+                    if (!params.path("configuration").path("returnImmediately").asBoolean(false)) {
+                        task = awaitSettled(taskBinding, task);
+                    }
                     respond(exchange, 200, rpcResult(id, wire.taskResponse(task, historyLength)));
                 } else {
                     streamTask(exchange, id, taskBinding, task.id(), A2aVersion.V1_0, historyLength);
@@ -749,7 +912,7 @@ public final class A2aGateway implements AutoCloseable {
     }
 
     /** Replaces a task's push registration and starts its watcher. */
-    private void register(A2aTaskBinding taskBinding, String taskId, Registration registration) {
+    private void register(Tasks taskBinding, String taskId, Registration registration) {
         pushConfigs.put(taskId, registration);
         watchAndPush(taskBinding, taskId, registration);
     }
@@ -835,6 +998,39 @@ public final class A2aGateway implements AutoCloseable {
     /** The longest a single stream stays open before the client must resubscribe. */
     private static final Duration STREAM_CAP = Duration.ofMinutes(5);
 
+    /** A task once it is terminal, or waits for input, or at the stream cap: what a blocking send returns. */
+    private static A2aMessages.Task awaitSettled(Tasks taskBinding, A2aMessages.Task task) {
+        long deadline = System.nanoTime() + STREAM_CAP.toNanos();
+        A2aMessages.Task current = task;
+        while (!settled(current.status().state()) && System.nanoTime() < deadline) {
+            try {
+                Thread.sleep(STREAM_POLL.toMillis());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return current;
+            }
+            current = taskBinding.get(current.id()).orElse(current);
+        }
+        return current;
+    }
+
+    private static boolean settled(String state) {
+        return terminal(state) || A2aMessages.States.INPUT_REQUIRED.equals(state)
+                || "auth-required".equals(state) || "rejected".equals(state);
+    }
+
+    /**
+     * What a stream and a push report a change of: the state, and the status message, so a run that keeps working
+     * but now waits for someone (a desk) is a transition too (SAA-A-07).
+     */
+    private static String transition(A2aMessages.Task task) {
+        A2aMessages.Message message = task.status().message();
+        String text = message == null ? "" : message.parts().stream()
+                .map(p -> p.text() == null ? String.valueOf(p.data()) : p.text())
+                .collect(java.util.stream.Collectors.joining("|"));
+        return task.status().state() + "|" + text;
+    }
+
     private static boolean terminal(String state) {
         return A2aMessages.States.COMPLETED.equals(state)
                 || A2aMessages.States.CANCELED.equals(state)
@@ -849,7 +1045,7 @@ public final class A2aGateway implements AutoCloseable {
      * stream honest through worker crashes: a lapsed take lease streams a
      * {@code working} to {@code submitted} transition like any other.
      */
-    private void streamTask(HttpExchange exchange, JsonNode id, A2aTaskBinding taskBinding,
+    private void streamTask(HttpExchange exchange, JsonNode id, Tasks taskBinding,
                             String taskId, A2aVersion version, JsonNode historyLength)
             throws IOException {
         if (!streamSlots.tryAcquire()) {
@@ -864,7 +1060,7 @@ public final class A2aGateway implements AutoCloseable {
         }
     }
 
-    private void streamTaskHolding(HttpExchange exchange, JsonNode id, A2aTaskBinding taskBinding,
+    private void streamTaskHolding(HttpExchange exchange, JsonNode id, Tasks taskBinding,
                                    String taskId, A2aVersion version, JsonNode historyLength)
             throws IOException {
         boolean v1 = version == A2aVersion.V1_0;
@@ -874,8 +1070,8 @@ public final class A2aGateway implements AutoCloseable {
         try (OutputStream out = exchange.getResponseBody()) {
             A2aMessages.Task task = taskBinding.get(taskId).orElseThrow();
             event(out, rpcResult(id, v1 ? wire.taskResponse(task, historyLength) : task));
-            String lastState = task.status().state();
-            if (terminal(lastState)) {
+            String lastState = transition(task);
+            if (terminal(task.status().state())) {
                 // 0.3 marks the end with final: true; 1.0 ends by closing the stream
                 if (!v1) {
                     event(out, rpcResult(id, statusEvent(task, true)));
@@ -894,11 +1090,11 @@ public final class A2aGateway implements AutoCloseable {
                 if (task == null) {
                     return;
                 }
-                if (task.status().state().equals(lastState)) {
+                if (transition(task).equals(lastState)) {
                     continue;
                 }
-                lastState = task.status().state();
-                boolean isFinal = terminal(lastState);
+                lastState = transition(task);
+                boolean isFinal = terminal(task.status().state());
                 if (isFinal && !task.artifacts().isEmpty()) {
                     event(out, rpcResult(id, v1 ? wire.artifactUpdate(task) : artifactEvent(task)));
                 }
@@ -919,7 +1115,7 @@ public final class A2aGateway implements AutoCloseable {
      * {@code X-A2A-Notification-Token}. The watcher stops on the terminal
      * update, when the registration is replaced, or at the watch cap.
      */
-    private void watchAndPush(A2aTaskBinding taskBinding, String taskId,
+    private void watchAndPush(Tasks taskBinding, String taskId,
                               Registration config) {
         if (!watcherSlots.tryAcquire()) {
             return; // registration stands; no watcher slot, no push (ASF-040)
@@ -933,7 +1129,7 @@ public final class A2aGateway implements AutoCloseable {
         });
     }
 
-    private void watchLoop(A2aTaskBinding taskBinding, String taskId,
+    private void watchLoop(Tasks taskBinding, String taskId,
                            Registration config) {
         String lastState = "";
         long deadline = System.nanoTime() + STREAM_CAP.toNanos();
@@ -943,10 +1139,10 @@ public final class A2aGateway implements AutoCloseable {
             if (task == null) {
                 return;
             }
-            if (!task.status().state().equals(lastState)) {
-                lastState = task.status().state();
+            if (!transition(task).equals(lastState)) {
+                lastState = transition(task);
                 postUpdate(config, task);
-                if (terminal(lastState)) {
+                if (terminal(task.status().state())) {
                     return;
                 }
             }
@@ -1013,22 +1209,89 @@ public final class A2aGateway implements AutoCloseable {
     }
 
     /**
-     * The first text part of {@code params.message}: 0.3 marks it
-     * {@code "kind": "text"}, 1.0 tells it by its {@code text} member.
+     * {@code params.message} as the bindings take it: its task and context ids, and its text and data parts. 0.3 marks
+     * a part's kind ({@code "text"}, {@code "data"}); 1.0 tells it by its member ({@code text}, {@code data}). Empty
+     * when the message has no text or data part, or a text part over the cap (ASF-007).
      */
-    private static Optional<String> firstTextPart(JsonNode params, A2aVersion version) {
-        for (JsonNode part : params.path("message").path("parts")) {
-            boolean textPart = version == A2aVersion.V1_0
-                    || "text".equals(part.path("kind").asText());
-            if (textPart && part.path("text").isTextual()) {
+    static Optional<A2aMessages.Incoming> incoming(JsonNode params, A2aVersion version) {
+        JsonNode message = params.path("message");
+        List<A2aMessages.Part> parts = new java.util.ArrayList<>();
+        for (JsonNode part : message.path("parts")) {
+            String kind = part.path("kind").asText("");
+            boolean v1 = version == A2aVersion.V1_0;
+            if ((v1 || "text".equals(kind)) && part.path("text").isTextual()) {
                 String text = part.path("text").asText();
                 if (text.length() > MAX_TEXT_LENGTH) {
                     return Optional.empty(); // oversized text is refused (ASF-007)
                 }
-                return Optional.of(text);
+                parts.add(A2aMessages.Part.text(text));
+            } else if ((v1 || "data".equals(kind)) && part.has("data") && !part.path("data").isNull()) {
+                parts.add(A2aMessages.Part.ofData(part.get("data")));
             }
         }
-        return Optional.empty();
+        if (parts.isEmpty()) {
+            return Optional.empty();
+        }
+        String taskId = message.path("taskId").asText("");
+        String contextId = message.path("contextId").asText("");
+        return Optional.of(new A2aMessages.Incoming(taskId.isBlank() ? null : taskId,
+                contextId.isBlank() ? null : contextId, parts));
+    }
+
+    /**
+     * The bindings as one request sees them, for its caller: a message goes to the binding that holds its task, or
+     * the first that serves its agent (typed actions before text); a task is looked up in each.
+     */
+    final class Tasks {
+        private final String caller;
+
+        Tasks(String caller) {
+            this.caller = caller == null ? "" : caller;
+        }
+
+        private List<A2aTasks> all() {
+            List<A2aTasks> all = new java.util.ArrayList<>(actionBindings);
+            A2aTaskBinding text = binding;
+            if (text != null) {
+                all.add(text);
+            }
+            return all;
+        }
+
+        A2aMessages.Task send(String agentName, A2aMessages.Incoming message) {
+            if (message.taskId() != null) {
+                for (A2aTasks b : all()) {
+                    if (b.get(message.taskId(), caller).isPresent()) {
+                        return b.send(agentName, message, caller);
+                    }
+                }
+            }
+            for (A2aTasks b : all()) {
+                if (b.serves(agentName)) {
+                    return b.send(agentName, message, caller);
+                }
+            }
+            throw A2aRequestException.invalidParams("no binding serves agent '" + agentName + "'");
+        }
+
+        Optional<A2aMessages.Task> get(String taskId) {
+            for (A2aTasks b : all()) {
+                Optional<A2aMessages.Task> task = b.get(taskId, caller);
+                if (task.isPresent()) {
+                    return task;
+                }
+            }
+            return Optional.empty();
+        }
+
+        Optional<A2aMessages.Task> cancel(String taskId) {
+            for (A2aTasks b : all()) {
+                if (b.get(taskId, caller).isPresent()) {
+                    return b.cancel(taskId, caller);
+                }
+            }
+            return Optional.empty();
+        }
     }
 
     private byte[] rpcResult(JsonNode id, Object result) throws IOException {

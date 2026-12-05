@@ -25,6 +25,7 @@ import ai.badmonkey.agentspaces.api.space.Subscription;
 import ai.badmonkey.agentspaces.api.space.TakenEntry;
 import ai.badmonkey.agentspaces.api.space.Template;
 import ai.badmonkey.agentspaces.api.spi.Authorizer;
+import ai.badmonkey.agentspaces.common.id.AgentId;
 import ai.badmonkey.agentspaces.common.id.GroupId;
 import ai.badmonkey.agentspaces.common.id.PeerId;
 import ai.badmonkey.agentspaces.connect.AssetInvocations.AssetInvocation;
@@ -710,9 +711,19 @@ public final class ConnectorRuntime implements AutoCloseable {
         // member's invocation carries, so a replicated space answers from the taken entry's own record, which it
         // holds while the entry is claimed; the scan's signer by id serves a space whose writers share one peer
         // (PDT 2 follow-ups, 2026-11-09: a store's pin invoke charges its signer).
-        PeerId requester = space instanceof ReplicatedSpace replicated
-                ? replicated.recordOf(taken.entryId()).map(record -> record.issuer().peer()).orElse(null)
-                : requesters.get(id);
+        // CDP-I-03: on a replica the gate judges the agent that signed, with the key it signed with (null when its peer
+        // asserted it), so two agents of one peer can hold different privileges; elsewhere the peer, as before.
+        PeerId requester;
+        AgentId signer = null;
+        byte[] signerKey = null;
+        if (space instanceof ReplicatedSpace replicated) {
+            Optional<ai.badmonkey.agentspaces.api.entry.EntryRecord> record = replicated.recordOf(taken.entryId());
+            signer = record.map(ai.badmonkey.agentspaces.api.entry.EntryRecord::issuer).orElse(null);
+            requester = signer == null ? null : signer.peer();
+            signerKey = signer == null ? null : replicated.attestingKey(taken.entryId()).orElse(null);
+        } else {
+            requester = requesters.get(id);
+        }
         Set<String> allowed = invokeOpsByAsset.getOrDefault(invocation.asset(), Set.of());
         Authorizer gate = authorizer;
         AssetInvocationResult result;
@@ -723,12 +734,13 @@ public final class ConnectorRuntime implements AutoCloseable {
                     "operation '" + invocation.operation() + "' is not in the invoke-ops of asset '"
                             + invocation.asset() + "' (" + (allowed.isEmpty() ? "none" : String.join(",", allowed))
                             + ")");
-        } else if (gate != null && (requester == null || !gate.permits(requester,
-                Authorizer.Operation.CONNECTOR_INVOKE, invocation.asset() + ":" + invocation.operation()))) {
+        } else if (gate != null && (requester == null || !(signer != null
+                ? gate.permits(signer, signerKey, Authorizer.Operation.CONNECTOR_INVOKE, invocation.asset() + ":" + invocation.operation())
+                : gate.permits(requester, Authorizer.Operation.CONNECTOR_INVOKE, invocation.asset() + ":" + invocation.operation())))) {
             refused.incrementAndGet();
             result = AssetInvocationResult.refused(invocation, "refused-scope",
                     "aspace:connector-invoke:" + invocation.asset() + ":" + invocation.operation(),
-                    "requester " + (requester == null ? "unknown" : requester.value())
+                    "requester " + (requester == null ? "unknown" : signer != null ? signer.toString() : requester.value())
                             + " is not permitted to invoke '" + invocation.operation() + "' on '"
                             + invocation.asset() + "'");
         } else if ((approvalWhy = approvalRefusal(invocation)) != null) {

@@ -109,4 +109,44 @@ class GroupScopedAuthorizerTest {
                 .as("membership is the wrapped authorizer's call when not required").isTrue();
         assertThat(withoutMembership.permits(victimId.peerId(), Authorizer.Operation.VOTE, "votes")).isFalse();
     }
+
+    /**
+     * srad/card-deployer.md CDP-I-03: a signed request judged by its agent and the key it signed with. A revoked key of
+     * the agent refuses before the token is asked, another key of the same name does not; a revoked peer and a
+     * non-member refuse as on the peer path; and the wrapped authorizer is asked with the key.
+     */
+    @Test
+    void aSignedRequestsRevokedAgentKeyIsRefusedAndTheWrappedAuthorizerSeesTheKey() throws Exception {
+        GroupRuntime founder = join(founderId, "f");
+        PeerIdentity hostId = PeerIdentity.generate();
+        join(hostId, "h", "f");
+        tickAll(6);
+        byte[] retired = PeerIdentity.generate().rawPublicKey();
+        byte[] current = PeerIdentity.generate().rawPublicKey();
+        List<byte[]> seen = new ArrayList<>();
+        Authorizer keyed = new Authorizer() {
+            @Override
+            public boolean permits(PeerId peer, Operation operation, String scope) {
+                return true;
+            }
+
+            @Override
+            public boolean permits(ai.badmonkey.agentspaces.common.id.AgentId agent, byte[] attestingKey, Operation operation, String scope) {
+                seen.add(attestingKey);
+                return true;
+            }
+        };
+        Authorizer scoped = new GroupScopedAuthorizer(keyed, founder.revocationView(), founder.membership(), founderId.peerId());
+        founder.revokeAgentKey(hostId.agent("card"), retired, CredentialRevocation.RETIRED);
+
+        assertThat(scoped.permits(hostId.agent("card"), retired, Authorizer.Operation.CONNECTOR_INVOKE, "a:op")).as("the retired key").isFalse();
+        assertThat(scoped.permits(hostId.agent("card"), current, Authorizer.Operation.CONNECTOR_INVOKE, "a:op")).as("its new key").isTrue();
+        assertThat(seen).as("asked with the key, and only for the request that passed").containsExactly(current);
+        assertThat(scoped.permits(PeerIdentity.generate().agent("card"), current, Authorizer.Operation.CONNECTOR_INVOKE, "a:op"))
+                .as("a non-member's agent").isFalse();
+        founder.revoke(hostId.peerId(), "compromised");
+        assertThat(scoped.permits(hostId.agent("card"), current, Authorizer.Operation.CONNECTOR_INVOKE, "a:op")).as("its peer revoked").isFalse();
+        assertThat(permissive.permits(hostId.agent("card"), current, Authorizer.Operation.CONNECTOR_INVOKE, "a:op"))
+                .as("the default is the peer's answer").isTrue();
+    }
 }

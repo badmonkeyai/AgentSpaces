@@ -67,6 +67,13 @@ public final class GroupScopedAuthorizer implements Authorizer {
                 && inner.permits(agent, operation, scope);
     }
 
+    /** The signed request's agent: its peer revoked, or that agent's key, refuses before the inner authorizer is asked. */
+    @Override
+    public boolean permits(AgentId agent, byte[] attestingKey, Operation operation, String scope) {
+        return !revocations.revoked(agent.peer()) && (attestingKey == null || !revocations.revoked(agent, attestingKey))
+                && member(agent.peer()) && inner.permits(agent, attestingKey, operation, scope);
+    }
+
     @Override
     public Granularity granularity(Operation operation, String scope) {
         return inner.granularity(operation, scope);

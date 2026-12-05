@@ -661,6 +661,27 @@ class LocalSpaceTest {
         assertThat(reappeared.details().lease().kind()).isEqualTo(LeaseKind.WRITE);
     }
 
+    /** The writer-filtered read: judged before the limit, so other writers never flood the trusted one out (S-8, 2026-12-05). */
+    @Test
+    void aWriterFilteredReadIsNeverFloodedOutByOtherWriters() {
+        ai.badmonkey.agentspaces.identity.PeerIdentity peer = ai.badmonkey.agentspaces.identity.PeerIdentity.generate();
+        LocalSpace shared = LocalSpace.builder("shared", peer.agent("host")).clock(clock).build();
+        try {
+            ai.badmonkey.agentspaces.api.space.Space flooder = shared.as(peer.renewingSubordinate("flooder", Duration.ofHours(1), clock));
+            for (int i = 0; i < 20; i++) {
+                flooder.write(new TaskEntry("junk-" + i, i), MINUTES_30, Map.of());
+            }
+            shared.write(new TaskEntry("trusted", 99), MINUTES_30, Map.of());
+            java.util.function.Predicate<ai.badmonkey.agentspaces.common.id.AgentId> host = peer.agent("host")::equals;
+
+            assertThat(shared.readAllIssued(Template.of(TaskEntry.class), 5)).extracting(i -> i.entry().topic()).doesNotContain("trusted");
+            assertThat(shared.readAllIssued(Template.of(TaskEntry.class), host, 5)).extracting(i -> i.entry().topic()).containsExactly("trusted");
+            assertThat(flooder.readAllIssued(Template.of(TaskEntry.class), host, 5)).extracting(i -> i.entry().topic()).containsExactly("trusted");
+        } finally {
+            shared.close();
+        }
+    }
+
     /** Issue #16 §9.2: readAllEntries returns the record's metadata; readAllIssued is unchanged. */
     @Test
     void readAllEntriesReturnsTheRecordsMetadata() {

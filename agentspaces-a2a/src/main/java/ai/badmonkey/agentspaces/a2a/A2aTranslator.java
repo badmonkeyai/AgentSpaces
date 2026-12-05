@@ -113,7 +113,7 @@ public final class A2aTranslator {
         return new A2aAgentCard(
                 agentName,
                 card.description(),
-                A2aAgentCard.jsonRpc(baseUrl + "/agents/" + agentName),
+                A2aAgentCard.jsonRpcAndRest(baseUrl + "/agents/" + agentName),
                 new A2aAgentCard.Provider(provider, baseUrl),
                 "0.1",
                 capabilities.with(A2aAgentCard.Extension.identity(identity)),

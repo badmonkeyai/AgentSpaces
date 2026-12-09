@@ -97,6 +97,24 @@ public interface AssetProvider {
     }
 
     /**
+     * {@link #invoke(String, String, Map, String, ai.badmonkey.agentspaces.common.id.PeerId)} with the agent
+     * that signed the invocation and the key it signed with, for a provider that judges the requester itself
+     * per agent, as the runtime's {@link ai.badmonkey.agentspaces.api.spi.Authorizer#permits(
+     * ai.badmonkey.agentspaces.common.id.AgentId, byte[], ai.badmonkey.agentspaces.api.spi.Authorizer.Operation,
+     * String)} does: two agents of one peer may hold different privileges. The {@link ConnectorRuntime} calls
+     * this form; the default ignores the agent and its key. A provider that wraps another passes them on.
+     *
+     * @param signer       the agent whose record the space verified, or {@code null} when unknown
+     * @param attestingKey the agent's own public key when the record was agent-attested, {@code null}
+     *                     when its peer asserted it
+     */
+    default InvokeResult invoke(String asset, String operation, Map<String, String> params,
+                                String invocationId, ai.badmonkey.agentspaces.common.id.PeerId requester,
+                                ai.badmonkey.agentspaces.common.id.AgentId signer, byte[] attestingKey) {
+        return invoke(asset, operation, params, invocationId, requester);
+    }
+
+    /**
      * One operation's answer.
      *
      * @param ok     whether the operation ran and succeeded

@@ -761,7 +761,7 @@ public final class ConnectorRuntime implements AutoCloseable {
                 repeated.incrementAndGet();
                 result = fromReplica;
             } else {
-                HeldInvocation held = runHeld(taken, invocation, requester);
+                HeldInvocation held = runHeld(taken, invocation, requester, signer, signerKey);
                 result = held.result;
                 if (held.lapsed()) {
                     // C05 (SPEC v0.1.37 §7.4 and §9.4): the claim lapsed while the operation ran (it is no longer this
@@ -850,7 +850,7 @@ public final class ConnectorRuntime implements AutoCloseable {
      * same id waits for this run instead of starting another (CC-L-03).
      */
     private HeldInvocation runHeld(TakenEntry<AssetInvocation> taken, AssetInvocation invocation,
-                                   PeerId requester) {
+                                   PeerId requester, AgentId signer, byte[] signerKey) {
         Duration lease = invokeLease;
         Duration every = lease.dividedBy(2).isZero() ? lease : lease.dividedBy(2);
         Duration limit = holdLimit;
@@ -890,7 +890,7 @@ public final class ConnectorRuntime implements AutoCloseable {
         AutoCloseable woke = time.onWallStep(step -> held.renew(true));
         AutoCloseable late = time.onLateWake(lateness -> held.renew(true));
         try {
-            held.result = run(invocation, requester);
+            held.result = run(invocation, requester, signer, signerKey);
             return held;
         } finally {
             renewer.interrupt();
@@ -1065,12 +1065,12 @@ public final class ConnectorRuntime implements AutoCloseable {
         return holdLimitStops.get();
     }
 
-    private AssetInvocationResult run(AssetInvocation invocation, PeerId requester) {
+    private AssetInvocationResult run(AssetInvocation invocation, PeerId requester, AgentId signer, byte[] signerKey) {
         AssetProvider.InvokeResult outcome;
         try {
             invoked.incrementAndGet();
             outcome = provider.invoke(invocation.asset(), invocation.operation(), invocation.params(),
-                    invocation.invocationId(), requester);
+                    invocation.invocationId(), requester, signer, signerKey);
         } catch (RuntimeException e) {
             LOG.log(System.Logger.Level.WARNING, "operation " + invocation.operation() + " on asset "
                     + invocation.asset() + " failed", e);

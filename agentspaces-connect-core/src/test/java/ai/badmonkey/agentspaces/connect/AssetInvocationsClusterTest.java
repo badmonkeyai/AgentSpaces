@@ -90,6 +90,16 @@ class AssetInvocationsClusterTest {
     /** An inventory with one allowlisted operation, {@code reserve}, recording every run by invocation id. */
     private static final class InventoryProvider implements AssetProvider {
         final List<String> reserved = new CopyOnWriteArrayList<>();
+        /** Who signed each invocation the runtime handed over, as the provider sees it: {@code <agent>|<key length>}. */
+        final List<String> signedBy = new CopyOnWriteArrayList<>();
+
+        @Override
+        public InvokeResult invoke(String asset, String operation, Map<String, String> params, String invocationId,
+                                   ai.badmonkey.agentspaces.common.id.PeerId requester, ai.badmonkey.agentspaces.common.id.AgentId signer,
+                                   byte[] attestingKey) {
+            signedBy.add((signer == null ? "?" : signer.localName()) + "|" + (attestingKey == null ? 0 : attestingKey.length));
+            return invoke(asset, operation, params, invocationId, requester);
+        }
         /** Appended to the card id: replicas need distinct ids, since the ad cache keys cards by id. */
         final String idSuffix;
 
@@ -265,6 +275,8 @@ class AssetInvocationsClusterTest {
                 Map.of("sku", "A-1", "qty", "1"), Duration.ofSeconds(30)));
         assertThat(result.ok()).as("judged by the asker's own key: " + result.error()).isTrue();
         assertThat(provider.reserved).containsExactly(result.invocationId());
+        // a provider that judges the asker itself gets the agent that signed and the key it signed with
+        assertThat(provider.signedBy).containsExactly("asker|32");
     }
 
     @Test

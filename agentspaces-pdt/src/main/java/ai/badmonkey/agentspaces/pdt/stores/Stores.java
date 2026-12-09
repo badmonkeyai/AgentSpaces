@@ -161,15 +161,47 @@ public final class Stores {
      * @throws IllegalStateException when this peer does not hold the root, has no discovery or identity, or no store fits
      */
     public Pinning storeFor(String root, StoreChooser.Need need, Duration lease) {
+        return storeFor(root, kindOf(root), need, lease);
+    }
+
+    /**
+     * The kind of a root this peer can pin (the content packs store test of 2026-12-08): a dag-cbor root is a tree; a
+     * raw root is an artifact when a manifest names it, else a tree of one node when this peer's node store holds it
+     * (a PDT blob of one chunk has the chunk's raw CID as its root). The pin then says which in {@link StorePin#kind},
+     * and the store follows the pin, never the codec.
+     *
+     * @throws IllegalStateException when a raw root is neither a known artifact nor a held node
+     */
+    public String kindOf(String root) {
+        if (Cids.parse(root).codec() == Cids.DAG_CBOR) {
+            return StorePin.KIND_TREE;
+        }
+        if (content.store().manifest(root).or(() -> content.spaces().manifest(root)).isPresent()) {
+            return StorePin.KIND_ARTIFACT;
+        }
+        if (store.complete(root)) {
+            return StorePin.KIND_TREE;
+        }
+        throw new IllegalStateException("no manifest for artifact root " + root + ", and no node of that root in this peer's store");
+    }
+
+    /**
+     * {@link #storeFor(String, StoreChooser.Need, Duration)} with the root's kind named by the caller, who knows it:
+     * {@link StorePin#KIND_TREE} for a tree (a single raw node among them), {@link StorePin#KIND_ARTIFACT} for an artifact.
+     */
+    public Pinning storeFor(String root, String kind, StoreChooser.Need need, Duration lease) {
         Objects.requireNonNull(root, "root");
         Objects.requireNonNull(need, "need");
+        if (!StorePin.KIND_TREE.equals(kind) && !StorePin.KIND_ARTIFACT.equals(kind)) {
+            throw new IllegalArgumentException("a pin's kind is " + StorePin.KIND_TREE + " or " + StorePin.KIND_ARTIFACT + ": " + kind);
+        }
         if (discovery == null) {
             throw new IllegalStateException("no discovery service: build the facade with Pdt.Builder.discovery");
         }
         if (identity == null) {
             throw new IllegalStateException("no identity to sign the pin: build the facade with Pdt.Builder.identity");
         }
-        boolean tree = Cids.parse(root).codec() == Cids.DAG_CBOR;
+        boolean tree = StorePin.KIND_TREE.equals(kind);
         long bytes;
         boolean sealed;
         if (tree) {
@@ -180,7 +212,8 @@ public final class Stores {
             for (String cid : store.reachable(root)) {
                 bytes += store.stored(cid).map(b -> (long) b.length).orElse(0L);
             }
-            sealed = store.stored(root).map(b -> Kind.SN.equals(NodeCodec.kindOf(b))).orElse(false);
+            // a raw root is one chunk, never a sealed node (those are dag-cbor): only a dag-cbor root is read for its kind
+            sealed = Cids.parse(root).codec() == Cids.DAG_CBOR && store.stored(root).map(b -> Kind.SN.equals(NodeCodec.kindOf(b))).orElse(false);
             if (!content.treeRoots().contains(root)) {
                 content.holdTree(root);
             }
@@ -229,7 +262,7 @@ public final class Stores {
         Objects.requireNonNull(store, "store");
         List<String> candidates;
         int most = Messages.MAX_PICKS;
-        if (Cids.parse(root).codec() == Cids.DAG_CBOR) {
+        if (StorePin.KIND_TREE.equals(kindOf(root))) {
             candidates = new ArrayList<>(this.store.reachable(root));
         } else {
             candidates = new ArrayList<>(content.pieceCids(root));

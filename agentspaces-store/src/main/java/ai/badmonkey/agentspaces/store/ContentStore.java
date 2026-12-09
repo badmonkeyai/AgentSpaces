@@ -913,7 +913,7 @@ public final class ContentStore implements AssetProvider, AutoCloseable {
 
     private InvokeResult invokePin(Map<String, String> params, PeerId requester) {
         String root = params.get("root");
-        String kind = params.getOrDefault("kind", artifactRoot(root) ? StorePin.KIND_ARTIFACT : StorePin.KIND_TREE);
+        String kind = params.getOrDefault("kind", kindHeld(root));
         long lease;
         try {
             lease = Long.parseLong(params.getOrDefault("lease", Long.toString(policy.leaseDefault().toSeconds())));
@@ -960,7 +960,7 @@ public final class ContentStore implements AssetProvider, AutoCloseable {
         if (cids.size() > ai.badmonkey.agentspaces.content.Messages.MAX_PICKS) {
             return InvokeResult.failed("bad-params", "picks", "at most " + ai.badmonkey.agentspaces.content.Messages.MAX_PICKS + " picks");
         }
-        boolean artifact = artifactRoot(root);
+        boolean artifact = StorePin.KIND_ARTIFACT.equals(kindHeld(root));
         for (String cid : cids) {
             // as the tree server grants a CHALLENGE: a tree's picks one by one, since a grant on one root does
             // not open the nodes of another root this store holds
@@ -985,6 +985,15 @@ public final class ContentStore implements AssetProvider, AutoCloseable {
     /** Whether a root names an artifact: the raw CID of its piece table. */
     private static boolean artifactRoot(String root) {
         return root != null && Cids.isCid(root) && Cids.parse(root).codec() == Cids.RAW;
+    }
+
+    /**
+     * The kind of a root as this store holds it: the kind its pin named (the content packs store test of 2026-12-08: a
+     * tree of one raw node is a tree, though its root's codec is raw), else the codec's guess for a root not held.
+     */
+    private String kindHeld(String root) {
+        return ledger.holdings().stream().filter(h -> h.root().equals(root)).map(StoreLedger.Held::kind).findFirst()
+                .orElse(artifactRoot(root) ? StorePin.KIND_ARTIFACT : StorePin.KIND_TREE);
     }
 
     /** A held node of a tree root, or a held piece of an artifact root named by its raw CID. */

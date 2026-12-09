@@ -78,6 +78,11 @@ final class SeedRedial {
     volatile PeerId seedPeer;
     /** The round in progress, or null. */
     Round round;
+    /**
+     * Whether this stretch with nobody in view already logged a seed that answered and closed before admitting this
+     * node (2026-12-07): the first is logged at INFO, the rest at DEBUG, until the view is held.
+     */
+    boolean closedBeforeAdmissionLogged;
     /** The last round's links, kept past its end so a late answer still names the seed link. */
     final Map<TransportConnection, String> lastRoundLinks = new LinkedHashMap<>();
 

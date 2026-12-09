@@ -50,6 +50,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class GroupMembership implements PeerSampler {
 
+    private static final System.Logger LOG = System.getLogger(GroupMembership.class.getName());
+
     /**
      * The default member TTL's floor (srad/agentspaces-event-loop.md EL-E-05, decision 17): 1.5 times the 30 s
      * self-advertisement refresh, and never less than 1.5 times the quiet probe cycle ({@link #memberTtlMillis}).
@@ -285,10 +287,12 @@ public final class GroupMembership implements PeerSampler {
     /**
      * An outstanding probe.
      *
-     * @param fromHolder whether the probe of this target started as a routine holder round (for the drop counters)
+     * @param fromHolder   whether the probe of this target started as a routine holder round (for the drop counters)
+     * @param startedMillis when the probe started, kept through its escalations: the member's own frame after it
+     *                      refutes the probe (2026-12-07)
      */
     private record Pending(PeerId target, long deadlineMillis, Stage stage, java.util.Set<PeerId> relays,
-                           boolean fromHolder) {
+                           boolean fromHolder, long startedMillis) {
     }
 
     /**
@@ -551,6 +555,16 @@ public final class GroupMembership implements PeerSampler {
     }
 
     private final java.util.concurrent.atomic.AtomicLong probesRested = new java.util.concurrent.atomic.AtomicLong();
+
+    /**
+     * Probes whose drop a contact refuted: the member's own verified frame arrived after the probe started (the replaced
+     * card host of 2026-12-07, srad/card-deployer.md §10.0j), so the member is alive whatever the probe's answer.
+     */
+    public long probesRefuted() {
+        return probesRefuted.get();
+    }
+
+    private final java.util.concurrent.atomic.AtomicLong probesRefuted = new java.util.concurrent.atomic.AtomicLong();
 
     /**
      * Handles an ACK correlated to an outstanding probe. The liveness credit
@@ -882,6 +896,18 @@ public final class GroupMembership implements PeerSampler {
             if (target == null) {
                 continue;
             }
+            long contact = target.lastContactMillis;
+            if (contact != Long.MIN_VALUE && contact > pending.startedMillis()) {
+                // The member's own verified frame arrived after this probe started: it is alive, whatever the probe's
+                // answer. A probe of a process that stopped, whose replacement under the same identity has already
+                // spoken on a new link, otherwise dropped the member and closed the replacement's link a second after
+                // it opened (the replaced card host, 2026-12-07). Later silence is judged by the next probe as ever.
+                probesRefuted.incrementAndGet();
+                target.suspect = false;
+                LOG.log(System.Logger.Level.DEBUG, () -> "probe of " + pending.target().display() + " refuted: its own frame arrived "
+                        + (contact - pending.startedMillis()) + " ms after the probe started");
+                continue;
+            }
             if (pending.stage() == Stage.WAKE
                     && prober.progressSince(pending.target(), pending.deadlineMillis() - config.pingTimeout().toMillis())) {
                 // Bytes of a frame from the seed are still arriving: it is answering (SPEC v0.1.37 §9.4).
@@ -913,7 +939,8 @@ public final class GroupMembership implements PeerSampler {
                 }
                 long nonce = nextNonce();
                 pendingProbes.put(nonce, new Pending(pending.target(),
-                        now + config.pingTimeout().toMillis(), Stage.INDIRECT, round.all(), pending.fromHolder()));
+                        now + config.pingTimeout().toMillis(), Stage.INDIRECT, round.all(), pending.fromHolder(),
+                        pending.startedMillis()));
                 ask(prober, round, pending.target(), nonce); // after the record: an answer may come back inline
             } else {
                 dropAfterProbe(pending.target(), pending.fromHolder());
@@ -969,13 +996,13 @@ public final class GroupMembership implements PeerSampler {
                 // nor snaps the quiet stretch back, or a dial-only peer would hold the group at the base interval.
                 holderRounds.incrementAndGet();
                 pendingProbes.put(nonce, new Pending(target, now + config.pingTimeout().toMillis(), Stage.HOLDER,
-                        java.util.Set.copyOf(holders), true));
+                        java.util.Set.copyOf(holders), true, now));
                 askHolders(prober, holders, target, nonce);
                 return;
             }
             directPings.incrementAndGet();
             pendingProbes.put(nonce, new Pending(target,
-                    now + config.pingTimeout().toMillis(), Stage.DIRECT, java.util.Set.of(), false));
+                    now + config.pingTimeout().toMillis(), Stage.DIRECT, java.util.Set.of(), false, now));
             prober.ping(target, nonce);
         }
     }
@@ -1298,13 +1325,13 @@ public final class GroupMembership implements PeerSampler {
             if (p.stage() == Stage.DIRECT) {
                 wakeAdopted.incrementAndGet(); // the PING already out becomes the wake's; its deadline stands
                 pendingProbes.put(e.getKey(), new Pending(seed, p.deadlineMillis(), Stage.WAKE, p.relays(),
-                        p.fromHolder()));
+                        p.fromHolder(), p.startedMillis()));
             }
             return; // a holder or indirect round already judges it
         }
         long nonce = nextNonce();
         pendingProbes.put(nonce, new Pending(seed, now + config.pingTimeout().toMillis(), Stage.WAKE,
-                java.util.Set.of(), false));
+                java.util.Set.of(), false, now));
         prober.wakePing(seed, nonce); // after the record: an answer may come back inline
     }
 
@@ -1361,13 +1388,13 @@ public final class GroupMembership implements PeerSampler {
         if (!holders.isEmpty()) {
             holderRounds.incrementAndGet();
             pendingProbes.put(nonce, new Pending(m.id, now + config.pingTimeout().toMillis(), Stage.HOLDER,
-                    java.util.Set.copyOf(holders), true));
+                    java.util.Set.copyOf(holders), true, now));
             askHolders(prober, holders, m.id, nonce);
             return;
         }
         directPings.incrementAndGet();
         pendingProbes.put(nonce, new Pending(m.id, now + config.pingTimeout().toMillis(), Stage.DIRECT,
-                java.util.Set.of(), false));
+                java.util.Set.of(), false, now));
         prober.ping(m.id, nonce); // after the record: an answer may come back inline
     }
 
@@ -1393,13 +1420,13 @@ public final class GroupMembership implements PeerSampler {
             if (!holders.isEmpty()) {
                 holderRounds.incrementAndGet();
                 pendingProbes.put(nonce, new Pending(m.id, now + config.pingTimeout().toMillis(), Stage.HOLDER,
-                        java.util.Set.copyOf(holders), true));
+                        java.util.Set.copyOf(holders), true, now));
                 askHolders(prober, holders, m.id, nonce);
                 continue;
             }
             directPings.incrementAndGet();
             pendingProbes.put(nonce, new Pending(m.id, now + config.pingTimeout().toMillis(), Stage.DIRECT,
-                    java.util.Set.of(), false));
+                    java.util.Set.of(), false, now));
             prober.ping(m.id, nonce); // after the record: an answer may come back inline
         }
     }

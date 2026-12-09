@@ -256,8 +256,12 @@ class ReplicatedSpaceTest {
         space.write(new TaskEntry("trusted", 99), MINUTES_30);
         java.util.function.Predicate<ai.badmonkey.agentspaces.common.id.AgentId> worker = identity.agent("worker")::equals;
 
+        // The unfiltered read is flooded: five of twenty-one in no promised order, so the trusted entry is in it on some
+        // runs and not on others (asserting it absent failed about one run in four, 2026-12-08); either way it cannot be
+        // relied on, which is what the writer-filtered read below fixes.
         assertThat(space.readAllIssued(Template.of(TaskEntry.class), 5)).as("the unfiltered read, flooded")
-                .extracting(i -> i.entry().topic()).doesNotContain("trusted");
+                .extracting(i -> i.entry().topic()).hasSize(5)
+                .filteredOn(topic -> topic.startsWith("junk-")).hasSizeGreaterThanOrEqualTo(4);
         assertThat(space.readAllIssued(Template.of(TaskEntry.class), worker, 5)).singleElement().satisfies(i -> {
             assertThat(i.entry().topic()).isEqualTo("trusted");
             assertThat(i.issuer()).isEqualTo(identity.agent("worker"));

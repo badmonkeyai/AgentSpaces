@@ -56,6 +56,9 @@ public final class ConstraintGate implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(ConstraintGate.class.getName());
     public static final Duration VIOLATION_LEASE = Duration.ofHours(24);
     private static final Duration SUBSCRIPTION = Duration.ofHours(1);
+    /** How often the owner's loop renews the gate's subscriptions ({@link #renewDue}): a third of their lease. */
+    public static final Duration RENEW_EVERY = SUBSCRIPTION.dividedBy(3);
+    private long nextRenewMillis = Long.MIN_VALUE;
 
     /** The gate's answer. */
     public record Decision(boolean admitted, String unit, String key, String reason) {
@@ -74,7 +77,28 @@ public final class ConstraintGate implements AutoCloseable {
     private final int cacheKeys;
     private final Map<String, Version> versions = new ConcurrentHashMap<>();
     private final Map<String, List<Event>> eventsByKey = new LinkedHashMap<>();
-    private final List<Subscription> subscriptions = new ArrayList<>();
+    private final List<Held> subscriptions = new ArrayList<>();
+
+    /**
+     * One of the gate's subscriptions, with how to make it again and what to catch up after a lapse, and when its lease
+     * runs out on the gate's clock (2026-12-08: a space drops a lapsed subscription silently, so the gate keeps the
+     * expiry itself).
+     */
+    private static final class Held {
+        final String what;
+        final java.util.function.Supplier<Subscription> make;
+        final Runnable catchUp;
+        Subscription current;
+        long expiresMillis;
+
+        Held(String what, java.util.function.Supplier<Subscription> make, Runnable catchUp, long nowMillis) {
+            this.what = what;
+            this.make = make;
+            this.catchUp = catchUp;
+            this.current = make.get();
+            this.expiresMillis = nowMillis + SUBSCRIPTION.toMillis();
+        }
+    }
     private final Map<String, Space> lanes = new LinkedHashMap<>();
     /** The types the lanes were read for, so a lane is read again only when a version or an interest names a new one. */
     private final Set<String> seededTypes = new LinkedHashSet<>();
@@ -120,8 +144,12 @@ public final class ConstraintGate implements AutoCloseable {
             // also holds the gate's own ConstraintViolated records (24 h each), jury motions and decisions; a reload on
             // every one of those scanned the whole space per write, so a busy book's violations grew the cost of each
             // write with the space and a member joining replayed n entries times an n scan (rules-basics, 2026-12-03).
-            gate.subscriptions.add(constraints.notify(Template.of(Vocabulary.class), ev -> gate.reload(), Lease.of(SUBSCRIPTION)));
-            gate.subscriptions.add(constraints.notify(Template.of(Constraint.class), ev -> gate.reload(), Lease.of(SUBSCRIPTION)));
+            long now = clock.millis();
+            gate.subscriptions.add(new Held("rule books (vocabularies)", () -> constraints.notify(Template.of(Vocabulary.class),
+                    ev -> gate.reload(), Lease.of(SUBSCRIPTION)), gate::reload, now));
+            gate.subscriptions.add(new Held("rule books (constraints)", () -> constraints.notify(Template.of(Constraint.class),
+                    ev -> gate.reload(), Lease.of(SUBSCRIPTION)), gate::reload, now));
+            gate.nextRenewMillis = now + RENEW_EVERY.toMillis();
         } catch (RuntimeException e) {
             gate.warn("constraints space does not notify: " + e);
         }
@@ -135,7 +163,8 @@ public final class ConstraintGate implements AutoCloseable {
         }
         try {
             seed(name, lane);
-            subscriptions.add(lane.notify(Template.of(Object.class), ev -> onLane(ev), Lease.of(SUBSCRIPTION)));
+            subscriptions.add(new Held("lane " + name, () -> lane.notify(Template.of(Object.class), ev -> onLane(ev), Lease.of(SUBSCRIPTION)),
+                    () -> seed(name, lane), clock.millis()));
         } catch (RuntimeException e) {
             warn("lane " + name + " cannot be watched: " + e);
         }
@@ -179,13 +208,53 @@ public final class ConstraintGate implements AutoCloseable {
         }
     }
 
-    /** Keeps the subscriptions alive; call it from the owner's sweep. */
+    /**
+     * The gate's due work for its owner's loop, on the gate's clock ({@code DueWork.Wall}): every {@link #RENEW_EVERY}
+     * it renews each subscription, and makes again, with a catch-up, one whose lease ran out while nothing renewed it (a
+     * machine asleep past the hour). Returns the next due time; asked early it does nothing (DW-1).
+     */
+    public synchronized long renewDue(long nowMillis) {
+        if (closed) {
+            return Long.MAX_VALUE;
+        }
+        if (nextRenewMillis == Long.MIN_VALUE) {
+            nextRenewMillis = nowMillis + RENEW_EVERY.toMillis();
+        } else if (nowMillis >= nextRenewMillis) {
+            renew(nowMillis);
+            nextRenewMillis = nowMillis + RENEW_EVERY.toMillis();
+        }
+        return nextRenewMillis;
+    }
+
+    /** Keeps the subscriptions alive now; {@link #renewDue} calls it on schedule. */
     public synchronized void renew() {
-        for (Subscription s : subscriptions) {
+        renew(clock.millis());
+    }
+
+    private void renew(long nowMillis) {
+        for (Held h : subscriptions) {
+            if (nowMillis < h.expiresMillis) {
+                try {
+                    h.current.renew(SUBSCRIPTION);
+                    h.expiresMillis = nowMillis + SUBSCRIPTION.toMillis();
+                    continue;
+                } catch (RuntimeException e) {
+                    // the space no longer holds it: made again below
+                }
+            }
             try {
-                s.renew(SUBSCRIPTION);
+                h.current.close();
             } catch (RuntimeException ignored) {
-                // a lapsed one is re-made on the next attach
+                // it lapsed already
+            }
+            try {
+                h.current = h.make.get();
+                h.expiresMillis = nowMillis + SUBSCRIPTION.toMillis();
+                LOG.log(System.Logger.Level.INFO, () -> "constraint gate " + by + ": the subscription to " + h.what
+                        + " had lapsed (nothing renewed it for an hour); subscribed again and caught up");
+                h.catchUp.run();
+            } catch (RuntimeException e) {
+                warn("the subscription to " + h.what + " could not be made again: " + e);
             }
         }
     }
@@ -566,9 +635,9 @@ public final class ConstraintGate implements AutoCloseable {
     @Override
     public synchronized void close() {
         closed = true;
-        subscriptions.forEach(s -> {
+        subscriptions.forEach(h -> {
             try {
-                s.close();
+                h.current.close();
             } catch (RuntimeException ignored) {
                 // closing
             }

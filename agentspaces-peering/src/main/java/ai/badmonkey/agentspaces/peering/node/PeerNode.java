@@ -3762,6 +3762,7 @@ public final class PeerNode implements AutoCloseable {
             boolean empty = runtime.membership().allMembers().isEmpty();
             if (!empty && st.linkSinceMillis < 0) {
                 st.linkSinceMillis = mono; // linked: somebody is in view
+                st.closedBeforeAdmissionLogged = false;
             } else if (empty && st.linkSinceMillis >= 0) {
                 // The link ended. One that held at least the table's first wait resets the table and redials at once;
                 // a shorter one waits the next step, so a seed that admits and drops this node at once climbs the
@@ -3776,6 +3777,23 @@ public final class PeerNode implements AutoCloseable {
                 }
             }
             adoptLateSeed(st);
+            if (empty && st.round == null && st.nextRoundMillis == Long.MAX_VALUE && st.seedKey != null
+                    && !introLinks.containsKey(st.seedKey) && hasSeedsToDial(runtime.id())) {
+                // A round won while the view stayed empty: a seed answered on its link (any verified frame wins a round)
+                // and the link closed before the seed admitted this node. A won round schedules nothing, and the next
+                // round is otherwise set only when a held view empties, which this one never was: without this the node
+                // never dialled again and stayed isolated until restarted (the replaced card host, 2026-12-07). The
+                // table's next wait, so a seed that keeps doing it climbs the table rather than draw a dial loop.
+                long wait = st.nextWait(random);
+                st.nextRoundMillis = mono + wait;
+                System.Logger.Level level = st.closedBeforeAdmissionLogged ? System.Logger.Level.DEBUG : System.Logger.Level.INFO;
+                st.closedBeforeAdmissionLogged = true;
+                String seedKey = st.seedKey;
+                LOG.log(level, () -> "group " + runtime.id().value() + ": seed " + seedKey + " answered and closed the link before"
+                        + " admitting this node; the seeds are dialled again in " + wait + " ms");
+                st.seedPeer = null;
+                st.seedKey = null;
+            }
             boolean seedsChanged = st.seedsChanged;
             st.seedsChanged = false;
             if (st.round != null) {
@@ -3943,6 +3961,11 @@ public final class PeerNode implements AutoCloseable {
         return endpoints.stream().filter(e -> !seeds.contains(SeedRedial.key(e))).toList();
     }
 
+    /** Whether a round would have something to dial: a dialable seed, or a locator to ask again. */
+    private boolean hasSeedsToDial(GroupId groupId) {
+        return groupSeeds.getOrDefault(groupId, List.of()).stream().anyMatch(this::dialableEndpoint) || locates(groupId);
+    }
+
     /** Whether a group's locator can be asked again for seeds (not a fixed list). */
     private boolean locates(GroupId groupId) {
         BeaconLocator locator = groupLocators.get(groupId);
@@ -3967,6 +3990,10 @@ public final class PeerNode implements AutoCloseable {
         st.seedKey = key;
         st.seedPeer = peer;
         st.round = null;
+        // Nothing is due while the won link stands: the seed's admission holds the view, and a link that closes before
+        // it puts the next round on the table (runSeeds). A wait left over from an earlier round would start another at
+        // once while the view is still empty, a dial loop against a seed that answers and never admits.
+        st.nextRoundMillis = Long.MAX_VALUE;
         round.won = true; // a dial still running closes its link when it completes
         for (TransportConnection late : List.copyOf(round.waiting.keySet())) {
             if (late != winner) {
@@ -6554,6 +6581,10 @@ public final class PeerNode implements AutoCloseable {
         probePulls.remove(dropped);
         boolean ejected = runtime.membership().consumeEjected(dropped);
         boolean wakeVerdict = runtime.membership().consumeWakeDropped(dropped);
+        // a key event: who left the view, and why (an eject is a revocation or an eviction; otherwise the member fell silent)
+        LOG.log(System.Logger.Level.INFO, () -> "group " + runtime.id().value() + ": " + dropped.display() + " left the view ("
+                + (ejected ? "ejected" : wakeVerdict ? "no answer to the PING after a wake" : "silent: probes unanswered or its lease ran out")
+                + ")");
         if (wakeVerdict) {
             linksSilent.incrementAndGet(); // the wake's PING went unanswered (owner decision 3)
         }
@@ -8001,9 +8032,13 @@ public final class PeerNode implements AutoCloseable {
          */
         PeerAdvertisement ad = verifiedPeerAd(payload).orElse(null);
         if (ad == null) {
+            LOG.log(System.Logger.Level.DEBUG, () -> "group " + runtime.id().value() + ": an advertisement from " + from.display()
+                    + " was refused: it does not verify, has expired, or was issued too far ahead");
             return;
         }
         if (!admits(runtime.advertisement(), ad)) {
+            LOG.log(System.Logger.Level.DEBUG, () -> "group " + runtime.id().value() + ": " + ad.issuer().display()
+                    + " was refused by the group's " + runtime.advertisement().membershipPolicy() + " membership policy");
             return; // membership policy (spec §5.1): not admitted, not a member
         }
         // v0.1.9 CA channel mode: a peer enters the view only through its own
@@ -8146,6 +8181,8 @@ public final class PeerNode implements AutoCloseable {
             return; // our own advertisement: membership ignores it and so do listeners
         }
         if (runtime.revocations().revoked(ad.issuer())) {
+            LOG.log(System.Logger.Level.DEBUG, () -> "group " + runtime.id().value() + ": " + ad.issuer().display()
+                    + " was refused: it is revoked");
             return; // ASF-047: a revoked peer is not re-admitted by anyone's copy of its ad
         }
         boolean admission = runtime.membership().member(ad.issuer()).isEmpty();
@@ -8231,6 +8268,10 @@ public final class PeerNode implements AutoCloseable {
         }
         lastResortSchedule.remove(runtime.id()); // somebody is here: the last resort starts afresh next time
         if (admission && runtime.membership().member(ad.issuer()).isPresent()) {
+            // a key event, rare in a settled fleet: who came into view, and where it says it is
+            LOG.log(System.Logger.Level.INFO, () -> "group " + runtime.id().value() + ": " + ad.issuer().display() + " joined the view"
+                    + (ad.endpoints().isEmpty() ? " (dial-only)" : " at " + ad.endpoints().stream().map(e -> e.transport() + "://" + e.address())
+                    .collect(java.util.stream.Collectors.joining(", "))));
             // The redial table is not reset by an admission: only the end of a link that held 5 s resets it (SeedRedial).
             newlyAdmitted.computeIfAbsent(runtime.id(), g -> ConcurrentHashMap.newKeySet()).add(ad.issuer());
             admittedAtMillis.putIfAbsent(new GroupPeer(runtime.id(), ad.issuer()), localMillis());

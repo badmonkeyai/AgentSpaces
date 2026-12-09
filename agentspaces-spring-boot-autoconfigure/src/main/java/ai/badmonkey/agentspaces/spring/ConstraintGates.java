@@ -48,6 +48,8 @@ public final class ConstraintGates implements SmartLifecycle, AutoCloseable {
     private final List<ConstraintGate> gates = new ArrayList<>();
     private final List<ReplicatedSpace> opened = new ArrayList<>();
     private final Map<String, ConstraintGate> byGroup = new java.util.LinkedHashMap<>();
+    /** Each gate's renewal on its group's loop (2026-12-08: nothing renewed the gates' hour-long subscriptions). */
+    private final List<ai.badmonkey.agentspaces.api.spi.DueWork.Registration> renewals = new ArrayList<>();
     private volatile boolean running;
 
     public ConstraintGates(AgentSpaces spaces, AgentSpacesProperties properties, Authorizers authorizers, PeerNode node,
@@ -85,6 +87,9 @@ public final class ConstraintGates implements SmartLifecycle, AutoCloseable {
                 }
             }
             group.binder().constraintGate(gate);
+            // the gate's subscriptions are leased for an hour: the group's loop renews them on the gate's clock, and
+            // makes again one that lapsed while the machine slept
+            renewals.add(group.runtime().onDueWall("constraint-gate", clock, gate::renewDue));
             gates.add(gate);
             byGroup.put(groupName, gate);
             node.groupHint(group.runtime().id(), "rules.gate", "true");
@@ -105,6 +110,14 @@ public final class ConstraintGates implements SmartLifecycle, AutoCloseable {
 
     @Override
     public void close() {
+        renewals.forEach(r -> {
+            try {
+                r.close();
+            } catch (RuntimeException ignored) {
+                // the group left already
+            }
+        });
+        renewals.clear();
         gates.forEach(ConstraintGate::close);
         gates.clear();
         opened.forEach(ReplicatedSpace::close);

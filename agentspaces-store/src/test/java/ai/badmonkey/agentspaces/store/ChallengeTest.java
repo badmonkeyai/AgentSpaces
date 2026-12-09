@@ -48,6 +48,31 @@ class ChallengeTest {
         return answer.get();
     }
 
+    /**
+     * The content packs store test of 2026-12-08: a small PDT blob is one node whose root has the raw codec, the codec an
+     * artifact's piece table has. The member's pin says {@code tree}, and the store follows the pin: it takes the root,
+     * holds it as a tree, and answers a challenge on it from the tree, never as an artifact.
+     */
+    @Test
+    void aStoreHoldsATreeOfOneRawNodeByThePinsKind() throws Exception {
+        StoreFleet.Peer store = fleet.newPeer("raw-store", 41, StoreFleet.Spec.store(StorePolicy.of(1L << 30)));
+        StoreFleet.Peer writer = fleet.newPeer("raw-writer", 42, StoreFleet.Spec.member(), "raw-store");
+        fleet.settle(6);
+        assertThat(fleet.runUntil(Duration.ofSeconds(20), () -> !writer.discovery().find(AssetCard.class,
+                c -> c.asset().startsWith("content-store:")).isEmpty())).isTrue();
+        String root = ai.badmonkey.agentspaces.pdt.blob.PBlob.of("a small file of one chunk".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                writer.pdt().store()).root();
+        assertThat(ai.badmonkey.agentspaces.content.tree.Cids.parse(root).codec()).as("a raw root").isEqualTo(ai.badmonkey.agentspaces.content.tree.Cids.RAW);
+        assertThat(writer.pdt().stores().kindOf(root)).isEqualTo(ai.badmonkey.agentspaces.agent.content.StorePin.KIND_TREE);
+        writer.pdt().storeFor(root, ai.badmonkey.agentspaces.planner.StoreChooser.Need.of(0, 1), Duration.ofDays(1));
+        assertThat(fleet.runUntil(Duration.ofSeconds(30), () -> store.contentStore().ledger().holds(root))).as(store.contentStore().status().toString()).isTrue();
+        assertThat(store.contentStore().ledger().holding(root, writer.id()).orElseThrow().kind()).isEqualTo(ai.badmonkey.agentspaces.agent.content.StorePin.KIND_TREE);
+        assertThat(await(writer.pdt().challenge(root, store.id())).passed()).isTrue();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.pdt().stores().kindOf(
+                ai.badmonkey.agentspaces.content.tree.Cids.of("nothing held".getBytes(java.nio.charset.StandardCharsets.UTF_8), ai.badmonkey.agentspaces.content.tree.Cids.RAW)))
+                .hasMessageContaining("no manifest");
+    }
+
     @Test
     void aStoreThatStopsHoldingFailsTwoChallengesAndItsReceiptStopsCounting() throws Exception {
         StoreFleet.Peer lossy = fleet.newPeer("lossy", 21, StoreFleet.Spec.store(StorePolicy.of(1L << 30)));

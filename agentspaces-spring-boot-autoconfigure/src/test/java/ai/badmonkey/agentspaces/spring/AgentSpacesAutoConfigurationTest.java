@@ -165,6 +165,9 @@ class AgentSpacesAutoConfigurationTest {
         assertThat(gates.gate("fleet")).isNotNull();
         assertThat(gates.gate("fleet").loaded()).as("nothing published yet").isEmpty();
         assertThat(spaces.group("fleet").binder().constraintGate()).isSameAs(gates.gate("fleet"));
+        // 2026-12-08: the gate's hour-long subscriptions are renewed by the node's loop, or the gate went deaf after an hour
+        assertThat(node.loopParticipants()).as("the gate's renewal runs on the node's loop")
+                .anySatisfy(name -> assertThat(name).contains("constraint-gate"));
         assertThat(properties.getRules().getSpace()).isEqualTo("constraints");
         gates.stop();
         assertThat(gates.isRunning()).isFalse();

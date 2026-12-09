@@ -875,6 +875,16 @@ public final class Pdt implements AutoCloseable {
     }
 
     /**
+     * {@link #storeFor(String, ai.badmonkey.agentspaces.planner.StoreChooser.Need, Duration)} with the root's kind named,
+     * {@code tree} or {@code artifact}: a caller that holds a tree whose root is one raw node (a small blob) says so.
+     */
+    public ai.badmonkey.agentspaces.pdt.stores.Stores.Pinning storeFor(String root, String kind,
+                                                                        ai.badmonkey.agentspaces.planner.StoreChooser.Need need,
+                                                                        Duration lease) {
+        return stores().storeFor(root, kind, need, lease);
+    }
+
+    /**
      * Challenges a store's possession of a root (P2-S-07); two failures in a row strike the store and stop
      * its receipts counting.
      *

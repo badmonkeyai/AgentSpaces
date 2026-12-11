@@ -1,0 +1,309 @@
+/*
+ * Copyright 2026 Bad Monkey, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package ai.badmonkey.agentspaces.api.warrants;
+
+import ai.badmonkey.agentspaces.common.codec.CanonicalMaps;
+import ai.badmonkey.agentspaces.common.codec.CborCodec;
+import ai.badmonkey.agentspaces.common.id.AgentId;
+import ai.badmonkey.agentspaces.common.id.PeerId;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Comparator;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.regex.Pattern;
+
+/**
+ * The names, bounds and signer rules of the warrants (SPEC §7.5a, v0.1.39 draft) that hold beside the two records'
+ * own validation: the reserved space and type names, the two hints, the signing label, the subject forms, the rules
+ * that depend on who signed a book or a grant, the sensitive permission, and the hint's encoding.
+ *
+ * <p>Standing itself (a chain of live grants from the founder, at most {@value #MAX_CHAIN} long) is computed by a
+ * replica's index over every book and grant it holds; this class judges one record given the standing of its signer.
+ */
+public final class WarrantRules {
+
+    /** The reserved space a warranted group keeps its role books and grants in. */
+    public static final String SPACE = "warrants";
+    /** The self-advertisement hint key a peer carries its own grants under. */
+    public static final String ROLES_HINT = "aspace:roles";
+    /** The capability hint every member of a warranted group advertises. */
+    public static final String AUTHZ_HINT = "wire.authz";
+    /** The value of {@link #AUTHZ_HINT}. */
+    public static final String AUTHZ_HINT_VALUE = "1";
+    /** The label every book and grant signature is made under. */
+    public static final String SIGNING_LABEL = "aspace-warrants-v1";
+    /** The schema name of the reserved role book type. */
+    public static final String BOOK_TYPE = RoleBook.class.getName() + "#v1";
+    /** The schema name of the reserved role grant type. */
+    public static final String GRANT_TYPE = RoleGrant.class.getName() + "#v1";
+    /** The clock skew a grant's {@code notBefore} is judged with, the fabric's {@code MAX_DRIFT}. */
+    public static final Duration MAX_DRIFT = Duration.ofMinutes(10);
+    /** The lifetime of a grant when its signer names none; renewed daily. */
+    public static final Duration DEFAULT_GRANT_LIFETIME = Duration.ofDays(7);
+    /** The longest lifetime a grant may have. */
+    public static final Duration MAX_GRANT_LIFETIME = Duration.ofDays(30);
+    /** The write lease of a role book entry; renewed at two thirds. */
+    public static final Duration BOOK_LEASE = Duration.ofDays(365);
+    /** The longest chain of grants from the founder that gives standing. */
+    public static final int MAX_CHAIN = 4;
+    /** The most grants the hint carries. */
+    public static final int MAX_HINT_GRANTS = 4;
+    /** The most bytes the hint's decoded value holds. */
+    public static final int MAX_HINT_BYTES = 2048;
+
+    public static final String PEER_PREFIX = "peer:";
+    public static final String AGENT_PREFIX = "agent:";
+    public static final String DELEGATION_PREFIX = "delegation:";
+
+    /** UTF-8 text compared bytewise unsigned. */
+    public static final Comparator<String> BYTEWISE = (a, b) -> Arrays.compareUnsigned(
+            a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));
+
+    private static final Pattern PEER_ID = Pattern.compile("z[1-9A-HJ-NP-Za-km-z]{20,64}");
+    private static final Pattern LOCAL_NAME = Pattern.compile("[^\\s/:]{1,128}");
+    private static final Pattern SHA256_HEX = Pattern.compile("[0-9a-f]{64}");
+    private static final byte[] LABEL = SIGNING_LABEL.getBytes(StandardCharsets.US_ASCII);
+    private static final CborCodec CODEC = CborCodec.defaultCodec();
+
+    private WarrantRules() {
+    }
+
+    /** The standing a judge gives the signer of a book or grant. */
+    public enum Standing {
+        /** The group's founder: always has standing and always holds {@code officer}. */
+        FOUNDER,
+        /** An officer with standing: listed in the newest book and granted {@code officer} through a live chain. */
+        OFFICER,
+        /** A steward with standing: granted {@code steward} through a live chain. */
+        STEWARD,
+        /** No standing: everything the signer signed counts as absent. */
+        NONE
+    }
+
+    /**
+     * Why a valid grant does not count from a signer of the given standing, or empty when it counts.
+     *
+     * @param grant  a grant that decoded and verifies
+     * @param signer the standing of its issuer in the judge's view
+     * @return the refusal, or empty
+     */
+    public static Optional<String> refusal(RoleGrant grant, Standing signer) {
+        Objects.requireNonNull(grant, "grant");
+        Objects.requireNonNull(signer, "signer");
+        return switch (signer) {
+            case NONE -> Optional.of("standing: the signer has no standing");
+            case FOUNDER, OFFICER -> Optional.empty();
+            case STEWARD -> {
+                if (grant.names(Role.OFFICER)) {
+                    yield Optional.of("officer: only the founder or an officer grants officer");
+                }
+                if (namesSigner(grant.subject(), grant.issuer())) {
+                    yield Optional.of("self: a steward never grants to itself");
+                }
+                yield Optional.empty();
+            }
+        };
+    }
+
+    /**
+     * Why a valid book does not count from a signer of the given standing, or empty when it counts. A steward signs
+     * a book only when it holds no sensitive permission ({@link #sensitive}) and keeps the officers of the book it
+     * supersedes.
+     *
+     * @param book               a book that decoded and verifies
+     * @param signer             the standing of its issuer in the judge's view
+     * @param supersededOfficers the officers of the newest book the judge counted before this one, or null when it
+     *                           counted none
+     * @return the refusal, or empty
+     */
+    public static Optional<String> refusal(RoleBook book, Standing signer, List<String> supersededOfficers) {
+        return refusal(book, signer, supersededOfficers, book.delegationKeysOrEmpty());
+    }
+
+    /**
+     * As {@link #refusal(RoleBook, Standing, List)}, against the book the judge counted before this one: a steward also
+     * keeps its {@code delegationKeys} (D25), since trusting a delegation signer, or no longer trusting it, is the
+     * founder's or an officer's call, as changing the officers is (D23).
+     *
+     * @param book       a book that decoded and verifies
+     * @param signer     the standing of its issuer in the judge's view
+     * @param superseded the newest book the judge counted before this one, or null when it counted none
+     * @return the refusal, or empty
+     */
+    public static Optional<String> refusalAfter(RoleBook book, Standing signer, RoleBook superseded) {
+        return refusal(book, signer, superseded == null ? null : superseded.officers(),
+                superseded == null ? List.of() : superseded.delegationKeysOrEmpty());
+    }
+
+    private static Optional<String> refusal(RoleBook book, Standing signer, List<String> supersededOfficers,
+                                            List<String> supersededKeys) {
+        Objects.requireNonNull(book, "book");
+        Objects.requireNonNull(signer, "signer");
+        return switch (signer) {
+            case NONE -> Optional.of("standing: the signer has no standing");
+            case FOUNDER, OFFICER -> Optional.empty();
+            case STEWARD -> {
+                for (RoleBook.CustomRole role : book.roles().values()) {
+                    for (Permission p : role.grants()) {
+                        if (sensitive(p, book)) {
+                            yield Optional.of("sensitive: a steward signs no book with the sensitive permission " + p.text());
+                        }
+                    }
+                }
+                List<String> before = supersededOfficers == null ? List.of() : supersededOfficers;
+                if (!book.officers().equals(before.stream().sorted(CanonicalMaps.KEY_ORDER).toList())) {
+                    yield Optional.of("officers: a steward keeps the officers of the book it supersedes");
+                }
+                if (!book.delegationKeysOrEmpty().equals(supersededKeys.stream().sorted(CanonicalMaps.KEY_ORDER).toList())) {
+                    yield Optional.of("delegation keys: a steward keeps the delegation keys of the book it supersedes");
+                }
+                yield Optional.empty();
+            }
+        };
+    }
+
+    /**
+     * Whether a permission is sensitive under a book: it stamps an attested tag, names an operation, or writes into a
+     * space the book makes {@code closed} ({@code *} counts as every space, closed ones included).
+     *
+     * @param permission the permission
+     * @param book       the book that holds it
+     * @return whether only the founder or an officer may sign a book that holds it
+     */
+    public static boolean sensitive(Permission permission, RoleBook book) {
+        if (permission.isOperation() || permission.stamp() != null) {
+            return true;
+        }
+        if (!Permission.WRITE.equals(permission.verb())) {
+            return false;
+        }
+        if (Permission.EVERY_SPACE.equals(permission.space())) {
+            return book.defaultValue() == Posture.CLOSED
+                    || book.spaces().values().stream().anyMatch(rule -> Posture.CLOSED.wire().equals(rule.posture()));
+        }
+        return book.postureOf(permission.space()) == Posture.CLOSED;
+    }
+
+    /**
+     * The value of the {@value #ROLES_HINT} hint: base64url without padding of the canonical CBOR array of the grants.
+     *
+     * @param grants 1 to {@value #MAX_HINT_GRANTS} signed grants
+     * @return the hint value
+     * @throws IllegalArgumentException when the grants break a bound of the hint
+     */
+    public static String hint(List<RoleGrant> grants) {
+        Objects.requireNonNull(grants, "grants");
+        Permission.require(!grants.isEmpty() && grants.size() <= MAX_HINT_GRANTS,
+                "the roles hint carries 1 to " + MAX_HINT_GRANTS + " grants: " + grants.size());
+        for (RoleGrant grant : grants) {
+            Permission.require(grant.sig() != null, "the roles hint carries signed grants only");
+        }
+        byte[] bytes = CODEC.toBytes(grants);
+        Permission.require(bytes.length <= MAX_HINT_BYTES, "the roles hint holds at most " + MAX_HINT_BYTES + " bytes: " + bytes.length);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    /**
+     * Reads the value of the {@value #ROLES_HINT} hint strictly.
+     *
+     * @param value the hint value
+     * @return the grants it carries
+     * @throws IllegalArgumentException or {@link java.io.UncheckedIOException} when the value is no valid hint
+     */
+    public static List<RoleGrant> readHint(String value) {
+        Objects.requireNonNull(value, "value");
+        Permission.require(value.indexOf('=') < 0, "the roles hint is unpadded base64url");
+        byte[] bytes = Base64.getUrlDecoder().decode(value);
+        Permission.require(bytes.length <= MAX_HINT_BYTES, "the roles hint holds at most " + MAX_HINT_BYTES + " bytes: " + bytes.length);
+        List<RoleGrant> grants = List.of(CODEC.fromWire(bytes, RoleGrant[].class));
+        Permission.require(!grants.isEmpty() && grants.size() <= MAX_HINT_GRANTS,
+                "the roles hint carries 1 to " + MAX_HINT_GRANTS + " grants: " + grants.size());
+        for (RoleGrant grant : grants) {
+            Permission.require(grant.sig() != null, "the roles hint carries signed grants only");
+        }
+        return grants;
+    }
+
+    /** The subject that names a peer. */
+    public static String peerSubject(PeerId peer) {
+        return PEER_PREFIX + peer.value();
+    }
+
+    /** The subject that names one agent. */
+    public static String agentSubject(AgentId agent) {
+        return AGENT_PREFIX + agent.encoded();
+    }
+
+    /** The subject that names every peer presenting a credential under the delegation with this SHA-256. */
+    public static String delegationSubject(byte[] delegationHash) {
+        Permission.require(delegationHash != null && delegationHash.length == 32, "a delegation hash is 32 bytes");
+        return DELEGATION_PREFIX + HexFormat.of().formatHex(delegationHash);
+    }
+
+    /** Whether the text is a subject of one of the three forms. */
+    public static boolean isSubject(String subject) {
+        return isPeerSubject(subject) || isAgentSubject(subject) || isDelegationSubject(subject);
+    }
+
+    /** Whether the text is {@code peer:<PeerID>}. */
+    public static boolean isPeerSubject(String subject) {
+        return subject != null && subject.startsWith(PEER_PREFIX)
+                && PEER_ID.matcher(subject.substring(PEER_PREFIX.length())).matches();
+    }
+
+    /** Whether the text is {@code agent:<PeerID>/<name>}. */
+    public static boolean isAgentSubject(String subject) {
+        if (subject == null || !subject.startsWith(AGENT_PREFIX)) {
+            return false;
+        }
+        String agent = subject.substring(AGENT_PREFIX.length());
+        int slash = agent.indexOf('/');
+        return slash > 0 && PEER_ID.matcher(agent.substring(0, slash)).matches()
+                && LOCAL_NAME.matcher(agent.substring(slash + 1)).matches();
+    }
+
+    /** Whether the text is {@code delegation:<64 lower-case hex>}. */
+    public static boolean isDelegationSubject(String subject) {
+        return subject != null && subject.startsWith(DELEGATION_PREFIX)
+                && SHA256_HEX.matcher(subject.substring(DELEGATION_PREFIX.length())).matches();
+    }
+
+    /** Whether a subject names the peer or one of its agents. */
+    public static boolean namesSigner(String subject, PeerId peer) {
+        return subject.equals(peerSubject(peer)) || subject.startsWith(AGENT_PREFIX + peer.value() + "/");
+    }
+
+    /** The label, then the bytes. */
+    static byte[] labelled(byte[] bytes) {
+        byte[] out = Arrays.copyOf(LABEL, LABEL.length + bytes.length);
+        System.arraycopy(bytes, 0, out, LABEL.length, bytes.length);
+        return out;
+    }
+
+    /** The issuer's key hashes to the issuer, and a signature, when present, is 64 bytes. */
+    static void checkKey(PeerId issuer, byte[] issuerKey, byte[] sig, String record) {
+        Permission.require(issuerKey != null && issuerKey.length == 32, record + ".issuerKey is a raw 32-byte Ed25519 key");
+        Permission.require(PeerId.fromPublicKey(issuerKey).equals(issuer), record + ".issuerKey hashes to " + record + ".issuer");
+        Permission.require(sig == null || sig.length == 64, record + ".sig is 64 bytes");
+    }
+}

@@ -322,6 +322,13 @@ public final class ConsoleView implements AutoCloseable {
 
     private static AdRow toRow(Advertisement ad) {
         return switch (ad) {
+            // srad/springai-callback-updates.md SCU-C-01: a withdrawn card (a newer version that offers nothing) says so
+            case AgentCard card when card.actions() != null && card.actions().isEmpty() && card.consumes().isEmpty()
+                    && card.produces().isEmpty() -> new AdRow("agent", card.agent().localName(), card.issuer().display(),
+                    "withdrawn");
+            case ai.badmonkey.agentspaces.api.ad.ModelCard model
+                    when ai.badmonkey.agentspaces.discovery.ModelCardPublisher.isWithdrawn(model) -> new AdRow("model",
+                    model.name() + "@" + model.version(), model.issuer().display(), "withdrawn");
             case AgentCard card -> new AdRow("agent", card.agent().localName(),
                     card.issuer().display(), (card.actions() == null ? card.description()
                             : card.description() + " (actions: " + String.join(", ",

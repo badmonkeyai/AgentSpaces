@@ -22,11 +22,27 @@ public class ConstraintRefusedException extends RuntimeException {
 
     private final String unit;
     private final String key;
+    private final String kind;
 
     public ConstraintRefusedException(String unit, String key, String reason) {
-        super("constraint " + unit + " refuses the result for key " + key + ": " + reason);
+        this(unit, key, reason, ConstraintGate.Decision.RULE);
+    }
+
+    /**
+     * @param kind why, one of the {@link ConstraintGate.Decision} kinds (srad/springai-callback-updates.md SCU-R-03)
+     */
+    public ConstraintRefusedException(String unit, String key, String reason, String kind) {
+        super(unit == null || unit.isBlank()
+                ? "the rule gate refuses the result: " + reason
+                : "constraint " + unit + " refuses the result for key " + key + ": " + reason);
         this.unit = unit;
         this.key = key;
+        this.kind = kind == null || kind.isBlank() ? ConstraintGate.Decision.RULE : kind;
+    }
+
+    /** Why the gate refused, one of the {@link ConstraintGate.Decision} kinds. */
+    public String kind() {
+        return kind;
     }
 
     public String unit() {

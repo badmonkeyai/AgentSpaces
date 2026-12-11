@@ -28,6 +28,7 @@ import ai.badmonkey.agentspaces.api.ad.PeerAdvertisement;
 import ai.badmonkey.agentspaces.api.ad.SpaceAdvertisement;
 import ai.badmonkey.agentspaces.api.space.ConflictStrategyType;
 import ai.badmonkey.agentspaces.api.space.Lease;
+import ai.badmonkey.agentspaces.api.space.Space;
 import ai.badmonkey.agentspaces.api.space.Template;
 import ai.badmonkey.agentspaces.api.spi.Authorizer;
 import ai.badmonkey.agentspaces.api.spi.CapabilityProvider;
@@ -157,6 +158,8 @@ class AgentSpacesAutoConfigurationTest {
         closeables.add(spaces::close);
         assertThat(spaces.group("fleet").binder().constraintGate()).as("off by default").isNull();
         properties.getRules().setGate(true);
+        // srad/springai-callback-updates.md SCU-R-01: agentspaces.rules.require.<book>=<types> reaches every group's gate
+        properties.getRules().getRequire().put("refunds", java.util.List.of("ai.example.Refund", "Payout"));
         ConstraintGates gates = autoConfig.agentSpacesConstraintGates(spaces, properties, authorizers, node, identity,
                 java.time.InstantSource.system());
         closeables.add(gates::close);
@@ -165,6 +168,10 @@ class AgentSpacesAutoConfigurationTest {
         assertThat(gates.gate("fleet")).isNotNull();
         assertThat(gates.gate("fleet").loaded()).as("nothing published yet").isEmpty();
         assertThat(spaces.group("fleet").binder().constraintGate()).isSameAs(gates.gate("fleet"));
+        assertThat(gates.gate("fleet").required()).containsOnlyKeys("refunds");
+        assertThat(gates.gate("fleet").approvalVerifier()).as("SCU-R-04: desk-bound units are judged by the desks")
+                .isInstanceOf(ai.badmonkey.agentspaces.connect.hitl.HitlApprovalVerifier.class);
+        assertThat(gates.gate("fleet").required().get("refunds")).containsExactlyInAnyOrder("Refund", "Payout");
         // 2026-12-08: the gate's hour-long subscriptions are renewed by the node's loop, or the gate went deaf after an hour
         assertThat(node.loopParticipants()).as("the gate's renewal runs on the node's loop")
                 .anySatisfy(name -> assertThat(name).contains("constraint-gate"));
@@ -1640,6 +1647,39 @@ class AgentSpacesAutoConfigurationTest {
             assertThat(ad.admission()).isEqualTo(SpaceAdvertisement.Admission.GROUP);
             assertThat(ad.strategy()).isEqualTo(ConflictStrategyType.LEASE_RACE);
         });
+    }
+
+    /**
+     * A space opened while the peers run (GroupContext.open) is built like a configured one: registered once,
+     * advertised with the defaults, and replicated between members that both open it, with no restart.
+     */
+    @Test
+    @Timeout(60)
+    void aSpaceOpenedWhileRunningAdvertisesAndReplicates() throws Exception {
+        int seedPort = freePort();
+        Wired seed = wire(fleetProperties(seedPort, 0));
+        seed.lifecycle().start();
+        Wired member = wire(fleetProperties(freePort(), seedPort));
+        member.lifecycle().start();
+        AgentSpaces.GroupContext seedGroup = seed.spaces().group("fleet");
+        assertThat(seedGroup.spaceNames()).doesNotContain("team-late");
+
+        Space opened = seedGroup.open("team-late");
+        assertThat(seedGroup.open("team-late")).as("opening twice answers the same space").isSameAs(opened);
+        assertThat(seedGroup.spaceNames()).contains("team-late");
+        assertThat(seedGroup.writer("team-late")).isPresent();
+        assertThat(await(Duration.ofSeconds(10), () -> !seedGroup.discovery().find(SpaceAdvertisement.class,
+                ad -> "team-late".equals(ad.spaceName())).isEmpty())).as("advertised").isTrue();
+        SpaceAdvertisement ad = seedGroup.discovery().find(SpaceAdvertisement.class,
+                a -> "team-late".equals(a.spaceName())).get(0);
+        assertThat(ad.admission()).isEqualTo(SpaceAdvertisement.Admission.GROUP);
+        assertThat(ad.strategy()).isEqualTo(ConflictStrategyType.LEASE_RACE);
+
+        opened.write(new TaskEntry("late", 7), Lease.of(Duration.ofMinutes(10)));
+        Space replica = member.spaces().group("fleet").open("team-late");
+        assertThat(await(Duration.ofSeconds(30), () ->
+                !replica.readAll(Template.of(TaskEntry.class), 10).isEmpty()))
+                .as("the member that opened it later reads the entry").isTrue();
     }
 
     /** SPEC §7.5: an allowlist-admitted space accepts its listed writer and refuses an unlisted one. */

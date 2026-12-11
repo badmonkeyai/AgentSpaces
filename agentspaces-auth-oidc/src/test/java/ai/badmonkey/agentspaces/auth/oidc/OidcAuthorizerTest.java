@@ -123,6 +123,20 @@ class OidcAuthorizerTest {
 
     /** gate2-review G2-3: {@code aspace:vote} names the QUORUM electorate,
      * scoped per vote space like the space operations. */
+    /** srad/authorization.md AZ-E-06: SPACE_READ maps to aspace:space-read[:space], and grants no write or take. */
+    @Test
+    void spaceReadScopesGrantReadPerSpace() throws Exception {
+        assertThat(authorizer.authorize(peer, token(key, ISSUER, AUDIENCE, peer.value(),
+                "aspace:space-read:ledger", NOW.plusSeconds(3600)))).isTrue();
+        assertThat(authorizer.permits(peer, Operation.SPACE_READ, "ledger")).isTrue();
+        assertThat(authorizer.permits(peer, Operation.SPACE_READ, "jobs")).isFalse();
+        assertThat(authorizer.permits(peer, Operation.SPACE_WRITE, "ledger")).isFalse();
+        assertThat(authorizer.permits(peer, Operation.SPACE_TAKE, "ledger")).isFalse();
+        assertThat(authorizer.authorize(other, token(key, ISSUER, AUDIENCE, other.value(),
+                "aspace:space-read", NOW.plusSeconds(3600)))).isTrue();
+        assertThat(authorizer.permits(other, Operation.SPACE_READ, "jobs")).as("unscoped: every space").isTrue();
+    }
+
     @Test
     void voteScopesGrantPerVoteSpace() throws Exception {
         assertThat(authorizer.authorize(peer, token(key, ISSUER, AUDIENCE, peer.value(),

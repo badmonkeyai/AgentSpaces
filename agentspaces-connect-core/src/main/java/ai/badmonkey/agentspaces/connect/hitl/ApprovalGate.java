@@ -51,6 +51,8 @@ public final class ApprovalGate {
     private final HitlClient.Trust trust;
     private final BiFunction<AssetCard, String, Optional<Hitl.Decision>> decisions;
     private final InstantSource clock;
+    /** The space a desk takes asks in, for its single-use tickets (SCU-A-02); null keeps only this process's memory. */
+    private final Function<AssetCard, Space> ticketSpaces;
     /** The approvals already used, until a little past their validity, so one approval runs one call. */
     private final Map<String, Instant> used = new ConcurrentHashMap<>();
 
@@ -67,6 +69,29 @@ public final class ApprovalGate {
         this.trust = trust == null ? HitlClient.Trust.openCore() : trust;
         this.decisions = Objects.requireNonNull(decisions, "decisions");
         this.clock = clock == null ? InstantSource.system() : clock;
+        this.ticketSpaces = null;
+    }
+
+    /**
+     * A gate that reads decisions from each desk's space and uses each ticketed approval up across the fleet
+     * (srad/springai-callback-updates.md SCU-A-02): a decision its desk marked {@link Hitl#TICKET} runs only for the one
+     * that takes the desk's {@link ApprovalTicket}; a decision without a ticket (a desk that predates them) is used up in
+     * this process only, as before.
+     *
+     * @param cards   the group's live AssetCards, the desks among them
+     * @param policy  the group's membership policy
+     * @param trust   the issuers this connector trusts for {@code #name} desks
+     * @param spaceOf the space a desk takes asks in
+     * @param clock   the clock
+     */
+    public ApprovalGate(Supplier<Collection<AssetCard>> cards, Supplier<GroupAdvertisement.MembershipPolicy> policy, HitlClient.Trust trust,
+                        Function<AssetCard, Space> spaceOf, InstantSource clock) {
+        this.cards = Objects.requireNonNull(cards, "cards");
+        this.policy = Objects.requireNonNull(policy, "policy");
+        this.trust = trust == null ? HitlClient.Trust.openCore() : trust;
+        this.decisions = reader(Objects.requireNonNull(spaceOf, "spaceOf"));
+        this.clock = clock == null ? InstantSource.system() : clock;
+        this.ticketSpaces = spaceOf;
     }
 
     /** The decision reader over spaces: a desk's decisions are read from the space it takes asks in ({@link Hitl#spaceOf}). */
@@ -121,6 +146,12 @@ public final class ApprovalGate {
         }
         if (d.validUntil() != null && !now.isBefore(d.validUntil())) {
             return Optional.of("approval-expired: the approval was valid until " + d.validUntil());
+        }
+        if (d.ticketed() && ticketSpaces != null) {
+            Space space = ticketSpaces.apply(r.desk());
+            if (space == null || !HitlTickets.take(space, r.desk().issuer(), id, hash, Duration.ofSeconds(2))) {
+                return Optional.of("approval-used: the approval " + id + " ran a call already; one approval runs one call");
+            }
         }
         used.put(id, (d.validUntil() == null ? now.plus(Hitl.DEFAULT_VALIDITY) : d.validUntil()).plus(Duration.ofMinutes(5)));
         return Optional.empty();

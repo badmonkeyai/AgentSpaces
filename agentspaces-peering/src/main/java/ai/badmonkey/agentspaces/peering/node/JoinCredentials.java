@@ -243,6 +243,122 @@ public final class JoinCredentials {
     }
 
     /**
+     * The delegation a peer proves by its delegated credential (srad/authorization.md AZ-J-09), until when, and who
+     * signed it.
+     *
+     * @param hash      the SHA-256 of the delegation, as {@link #delegationHash}: what a {@code delegation:<hash>}
+     *                  subject names
+     * @param notAfter  the delegation's expiry, which its signer signed
+     * @param signerKey the raw Ed25519 key that signed the delegation: the group's founder, or a key a warranted group's
+     *                  role book trusts (D25); the judge decides which counts
+     * @param founder   whether the signer is the group's founder
+     */
+    public record ProvenDelegation(byte[] hash, Instant notAfter, byte[] signerKey, boolean founder) {
+
+        /** Copies the arrays. */
+        public ProvenDelegation {
+            Objects.requireNonNull(hash, "hash");
+            Objects.requireNonNull(notAfter, "notAfter");
+            Objects.requireNonNull(signerKey, "signerKey");
+            hash = hash.clone();
+            signerKey = signerKey.clone();
+        }
+
+        /** The hash, copied. */
+        @Override
+        public byte[] hash() {
+            return hash.clone();
+        }
+
+        /** The signer's key, copied. */
+        @Override
+        public byte[] signerKey() {
+            return signerKey.clone();
+        }
+
+        /** The signer's key as 64 lower-case hex characters, as a role book's {@code delegationKeys} names it. */
+        public String signerKeyHex() {
+            return java.util.HexFormat.of().formatHex(signerKey);
+        }
+
+        /**
+         * Whether the delegation proves its subject at {@code now}, judged as a role grant's expiry is (AZ-J-06,
+         * {@code RoleGrant.liveAt}): until {@code notAfter} exactly, with no drift allowance after it, so a lapsed
+         * delegation fails closed. The drift a grant allows applies to its start, and a delegation has none.
+         *
+         * @param now the judge's space clock
+         * @return whether the delegation is live
+         */
+        public boolean liveAt(Instant now) {
+            return now.isBefore(notAfter);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof ProvenDelegation other && java.util.Arrays.equals(hash, other.hash)
+                    && notAfter.equals(other.notAfter) && java.util.Arrays.equals(signerKey, other.signerKey)
+                    && founder == other.founder;
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * java.util.Arrays.hashCode(hash) + notAfter.hashCode();
+        }
+
+        @Override
+        public String toString() {
+            return "ProvenDelegation[" + java.util.HexFormat.of().formatHex(hash) + " until " + notAfter + " by "
+                    + (founder ? "the founder" : signerKeyHex()) + "]";
+        }
+    }
+
+    /**
+     * The delegation a candidate proves by its delegated credential (srad/authorization.md AZ-J-09, D25): the
+     * delegation's hash (as {@link #delegationHash}), its expiry and its signer, when the credential is a delegated
+     * credential for this group whose delegation verifies under its own signer's key and whose invite key signed for
+     * this candidate. The signer may be the group's founder or any other key: unlike first admission
+     * ({@link #admits}), which takes the founder's delegations alone, a warranted group's judge counts a delegation
+     * from the founder or from a key its role book trusts ({@code delegationKeys}), and decides that at each judgement,
+     * so a key the book stops trusting ends its delegations. The judge also applies the expiry at each decision on its
+     * space clock ({@link ProvenDelegation#liveAt}). The proof is returned whatever the expiry and the signer, because
+     * the judge may hold it from before either changes; the caller still refuses a delegation the group revoked.
+     *
+     * <p>Accepted as built (srad/authorization.md D31, §10.8 item 5): the proof comes from the credential the peer
+     * already presents under {@code aspace:join} (or a configured credential hint), never from {@code aspace:roles},
+     * which stays the vector-pinned array of grants in every implementation.
+     *
+     * @param encoded   the delegated credential the candidate presents
+     * @param candidate the candidate
+     * @param groupAd   the group's founding advertisement
+     * @return the proof, or null when the credential is not such a credential
+     */
+    public static ProvenDelegation provenDelegation(String encoded, PeerId candidate, GroupAdvertisement groupAd) {
+        if (encoded == null || candidate == null || groupAd == null || !encoded.trim().startsWith(DELEGATED_PREFIX)) {
+            return null;
+        }
+        CborCodec codec = CborCodec.defaultCodec();
+        try {
+            DelegatedCredential credential = parseDelegated(encoded.trim(), codec);
+            if (credential == null || credential.signature() == null) {
+                return null;
+            }
+            Delegation delegation = credential.delegation();
+            if (!delegationSignatureVerifies(delegation, groupAd, codec)) {
+                return null;
+            }
+            byte[] view = codec.toBytes(new CredentialView(candidate, groupAd.group()));
+            if (!Ed25519.verifyRaw(delegation.inviteKey(), view, credential.signature())) {
+                return null;
+            }
+            boolean founder = PeerId.fromPublicKey(delegation.founderKey()).equals(groupAd.issuer());
+            return new ProvenDelegation(delegationHash(encoded), Instant.ofEpochMilli(delegation.notAfterMillis()),
+                    delegation.founderKey(), founder);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
      * What a verifier concludes about a credential (ISSUE-PeerRobustness-2,
      * R2-1.7): {@code EXPIRED} is reserved for the delegated form whose every
      * check passed except the delegation's expiry, so an admission memory can
@@ -372,6 +488,24 @@ public final class JoinCredentials {
         } catch (RuntimeException e) {
             return Verdict.INVALID;
         }
+    }
+
+    /**
+     * Every check on a delegation but its expiry and who signed it: well formed, for this group, and signed by the key
+     * it names as its signer (D25: a warranted group's judge decides whether that signer counts).
+     */
+    private static boolean delegationSignatureVerifies(Delegation delegation, GroupAdvertisement groupAd,
+                                                       CborCodec codec) {
+        if (delegation == null || delegation.founderKey() == null || delegation.inviteKey() == null
+                || delegation.signature() == null || delegation.group() == null
+                || delegation.founderKey().length != Ed25519.RAW_PUBLIC_KEY_LENGTH
+                || delegation.inviteKey().length != Ed25519.RAW_PUBLIC_KEY_LENGTH
+                || !delegation.group().equals(groupAd.group())) {
+            return false;
+        }
+        byte[] view = codec.toBytes(new DelegationView(delegation.inviteKey(), delegation.group(),
+                delegation.notAfterMillis(), delegation.label()));
+        return Ed25519.verifyRaw(delegation.founderKey(), view, delegation.signature());
     }
 
     /** Every check on a delegation except its expiry. */

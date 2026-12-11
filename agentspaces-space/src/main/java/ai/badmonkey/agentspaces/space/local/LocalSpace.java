@@ -628,6 +628,12 @@ public final class LocalSpace implements Space, AutoCloseable,
                 Thread.currentThread().interrupt();
                 return Optional.empty();
             }
+            // An interrupt that came while looking is honoured before looking again (found 2026-12-10,
+            // srad/springai-callback-updates.md §10.3): the signal's wait returns at once when the count already moved,
+            // without reading the interrupt, so a model server stopped during its look took a request written after.
+            if (Thread.currentThread().isInterrupted()) {
+                return Optional.empty();
+            }
         }
     }
 
@@ -815,7 +821,7 @@ public final class LocalSpace implements Space, AutoCloseable,
      */
     private static boolean matchesLocked(Template<?> template, Stored stored) {
         return template.matchesTags(stored.record.tags()) && template.matchesType(stored.record.type())
-                && template.matches(stored.entry);
+                && template.matchesWriter(stored.record.issuer()) && template.matches(stored.entry);
     }
 
     /** The metadata view over a stored entry (issue #16 §9.2). Callers hold the lock. */
@@ -839,7 +845,7 @@ public final class LocalSpace implements Space, AutoCloseable,
         return () -> {
             for (Sub sub : subscriptions) {
                 if (!sub.closedFlag && sub.template.matchesTags(record.tags()) && sub.template.matchesType(record.type())
-                        && sub.template.matches(entry)) {
+                        && sub.template.matchesWriter(record.issuer()) && sub.template.matches(entry)) {
                     sub.listener.onEvent(new SpaceEvent(kind, entryId, entry, record.issuer(),
                             record.issuer(), details));
                 }

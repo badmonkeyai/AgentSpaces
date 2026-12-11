@@ -671,6 +671,9 @@ public final class GossipBus {
                 }
             }
         }
+        if (gated()) {
+            items.removeIf(item -> !pushesTo(item.streamId(), to)); // D29: an item is named only where it is pushed
+        }
         return items.isEmpty() ? null : items;
     }
 
@@ -713,14 +716,47 @@ public final class GossipBus {
      * @param trie whether the partner is on {@code wire.ae=2}, as {@link #audits} judges it
      */
     public Map<String, byte[]> probeHashes(boolean trie) {
-        if (states.isEmpty() || states.size() > probeDigestStreams) {
+        return probeHashes(trie, null);
+    }
+
+    /**
+     * {@link #probeHashes(boolean)} toward one member (D29): only the streams served {@code FULL} to it, so a
+     * {@code closed} space's hash goes only to its readers, and the two sides of a pair compare the same set.
+     *
+     * @param trie whether the partner is on {@code wire.ae=2}
+     * @param to   the member, or null for every stream
+     */
+    public Map<String, byte[]> probeHashes(boolean trie, PeerId to) {
+        Map<String, ReconcilableState> served = servedStates(to);
+        if (served.isEmpty() || served.size() > probeDigestStreams) {
             return null;
         }
         Map<String, byte[]> hashes = new java.util.TreeMap<>();
-        for (Map.Entry<String, ReconcilableState> e : states.entrySet()) {
+        for (Map.Entry<String, ReconcilableState> e : served.entrySet()) {
             hashes.put(e.getKey(), streamHashOf(e.getValue(), trie));
         }
         return hashes;
+    }
+
+    /**
+     * The registered states served {@code FULL} to a member (D29): every state when nothing is gated or the member is
+     * null; the map itself then, so the legacy path copies nothing.
+     */
+    private Map<String, ReconcilableState> servedStates(PeerId to) {
+        if (to == null || servingStates.isEmpty()) {
+            return states;
+        }
+        Map<String, ReconcilableState> served = null;
+        for (Map.Entry<String, ReconcilableState> e : states.entrySet()) {
+            if (servingStates.contains(e.getKey())
+                    && e.getValue().servingTo(to) != ReconcilableState.Serving.FULL) {
+                if (served == null) {
+                    served = new HashMap<>(states);
+                }
+                served.remove(e.getKey());
+            }
+        }
+        return served == null ? states : served;
     }
 
     /** The per-stream hash toward a partner of one kind: the trie's stream hash where there is one, else the text's. */
@@ -758,19 +794,44 @@ public final class GossipBus {
      * @param trie whether the partner is on {@code wire.ae=2}
      */
     public byte[] rootDigest(boolean trie) {
-        if (states.isEmpty()) {
+        return rootDigest(trie, null);
+    }
+
+    /**
+     * {@link #rootDigest(boolean)} toward one member (D29): over the streams served {@code FULL} to it.
+     *
+     * @param trie whether the partner is on {@code wire.ae=2}
+     * @param to   the member, or null for every stream
+     */
+    public byte[] rootDigest(boolean trie, PeerId to) {
+        Map<String, ReconcilableState> served = servedStates(to);
+        if (served.isEmpty()) {
             return null;
         }
         List<String> streams = new ArrayList<>();
         List<byte[]> hashes = new ArrayList<>();
-        for (Map.Entry<String, ReconcilableState> e : new java.util.TreeMap<>(states).entrySet()) {
+        for (Map.Entry<String, ReconcilableState> e : new java.util.TreeMap<>(served).entrySet()) {
             streams.add(e.getKey());
             hashes.add(streamHashOf(e.getValue(), trie));
+        }
+        if (served != states) {
+            return rootOf(streams, hashes); // a member some stream is withheld from: not cached
         }
         RootHash cached = trie ? trieRootHash : rootHash;
         if (cached != null && cached.streams().equals(streams) && sameHashes(cached.hashes(), hashes)) {
             return cached.root();
         }
+        byte[] root = rootOf(streams, hashes);
+        if (trie) {
+            trieRootHash = new RootHash(streams, hashes, root);
+        } else {
+            rootHash = new RootHash(streams, hashes, root);
+        }
+        return root;
+    }
+
+    /** SHA-256 over the stream ids and their hashes, each followed by a zero byte, in the order given. */
+    private static byte[] rootOf(List<String> streams, List<byte[]> hashes) {
         java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
         for (int i = 0; i < streams.size(); i++) {
             out.writeBytes(streams.get(i).getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -778,13 +839,7 @@ public final class GossipBus {
             out.writeBytes(hashes.get(i));
             out.write(0);
         }
-        byte[] root = Digests.sha256(out.toByteArray());
-        if (trie) {
-            trieRootHash = new RootHash(streams, hashes, root);
-        } else {
-            rootHash = new RootHash(streams, hashes, root);
-        }
-        return root;
+        return Digests.sha256(out.toByteArray());
     }
 
     private static boolean sameHashes(List<byte[]> a, List<byte[]> b) {
@@ -812,13 +867,34 @@ public final class GossipBus {
      * @param trie        whether the sender is on {@code wire.ae=2}, as {@link #audits} judges it
      */
     public boolean differs(Map<String, byte[]> theirHashes, boolean trie) {
+        return differs(null, theirHashes, trie);
+    }
+
+    /**
+     * {@link #differs(Map, boolean)} for a probe from one member (D29): a stream not served {@code FULL} to it is left
+     * out of the comparison, and its hash, which no honest member sends, is counted as {@code probe}.
+     *
+     * @param from        the member, or null to compare every stream
+     * @param theirHashes the probe's hashes
+     * @param trie        whether the sender is on {@code wire.ae=2}
+     */
+    public boolean differs(PeerId from, Map<String, byte[]> theirHashes, boolean trie) {
+        boolean differ = false;
         for (Map.Entry<String, byte[]> e : theirHashes.entrySet()) {
             ReconcilableState state = states.get(e.getKey());
-            if (state != null && e.getValue() != null && !sameStream(state, trie, e.getValue())) {
-                return true;
+            if (state == null || e.getValue() == null) {
+                continue;
+            }
+            if (from != null && servingStates.contains(e.getKey())
+                    && state.servingTo(from) != ReconcilableState.Serving.FULL) {
+                withhold("probe", from, e.getKey());
+                continue;
+            }
+            if (!differ && !sameStream(state, trie, e.getValue())) {
+                differ = true;
             }
         }
-        return false;
+        return differ;
     }
 
     /**
@@ -853,13 +929,25 @@ public final class GossipBus {
      * @param trie      whether the sender is on {@code wire.ae=2}
      */
     public boolean differs(byte[] theirRoot, boolean trie) {
+        return differs((PeerId) null, theirRoot, trie);
+    }
+
+    /**
+     * {@link #differs(byte[], boolean)} for a probe from one member (D29): against this node's root over the streams
+     * served {@code FULL} to it.
+     *
+     * @param from      the member, or null for every stream
+     * @param theirRoot the probe's root, or null
+     * @param trie      whether the sender is on {@code wire.ae=2}
+     */
+    public boolean differs(PeerId from, byte[] theirRoot, boolean trie) {
         if (theirRoot == null) {
             return false; // a probe without a root says nothing, so this node's own root is not worth taking
         }
-        byte[] own = rootDigest(trie);
+        byte[] own = rootDigest(trie, from);
         // The other kind's root too, for a sender whose view of this node's card differs from this node's of its card.
         return own != null && !java.util.Arrays.equals(own, theirRoot)
-                && !java.util.Arrays.equals(rootDigest(!trie), theirRoot);
+                && !java.util.Arrays.equals(rootDigest(!trie, from), theirRoot);
     }
 
     /** Rumor frames sent per stream, for diagnostics ({@code TrafficAudit}). */
@@ -923,6 +1011,12 @@ public final class GossipBus {
         // the node's source, so drawing from it never moves the partner choices a seeded test relies on.
         this.audit = new TrieAudit(states, sender, codec, clock,
                 new java.util.Random(clock.getAsLong() ^ System.identityHashCode(this)));
+        // D29: the audit answers, descends and fetches a stream only with members it is served to
+        this.audit.serving((stream, peer) -> !servingStates.contains(stream)
+                        || servingTo(stream, peer) == ReconcilableState.Serving.FULL,
+                (stream, peer) -> servingStates.contains(stream)
+                        && servingTo(stream, peer) == ReconcilableState.Serving.COLLECT,
+                (peer, stream) -> withhold("audit", peer, stream));
     }
 
     /**
@@ -943,6 +1037,262 @@ public final class GossipBus {
     public void forwardFilter(String streamId, java.util.function.Predicate<byte[]> filter) {
         forwardFilters.put(Objects.requireNonNull(streamId, "streamId"),
                 Objects.requireNonNull(filter, "filter"));
+    }
+
+    // ---- read secrecy (SPEC §7.5a "Read secrecy" and §5.3; srad/authorization.md D29, AZ-E-04) ----
+
+    /**
+     * How a stream this node holds no {@link ReconcilableState} for is served to a member (D29c): a member that only
+     * relays a stream's rumors (a {@code closed} space it never opened, a ref's push stream) still passes them only to
+     * members that may read them. Installed by the owner of the group's warrants; without one every such stream is
+     * {@link ReconcilableState.Serving#FULL} toward everyone.
+     */
+    @FunctionalInterface
+    public interface StreamGate {
+
+        /**
+         * How the stream is served to a member now. Must be quick.
+         *
+         * @param streamId the stream
+         * @param peer     the member
+         * @return the serving
+         */
+        ReconcilableState.Serving servingTo(String streamId, PeerId peer);
+    }
+
+    /** The kinds {@link #withheld()} counts: what a member asked of a stream that was not served to it. */
+    public static final List<String> WITHHELD_KINDS = List.of("digest", "want", "pull", "fetch", "audit",
+            "displaced", "graft", "probe", "relay", "payload");
+
+    private volatile StreamGate gate;
+    private final Map<String, java.util.concurrent.atomic.AtomicLong> withheld = new ConcurrentHashMap<>();
+    private final Map<String, java.util.concurrent.atomic.AtomicLong> withheldByStream = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong pushesSkipped = new java.util.concurrent.atomic.AtomicLong();
+    private final Map<String, java.util.concurrent.atomic.AtomicLong> unroutable = new ConcurrentHashMap<>();
+    private final List<BiConsumer<String, PeerId>> unroutableListeners =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final java.util.Set<String> withheldLogged = Collections.newSetFromMap(
+            new LinkedHashMap<>(64, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > 1024;
+                }
+            });
+    /** The streams whose entries reference each payload (a block CID or a content root), for {@link #servesPayload}. */
+    private final Map<String, java.util.Set<String>> payloadStreams = new ConcurrentHashMap<>();
+
+    /**
+     * Installs the gate for streams this node holds no state for (D29c). Null removes it.
+     *
+     * @param gate the gate, or null
+     */
+    public void streamGate(StreamGate gate) {
+        this.gate = gate;
+    }
+
+    /**
+     * How a stream is served to a member now (D29): by the stream's state when this node holds one, else by the
+     * {@link #streamGate gate}, else {@link ReconcilableState.Serving#FULL}.
+     *
+     * @param streamId the stream
+     * @param peer     the member
+     * @return the serving
+     */
+    public ReconcilableState.Serving servingTo(String streamId, PeerId peer) {
+        ReconcilableState state = states.get(streamId);
+        if (state != null) {
+            return state.servingTo(peer);
+        }
+        StreamGate g = gate;
+        return g == null ? ReconcilableState.Serving.FULL : g.servingTo(streamId, peer);
+    }
+
+    private ReconcilableState.Serving servingOf(String streamId, ReconcilableState state, PeerId peer) {
+        return state != null ? state.servingTo(peer) : servingTo(streamId, peer);
+    }
+
+    private boolean full(String streamId, ReconcilableState state, PeerId peer) {
+        return servingOf(streamId, state, peer) == ReconcilableState.Serving.FULL;
+    }
+
+    /** Whether this node pushes a stream's items to a member: rumors, announcements and graft answers (D29). */
+    private boolean pushesTo(String streamId, PeerId peer) {
+        return servingTo(streamId, peer).pushes();
+    }
+
+    /**
+     * Counts what a member asked of a stream that was not served to it (D29, AZ-E-04): an honest member never asks, so
+     * each count is a stale view or a member trying a way in. Logged once per member, kind and stream.
+     */
+    private void withhold(String kind, PeerId from, String streamId) {
+        withheld.computeIfAbsent(kind, k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
+        withheldByStream.computeIfAbsent(streamId, k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
+        String key = (from == null ? "?" : from.value()) + "|" + kind + "|" + streamId;
+        boolean first;
+        synchronized (withheldLogged) {
+            first = withheldLogged.add(key);
+        }
+        if (first) {
+            LOG.log(System.Logger.Level.INFO, "withheld " + kind + " of " + streamId + " from "
+                    + (from == null ? "?" : from.display()) + ": the stream is not served to it (SPEC §7.5a, D29);"
+                    + " counted, logged once per member");
+        }
+    }
+
+    private static final System.Logger LOG = System.getLogger(GossipBus.class.getName());
+
+    /**
+     * What this node withheld from members it does not serve a stream to, by kind ({@link #WITHHELD_KINDS}), a
+     * snapshot: each one a request or a frame a member without {@code read} sent for a {@code closed} space's stream,
+     * which no honest member sends (D29, the spoilers WS-7 and up).
+     *
+     * @return the counts, every kind included
+     */
+    public Map<String, Long> withheld() {
+        Map<String, Long> out = new LinkedHashMap<>();
+        for (String kind : WITHHELD_KINDS) {
+            java.util.concurrent.atomic.AtomicLong n = withheld.get(kind);
+            out.put(kind, n == null ? 0 : n.get());
+        }
+        return out;
+    }
+
+    /** {@link #withheld()} by stream, a snapshot. */
+    public Map<String, Long> withheldByStream() {
+        Map<String, Long> out = new java.util.TreeMap<>();
+        withheldByStream.forEach((k, v) -> out.put(k, v.get()));
+        return out;
+    }
+
+    /** Pushes (rumors, announcements, graft answers) this node left out because the stream is not served (D29). */
+    public long pushesSkipped() {
+        return pushesSkipped.get();
+    }
+
+    /**
+     * Whether a relay may carry a frame of the given streams (D29c): every stream is served {@code FULL} to the relay,
+     * so no frame of a {@code closed} space crosses a member without {@code read}. Streams that are not gated pass.
+     *
+     * @param relay   the relay
+     * @param streams the streams the frame carries
+     * @return whether the relay may carry it
+     */
+    public boolean mayRelay(PeerId relay, java.util.Collection<String> streams) {
+        for (String streamId : streams) {
+            if (servingTo(streamId, relay) != ReconcilableState.Serving.FULL) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Whether any stream is gated here: a state or a gate that may answer other than {@code FULL}. Cheap. */
+    public boolean gated() {
+        return gate != null || !servingStates.isEmpty();
+    }
+
+    /** States registered that may serve other than {@code FULL}, kept so {@link #gated()} stays cheap. */
+    private final java.util.Set<String> servingStates = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Marks a registered stream as one whose serving may vary by member (D29), so the node checks the relays its
+     * frames cross. A replicated space of a warranted group calls it; legacy streams never do.
+     *
+     * @param streamId the stream
+     */
+    public void gatedStream(String streamId) {
+        servingStates.add(Objects.requireNonNull(streamId, "streamId"));
+    }
+
+    /**
+     * Notes a frame of a stream that could not reach a member because every relay to it lacks {@code read} (D29c): a
+     * reader with no reader link. Counted per stream and told to the listeners, which a platform turns into a finding.
+     *
+     * @param streamId the stream
+     * @param target   the member the frame was for
+     */
+    public void unroutable(String streamId, PeerId target) {
+        unroutable.computeIfAbsent(streamId, k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
+        withhold("relay", target, streamId);
+        for (BiConsumer<String, PeerId> listener : unroutableListeners) {
+            try {
+                listener.accept(streamId, target);
+            } catch (RuntimeException e) {
+                LOG.log(System.Logger.Level.WARNING, "unroutable listener failed", e);
+            }
+        }
+    }
+
+    /**
+     * Listens for frames of a gated stream that no relay with {@code read} could carry to a reader (D29c).
+     *
+     * @param listener receives the stream and the member
+     * @return a handle that removes the listener
+     */
+    public AutoCloseable onUnroutable(BiConsumer<String, PeerId> listener) {
+        unroutableListeners.add(Objects.requireNonNull(listener, "listener"));
+        return () -> unroutableListeners.remove(listener);
+    }
+
+    /** Frames of gated streams no relay with {@code read} could carry, by stream (D29c), a snapshot. */
+    public Map<String, Long> unroutableByStream() {
+        Map<String, Long> out = new java.util.TreeMap<>();
+        unroutable.forEach((k, v) -> out.put(k, v.get()));
+        return out;
+    }
+
+    /**
+     * Notes that an entry of a stream references a payload held outside the stream (a block CID or a content root),
+     * so the payload is served as the stream is (D29d).
+     *
+     * @param ref      the payload reference
+     * @param streamId the stream
+     */
+    public void bindPayload(String ref, String streamId) {
+        if (ref == null) {
+            return;
+        }
+        payloadStreams.computeIfAbsent(ref, k -> ConcurrentHashMap.newKeySet()).add(streamId);
+    }
+
+    /**
+     * Forgets that a stream references a payload, once its entry is collected.
+     *
+     * @param ref      the payload reference
+     * @param streamId the stream
+     */
+    public void unbindPayload(String ref, String streamId) {
+        if (ref == null) {
+            return;
+        }
+        payloadStreams.computeIfPresent(ref, (k, streams) -> {
+            streams.remove(streamId);
+            return streams.isEmpty() ? null : streams;
+        });
+    }
+
+    /**
+     * Whether this node serves a payload's bytes to a member (D29d): a payload no stream references here is served
+     * as before; one that streams reference is served when at least one of them answers the member, so the chunks of
+     * a blob referenced from a {@code closed} space go only to its readers (and to the writer whose own entry it is).
+     * A refusal is counted as {@code payload}.
+     *
+     * @param requester the member asking
+     * @param ref       the payload reference
+     * @return whether to serve it
+     */
+    public boolean servesPayload(PeerId requester, String ref) {
+        java.util.Set<String> streams = ref == null ? null : payloadStreams.get(ref);
+        if (streams == null || streams.isEmpty()) {
+            return true;
+        }
+        for (String streamId : streams) {
+            if (servingTo(streamId, requester).answers()) {
+                return true;
+            }
+        }
+        withhold("payload", requester, streams.iterator().next());
+        return false;
     }
 
     /**
@@ -1008,6 +1358,7 @@ public final class GossipBus {
         return () -> {
             if (states.remove(streamId, state)) {
                 registrationOrder.remove(streamId);
+                servingStates.remove(streamId);
             }
         };
     }
@@ -1871,9 +2222,20 @@ public final class GossipBus {
         if (trie || hashedDigests.test(partner)) {
             // Toward a member on wire.ae=2 each audited stream's hash is its trie's (annex I.6); every other stream,
             // and every stream toward a member on wire.hashes=1 alone, carries its text digest's hash as since v0.1.17.
+            // D29: a stream not served to the partner is left out, and one this node collects from it (a drop box)
+            // carries the hash of an empty text digest, which the partner's pending own entries differ from.
             Map<String, byte[]> hashes = new HashMap<>();
             for (Map.Entry<String, ReconcilableState> e : states.entrySet()) {
-                hashes.put(e.getKey(), streamHashOf(e.getValue(), trie));
+                ReconcilableState.Serving serving = servingStates.contains(e.getKey())
+                        ? e.getValue().servingTo(partner) : ReconcilableState.Serving.FULL;
+                if (serving == ReconcilableState.Serving.FULL) {
+                    hashes.put(e.getKey(), streamHashOf(e.getValue(), trie));
+                } else if (serving == ReconcilableState.Serving.COLLECT) {
+                    hashes.put(e.getKey(), EMPTY_DIGEST_HASH);
+                }
+            }
+            if (hashes.isEmpty()) {
+                return;
             }
             if (trie) {
                 audit.opening(partner);
@@ -1883,17 +2245,35 @@ public final class GossipBus {
             sender.sendDigest(partner, new Bodies.Digest(null, hashes, null));
             return;
         }
-        Map<String, byte[]> digests = fullDigests(states.keySet());
+        Map<String, byte[]> digests = fullDigests(partner, states.keySet());
+        if (digests.isEmpty()) {
+            return;
+        }
         digestTextBytesSent.addAndGet(byteCount(digests));
         sender.sendDigest(partner, new Bodies.Digest(digests));
     }
 
-    private Map<String, byte[]> fullDigests(java.util.Collection<String> streams) {
+    /** The SHA-256 of an empty text digest: what a drop box's collector opens with for its stream (D29b). */
+    private static final byte[] EMPTY_DIGEST_HASH = Digests.sha256(new byte[0]);
+
+    /**
+     * The full text digests of streams toward a member (D29): a stream served {@code FULL} carries its digest, one this
+     * node collects from the member (a drop box) carries the acknowledgements of the member's own entries, and any
+     * other is left out.
+     */
+    private Map<String, byte[]> fullDigests(PeerId to, java.util.Collection<String> streams) {
         Map<String, byte[]> digests = new HashMap<>();
         for (String streamId : streams) {
             ReconcilableState state = states.get(streamId);
-            if (state != null) {
+            if (state == null) {
+                continue;
+            }
+            ReconcilableState.Serving serving = servingStates.contains(streamId)
+                    ? state.servingTo(to) : ReconcilableState.Serving.FULL;
+            if (serving == ReconcilableState.Serving.FULL) {
                 digests.put(streamId, state.digest());
+            } else if (serving == ReconcilableState.Serving.COLLECT) {
+                digests.put(streamId, state.acknowledgementsFor(to));
             }
         }
         return digests;
@@ -1948,7 +2328,8 @@ public final class GossipBus {
             if (expectedPullPartners.contains(from) && !digest.want().isEmpty()) {
                 wantsReceived.incrementAndGet();
                 wantedStreamsReceived.addAndGet(digest.want().size());
-                Map<String, byte[]> digests = fullDigests(digest.want());
+                Map<String, byte[]> digests = fullDigests(from, digest.want());
+                countWithheld("want", from, digest.want(), digests.keySet());
                 if (!digests.isEmpty()) {
                     digestTextBytesSent.addAndGet(byteCount(digests));
                     sender.sendDigest(from, textPull(from, digests));
@@ -1959,7 +2340,7 @@ public final class GossipBus {
             List<String> fallback = audit.onTree(from, digest.tree(), digest.budget(), textRound);
             if (!fallback.isEmpty()) {
                 // A stream this node keeps no trie for came back as a root: pull it by the text form, as a want would.
-                Map<String, byte[]> digests = fullDigests(fallback);
+                Map<String, byte[]> digests = fullDigests(from, fallback);
                 if (!digests.isEmpty()) {
                     expectPull(from);
                     digestTextBytesSent.addAndGet(byteCount(digests));
@@ -2011,7 +2392,8 @@ public final class GossipBus {
             // A round this member opened (its own anti-entropy, which goes to its seed): answered as ever.
             wantsReceived.incrementAndGet();
             wantedStreamsReceived.addAndGet(digest.want().size());
-            Map<String, byte[]> digests = fullDigests(digest.want());
+            Map<String, byte[]> digests = fullDigests(from, digest.want());
+            countWithheld("want", from, digest.want(), digests.keySet());
             if (!digests.isEmpty()) {
                 digestTextBytesSent.addAndGet(byteCount(digests));
                 sender.sendDigest(from, new Bodies.Digest(digests));
@@ -2022,6 +2404,10 @@ public final class GossipBus {
             List<String> want = new ArrayList<>();
             for (Map.Entry<String, byte[]> e : new java.util.TreeMap<>(digest.hashes()).entrySet()) {
                 ReconcilableState state = states.get(e.getKey());
+                if (state != null && e.getValue() != null && !full(e.getKey(), state, from)) {
+                    withhold("displaced", from, e.getKey()); // D29: a displaced claim's stream is served as any
+                    continue;
+                }
                 if (state != null && e.getValue() != null && state.holdsDisplaced()
                         && !java.util.Arrays.equals(state.digestHash(), e.getValue())) {
                     want.add(e.getKey());
@@ -2044,6 +2430,10 @@ public final class GossipBus {
             long used = PULL_RESP_BASE;
             for (String streamId : answerOrder(texts.keySet(), java.util.Set.of())) {
                 ReconcilableState state = states.get(streamId);
+                if (state != null && !full(streamId, state, from)) {
+                    withhold("displaced", from, streamId); // D29: left out, named nowhere in the answer
+                    continue;
+                }
                 if (state == null || !state.holdsDisplaced()) {
                     if (remainder != null) {
                         remainder.put(streamId, 0L);
@@ -2097,6 +2487,7 @@ public final class GossipBus {
         Map<String, byte[]> deltas = new HashMap<>();
         Map<String, Long> remainder = asked == null ? null : new java.util.TreeMap<>();
         long[] used = {PULL_RESP_BASE};
+        int withheldHere = 0;
         Map<String, byte[]> texts = digest.digests() == null ? Map.of() : digest.digests();
         Map<String, List<String>> ids = digest.ids() == null ? Map.of() : digest.ids();
         if (!texts.isEmpty()) {
@@ -2106,6 +2497,13 @@ public final class GossipBus {
             ReconcilableState state = states.get(streamId);
             byte[] text = texts.get(streamId);
             List<String> named = ids.get(streamId);
+            if (state != null && !servingOf(streamId, state, from).answers()) {
+                // D29: a stream this node does not serve to the asker is left out of the answer, named nowhere in it,
+                // and counted
+                withhold(text != null ? "pull" : "fetch", from, streamId);
+                withheldHere++;
+                continue;
+            }
             boolean fetch = state != null && named != null && !named.isEmpty() && state.streamHash() != null;
             if (state == null || (text == null && !fetch)) {
                 if (remainder != null && named != null) {
@@ -2138,6 +2536,9 @@ public final class GossipBus {
         if (deltas.isEmpty() && !(fetched && asked != null)) {
             return;
         }
+        if (deltas.isEmpty() && remainder != null && remainder.isEmpty() && withheldHere > 0) {
+            return; // D29: a fetch of nothing but withheld streams draws no answer at all
+        }
         markActivity();
         markTraffic();
         pullRespSent.incrementAndGet();
@@ -2167,6 +2568,18 @@ public final class GossipBus {
         return order;
     }
 
+    /** Counts each stream a member asked for that the answer left out because it is not served to it (D29). */
+    private void countWithheld(String kind, PeerId from, java.util.Collection<String> asked, java.util.Set<String> sent) {
+        if (servingStates.isEmpty() && gate == null) {
+            return;
+        }
+        for (String streamId : asked) {
+            if (!sent.contains(streamId) && states.containsKey(streamId)) {
+                withhold(kind, from, streamId);
+            }
+        }
+    }
+
     /**
      * A body asking for full text digests: under this node's budget toward a member on {@code wire.ae=2}, which reads a
      * {@code PULL_RESP} carrying {@code remainder}, and as since v0.1.17 toward any other.
@@ -2192,6 +2605,20 @@ public final class GossipBus {
         for (Map.Entry<String, byte[]> e : new java.util.TreeMap<>(theirs).entrySet()) {
             ReconcilableState state = states.get(e.getKey());
             if (state == null || e.getValue() == null) {
+                continue;
+            }
+            ReconcilableState.Serving serving = servingStates.contains(e.getKey())
+                    ? state.servingTo(from) : ReconcilableState.Serving.FULL;
+            if (serving == ReconcilableState.Serving.DELIVER) {
+                // D29b: a drop box's writer answers its reader's opening by the text form alone, with its pending
+                // entries, whatever audits; the reader opened with an empty digest's hash
+                if (!java.util.Arrays.equals(state.digestHash(), e.getValue())) {
+                    want.add(e.getKey());
+                }
+                continue;
+            }
+            if (serving != ReconcilableState.Serving.FULL) {
+                withhold("digest", from, e.getKey()); // D29: a member without read opened a round on the stream
                 continue;
             }
             boolean audited = trie && state.streamHash() != null;
@@ -2303,7 +2730,12 @@ public final class GossipBus {
             if (state == null || e.getValue() == null || e.getValue() <= 0) {
                 continue;
             }
-            if (audit.audits(from) && state.streamHash() != null) {
+            ReconcilableState.Serving serving = servingStates.contains(e.getKey())
+                    ? state.servingTo(from) : ReconcilableState.Serving.FULL;
+            if (serving != ReconcilableState.Serving.FULL && serving != ReconcilableState.Serving.COLLECT) {
+                continue; // D29: never continued toward a member the stream is not pulled from
+            }
+            if (serving == ReconcilableState.Serving.FULL && audit.audits(from) && state.streamHash() != null) {
                 reopen = true;
             } else {
                 text.add(e.getKey());
@@ -2317,7 +2749,7 @@ public final class GossipBus {
         }
         pullContinued.incrementAndGet();
         if (!text.isEmpty()) {
-            Map<String, byte[]> digests = fullDigests(text);
+            Map<String, byte[]> digests = fullDigests(from, text);
             expectPull(from);
             digestTextBytesSent.addAndGet(byteCount(digests));
             sender.sendDigest(from, textPull(from, digests));
@@ -2770,6 +3202,10 @@ public final class GossipBus {
         if (graft.streamId() == null || graft.hash() == null) {
             return; // an edge restored, no item asked for
         }
+        if (!pushesTo(graft.streamId(), from)) {
+            withhold("graft", from, graft.streamId()); // D29: no item of a stream the asker may not read
+            return;
+        }
         Bodies.Rumor cached = recent.get(key(graft.streamId(), graft.hash()));
         if (cached != null) {
             sender.sendRumor(from, new Bodies.Rumor(cached.streamId(), cached.itemId(), 1, cached.payload()));
@@ -2902,9 +3338,11 @@ public final class GossipBus {
                 continue;
             }
             long admitted = admittedAt(peer);
+            boolean gatedNow = gated();
             List<Bodies.HaveItem> items = new ArrayList<>();
             for (Forwarded forwarded : pending) {
-                if (forwarded.order() >= admitted) {
+                if (forwarded.order() >= admitted
+                        && (!gatedNow || pushesTo(forwarded.item().streamId(), peer))) { // D29
                     items.add(forwarded.item());
                 }
             }
@@ -2927,9 +3365,14 @@ public final class GossipBus {
         // In a group too small for the tree every capable member is pushed to, whatever a PRUNE
         // said: nothing prunes there, and a prune honoured there could only cost a repair.
         boolean eager = eagerStreams.contains(rumor.streamId()) || !treeWorthwhile();
+        boolean gatedNow = gated();
         List<PeerId> plain = new ArrayList<>();
         for (PeerId peer : sampler.members()) {
             if (peer.equals(exclude)) {
+                continue;
+            }
+            if (gatedNow && !pushesTo(rumor.streamId(), peer)) {
+                pushesSkipped.incrementAndGet(); // D29: never pushed to, or through, a member without read
                 continue;
             }
             if (capable != null && capable.test(peer)) {

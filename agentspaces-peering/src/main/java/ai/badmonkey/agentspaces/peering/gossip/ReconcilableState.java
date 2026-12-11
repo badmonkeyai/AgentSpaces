@@ -86,6 +86,69 @@ public interface ReconcilableState {
     default void matched(ai.badmonkey.agentspaces.common.id.PeerId from) {
     }
 
+    // ---- read secrecy (SPEC §7.5a and §5.3, srad/authorization.md D29, AZ-E-04): whom this stream is served to
+
+    /**
+     * How this replica takes part in replication with one member, for this stream (SPEC §7.5a <em>Read secrecy</em>,
+     * D29). Every stream of a legacy group, and every stream that is not a {@code closed} space, is {@link #FULL}
+     * toward everyone, so nothing changes for them.
+     */
+    enum Serving {
+        /** Both replicas read the stream: every path serves it, as before D29. */
+        FULL,
+        /**
+         * This replica reads the stream and the member may only write its own entries into it (a drop box, D29b):
+         * this replica pulls the member's own entries in the rounds it opens, offering in place of its digest only
+         * the {@link #acknowledgementsFor acknowledgements} of the member's own entries, and serves the member nothing
+         * else on any path.
+         */
+        COLLECT,
+        /**
+         * This replica may only write its own entries into the stream and the member reads it (the drop box's writer
+         * side, D29b): this replica pushes its own new entries to the member and answers the member's pulls with them,
+         * and offers the stream in nothing it opens itself (no probe hash, no opening, no digest).
+         */
+        DELIVER,
+        /** Left out both ways: no rumor, announcement, graft answer, probe hash, digest, delta, fetch or audit. */
+        NONE;
+
+        /** Whether this replica pushes the stream's items to the member (rumors, announcements, graft answers). */
+        public boolean pushes() {
+            return this == FULL || this == DELIVER;
+        }
+
+        /** Whether this replica answers the member's pulls of the stream (deltas for a digest, fetches by id). */
+        public boolean answers() {
+            return this == FULL || this == DELIVER;
+        }
+    }
+
+    /**
+     * How this replica serves the stream to one member now (D29). The default serves everyone, which is every stream
+     * but a {@code closed} space's in a warranted group. Asked per member on every path: probes, openings and digests,
+     * pull answers, fetches by id, the trie audit, displaced-claim answers, rumors, announcements and graft answers, and
+     * the relays a frame of the stream crosses. Must be quick; a state that consults something slow caches it.
+     *
+     * @param peer the member
+     * @return the serving
+     */
+    default Serving servingTo(ai.badmonkey.agentspaces.common.id.PeerId peer) {
+        return Serving.FULL;
+    }
+
+    /**
+     * What this replica offers in place of its digest toward a member it {@link Serving#COLLECT collects} from (D29b):
+     * the digest lines of the entries that member wrote which this replica holds, each naming the hash of the state the
+     * member itself wrote (D29i), and nothing else, so the member learns only that its own entries arrived, not what
+     * became of them. In the text digest's format; empty when none is held.
+     *
+     * @param peer the member, a writer without {@code read}
+     * @return the lines, UTF-8
+     */
+    default byte[] acknowledgementsFor(ai.badmonkey.agentspaces.common.id.PeerId peer) {
+        return new byte[0];
+    }
+
     // ---- a dial-only member's answer to a relayed or another member's DIGEST (SPEC v0.1.37 §9.4)
 
     /**

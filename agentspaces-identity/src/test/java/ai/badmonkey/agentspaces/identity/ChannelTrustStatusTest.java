@@ -81,11 +81,15 @@ class ChannelTrustStatusTest {
 
     @Test
     void anEvidenceCrlCountsOnlyWhenTheChainsIssuerSignedIt() {
+        // the CRLs are dated from the test's own instant: one dated from the wall clock at the call was issued after
+        // `now` whenever the call fell in a later second than the instant (a loaded build), so it revoked nothing yet
         ChannelTrust noCrl = ChannelTrust.of(List.of(ca.certificate()));
-        assertThat(noCrl.status(leaf.chain(ca), now, List.of(ca.crl(leaf.certificate()))))
+        assertThat(noCrl.status(leaf.chain(ca), now, List.of(ca.crl(now.minus(Duration.ofMinutes(1)),
+                now.plus(Duration.ofDays(7)), CRLReason.KEY_COMPROMISE, leaf.certificate()))))
                 .isInstanceOf(TrustStatus.Revoked.class);
         TestCa impostor = TestCa.create("impostor-ca");
-        assertThat(noCrl.status(leaf.chain(ca), now, List.of(impostor.crl(leaf.certificate()))))
+        assertThat(noCrl.status(leaf.chain(ca), now, List.of(impostor.crl(now.minus(Duration.ofMinutes(1)),
+                now.plus(Duration.ofDays(7)), CRLReason.KEY_COMPROMISE, leaf.certificate()))))
                 .as("a CRL another CA signed proves nothing about this leaf")
                 .isNotInstanceOf(TrustStatus.Revoked.class);
     }

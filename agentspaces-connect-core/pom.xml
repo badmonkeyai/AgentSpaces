@@ -22,7 +22,7 @@
   <parent>
     <groupId>ai.badmonkey.agentspaces</groupId>
     <artifactId>agentspaces</artifactId>
-    <version>0.8.0-SNAPSHOT</version>
+    <version>0.8.0</version>
   </parent>
 
   <artifactId>agentspaces-connect-core</artifactId>
@@ -49,6 +49,12 @@
     <dependency>
       <groupId>ai.badmonkey.agentspaces</groupId>
       <artifactId>agentspaces-identity</artifactId>
+    </dependency>
+    <!-- srad/springai-callback-updates.md SCU-A-01: HitlApprovalVerifier answers the rule gate's ApprovalVerifier -->
+    <dependency>
+      <groupId>ai.badmonkey.agentspaces</groupId>
+      <artifactId>agentspaces-constraints</artifactId>
+      <version>${project.version}</version>
     </dependency>
     <dependency>
       <groupId>ai.badmonkey.agentspaces</groupId>

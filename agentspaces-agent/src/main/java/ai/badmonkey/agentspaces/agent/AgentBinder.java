@@ -434,7 +434,16 @@ public final class AgentBinder implements AutoCloseable {
 
     private boolean ungated() {
         ai.badmonkey.agentspaces.constraints.ConstraintGate gate = constraintGate;
-        return gate == null || gate.loaded().isEmpty();
+        return gate == null || idle(gate);
+    }
+
+    /**
+     * Whether a gate has nothing to judge: no version loaded and no book required. A required book keeps the gate
+     * judging claims while nothing is loaded, so they fail closed (srad/springai-callback-updates.md SCU-R-01, review
+     * finding 2).
+     */
+    private static boolean idle(ai.badmonkey.agentspaces.constraints.ConstraintGate gate) {
+        return gate.loaded().isEmpty() && gate.required().isEmpty();
     }
 
     public ai.badmonkey.agentspaces.constraints.ConstraintGate constraintGate() {
@@ -487,7 +496,7 @@ public final class AgentBinder implements AutoCloseable {
     private Optional<Template<?>> gated(Space space, Template<?> template, Duration pollTimeout,
                                         ai.badmonkey.agentspaces.common.time.ChangeSignal changed) {
         ai.badmonkey.agentspaces.constraints.ConstraintGate gate = constraintGate;
-        if (gate == null || gate.loaded().isEmpty()) {
+        if (gate == null || idle(gate)) {
             return Optional.of(template);
         }
         long seen = changed.seen(); // before the look: a change of the space or the gate meanwhile is not missed
@@ -529,10 +538,37 @@ public final class AgentBinder implements AutoCloseable {
         return Optional.empty();
     }
 
+    /**
+     * Whether the gate refuses the entry a gated take actually got (D10, srad/springai-callback-updates.md §10.6): the
+     * look judged one candidate and narrowed the take to its key, and another entry under that key can be the one taken.
+     * A refused one is not acted on; its take is left to lapse, which gives it back.
+     */
+    private boolean refusedOnTake(TakenEntry<?> taken) {
+        ai.badmonkey.agentspaces.constraints.ConstraintGate gate = constraintGate;
+        if (gate == null || idle(gate)) {
+            return false;
+        }
+        Object value = taken.entry();
+        String wire;
+        try {
+            wire = schemas.schemaNameOf(value.getClass());
+        } catch (RuntimeException e) {
+            wire = value.getClass().getName();
+        }
+        ai.badmonkey.agentspaces.constraints.ConstraintGate.Decision d =
+                gate.beforeClaim(value, wire, taken.entryId().value(), taken.tags());
+        if (!d.admitted()) {
+            LOG.log(System.Logger.Level.DEBUG, "took entry " + taken.entryId().value() + " under an admitted key, and the gate"
+                    + " refuses it (" + d.kind() + ": " + d.reason() + "); it is given back");
+            return true;
+        }
+        return false;
+    }
+
     /** A short poll when the gate is on: the look already found an admitted entry, so the take should not wait long. */
     private Duration gatedPoll(Duration pollTimeout) {
         ai.badmonkey.agentspaces.constraints.ConstraintGate gate = constraintGate;
-        return gate == null || gate.loaded().isEmpty() ? pollTimeout : Duration.ofMillis(Math.min(200, pollTimeout.toMillis()));
+        return gate == null || idle(gate) ? pollTimeout : Duration.ofMillis(Math.min(200, pollTimeout.toMillis()));
     }
 
     /** The gate's look before a result write (§9.6): a refusal throws to the bound method's caller. */
@@ -549,7 +585,7 @@ public final class AgentBinder implements AutoCloseable {
         }
         ai.badmonkey.agentspaces.constraints.ConstraintGate.Decision d = gate.beforeResult(entry, wire, tags);
         if (!d.admitted()) {
-            throw new ai.badmonkey.agentspaces.constraints.ConstraintRefusedException(d.unit(), d.key(), d.reason());
+            throw new ai.badmonkey.agentspaces.constraints.ConstraintRefusedException(d.unit(), d.key(), d.reason(), d.kind());
         }
     }
 
@@ -1558,6 +1594,39 @@ public final class AgentBinder implements AutoCloseable {
      * @param agent the agent
      * @return how many bindings were closed
      */
+    /**
+     * Closes a binding and withdraws its card now, instead of letting it lapse at its TTL
+     * (srad/springai-callback-updates.md SCU-C-01, C-04, decision D2): a newer version of the card with no goals, no
+     * consumed or produced types, no actions and no space bindings, so every reader drops the agent's offer within a
+     * gossip round. A card another running binding still holds is left as it is. Binding again publishes a newer card
+     * still, which supersedes the withdrawal.
+     *
+     * @param handle the binding
+     */
+    public void withdraw(Bound handle) {
+        Objects.requireNonNull(handle, "handle");
+        handle.close();
+        AgentCard card = handle.card;
+        if (card == null || discovery == null) {
+            return;
+        }
+        for (Bound other : bound) {
+            if (other != handle && other.isRunning() && other.card != null && other.card.id().equals(card.id())) {
+                return;
+            }
+        }
+        java.time.Instant issuedAt = cardIssues.next(card.id(), clock.instant());
+        AgentCard empty = new AgentCard(card.id(), card.issuer(), card.group(), issuedAt, card.ttl(), card.agent(), card.description(),
+                List.of(), List.of(), List.of(), card.costHints(), Map.of(), card.agentPublicKey(), List.of(),
+                handle.identity.isSubordinate() ? handle.identity.certificateCovering(issuedAt).orElse(null) : null, null, null, null);
+        try {
+            discovery.publish(signer.sign(empty, identity));
+            LOG.log(System.Logger.Level.INFO, "withdrew the card of " + card.agent().localName() + " (" + card.id() + ")");
+        } catch (RuntimeException e) {
+            LOG.log(System.Logger.Level.WARNING, "withdrawing the card of " + card.agent().localName() + " failed; it lapses at its TTL", e);
+        }
+    }
+
     public int unbind(AgentId agent) {
         Objects.requireNonNull(agent, "agent");
         int closed = 0;
@@ -1597,6 +1666,11 @@ public final class AgentBinder implements AutoCloseable {
         /** Bindings that own their own threads and subscriptions (joins). */
         private final List<AutoCloseable> closeables = new ArrayList<>();
         private volatile boolean running = true;
+        /**
+         * Whether the take loops take new work (srad/springai-callback-updates.md SCU-C-04): {@link #drain} clears it
+         * while {@link #running} stays true, so work in hand keeps renewing its take and finishes.
+         */
+        private volatile boolean accepting = true;
         private volatile AgentCard card;
         /** The class bound, for the same-name check (review §7.2, X20); null for an adopted card. */
         private volatile Class<?> boundClass;
@@ -1625,6 +1699,51 @@ public final class AgentBinder implements AutoCloseable {
         /** Returns the agent's current card. */
         public AgentCard card() {
             return card;
+        }
+
+        /**
+         * Stops taking new work and waits up to {@code within} for the work in hand to finish
+         * (srad/springai-callback-updates.md SCU-C-04): a loop waiting in a take is woken, a loop working finishes its
+         * entry with its take still renewed, and none takes another. The binding stays bound; {@link #close} (or
+         * {@link AgentBinder#withdraw}) ends it, interrupting what is still running, whose take then lapses for another
+         * member.
+         *
+         * @param within how long to wait
+         * @return whether every loop finished in time
+         */
+        public boolean drain(Duration within) {
+            accepting = false;
+            for (TakeWait wait : ungatedWaits) {
+                if (threads.contains(wait.thread)) {
+                    synchronized (wait) {
+                        if (wait.inTake) {
+                            wait.thread.interrupt();
+                        }
+                    }
+                }
+            }
+            // the binder's time source, as every other wait here (srad/agentspaces-event-loop.md EL-X-08)
+            ai.badmonkey.agentspaces.common.time.TimeSource time = waits();
+            long deadline = time.monoNanos() + (within == null ? 0 : within.toNanos());
+            boolean done = true;
+            for (Thread t : threads) {
+                long left = deadline - time.monoNanos();
+                try {
+                    if (left > 0) {
+                        t.join(Duration.ofNanos(left));
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+                done &= !t.isAlive();
+            }
+            return done;
+        }
+
+        /** Whether the take loops take new work: false once drained or closed. */
+        public boolean isAccepting() {
+            return accepting && running;
         }
 
         /** Whether the binding still runs: false once closed, or unbound by a revocation. */
@@ -1810,8 +1929,9 @@ public final class AgentBinder implements AutoCloseable {
             ai.badmonkey.agentspaces.common.time.ChangeSignal changed = new ai.badmonkey.agentspaces.common.time.ChangeSignal(waits());
             AutoCloseable waiter = gatedWaiter(space, changed);
             try {
-                while (handle.running) {
+                while (handle.running && handle.accepting) {
                     Optional<? extends TakenEntry<?>> taken;
+                    boolean judged = false; // the take was narrowed to a candidate the gate admitted (D10)
                     try {
                         Optional<Template<?>> admitted = gated(space, template, pollTimeout, changed);
                         if (admitted.isEmpty()) {
@@ -1849,6 +1969,7 @@ public final class AgentBinder implements AutoCloseable {
                             }
                         } else {
                             taken = space.take(admitted.get(), takeLease, gatedPoll(pollTimeout));
+                            judged = true;
                         }
                     } catch (RuntimeException e) {
                         if (!handle.running || !failures.failed(e)) {
@@ -1859,6 +1980,9 @@ public final class AgentBinder implements AutoCloseable {
                     failures.succeeded();
                     if (taken.isEmpty()) {
                         continue;
+                    }
+                    if (judged && refusedOnTake(taken.get())) {
+                        continue; // given back: not acted on, not renewed, it lapses to the space
                     }
                     try {
                         // §10.33: a renewal from inside the method ends with the binding, as the ordered path's does
@@ -2735,7 +2859,7 @@ public final class AgentBinder implements AutoCloseable {
             ai.badmonkey.agentspaces.common.time.ChangeSignal changed = new ai.badmonkey.agentspaces.common.time.ChangeSignal(waits());
             AutoCloseable waiter = gatedWaiter(space, changed);
             try {
-            while (handle.running) {
+            while (handle.running && handle.accepting) {
                 Optional<? extends TakenEntry<?>> taken;
                 try {
                     Optional<Template<?>> admitted = gated(space, template, pollTimeout, changed);
@@ -2752,6 +2876,9 @@ public final class AgentBinder implements AutoCloseable {
                 failures.succeeded();
                 if (taken.isEmpty()) {
                     continue;
+                }
+                if (refusedOnTake(taken.get())) {
+                    continue; // D10: given back, as on the plain take path
                 }
                 try {
                     // srad/agentspaces-event-loop.md EL-E-08, owner answer 12 (2026-11-22): the take lease is renewed

@@ -3346,9 +3346,13 @@ public final class Content implements ai.badmonkey.agentspaces.api.spi.DueCapabi
                     pending.session.onHave(from, bits);
                 }
             });
-            case Messages.MANIFEST_WANT -> piece(payload, Messages.ManifestWant.class, want ->
-                    store.manifest(want.root()).ifPresent(m ->
-                            pipes.send(from, TYPE, codec.toBytes(new Messages.ManifestReply(want.root(), codec.toBytes(m))))));
+            case Messages.MANIFEST_WANT -> piece(payload, Messages.ManifestWant.class, want -> {
+                if (!runtime.gossip().servesPayload(from, want.root())) {
+                    return; // D29d: nor its manifest
+                }
+                store.manifest(want.root()).ifPresent(m ->
+                        pipes.send(from, TYPE, codec.toBytes(new Messages.ManifestReply(want.root(), codec.toBytes(m)))));
+            });
             case Messages.MANIFEST -> piece(payload, Messages.ManifestReply.class, reply -> onManifest(from, reply));
             case Messages.NODE_WANT -> Messages.decode(codec, payload, Messages.NodeWant.class)
                     .ifPresentOrElse(want -> treeServer.serve(from, want), treeMessagesDropped::incrementAndGet);
@@ -3487,6 +3491,9 @@ public final class Content implements ai.badmonkey.agentspaces.api.spi.DueCapabi
     private boolean mayServe(PeerId from, String root, Manifest manifest) {
         if (policy.seedMode() == ContentPolicy.SeedMode.NEVER) {
             return false;
+        }
+        if (!runtime.gossip().servesPayload(from, root)) {
+            return false; // D29d (SPEC §7.5a): a blob a closed space references goes only to that space's readers
         }
         try {
             if (manifest == null ? !policy.mayServeTree(runtime.id(), from, root) : !policy.mayServe(runtime.id(), from, manifest)) {

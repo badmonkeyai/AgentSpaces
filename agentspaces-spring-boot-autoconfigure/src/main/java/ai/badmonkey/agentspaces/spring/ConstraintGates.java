@@ -81,6 +81,17 @@ public final class ConstraintGates implements SmartLifecycle, AutoCloseable {
             }
             ConstraintGate gate = ConstraintGate.attach(constraints, authorizers == null ? null : authorizers.forGroup(groupName),
                     spaceName, clock, identity.peerId().value(), properties.getRules().getCacheKeys());
+            properties.getRules().getRequire().forEach(gate::require);
+            // srad/springai-callback-updates.md SCU-R-04: a unit that names a desk is judged by that desk's signed,
+            // bound, single-use approvals, read from the desk's space as this group holds it
+            gate.approvals(new ai.badmonkey.agentspaces.connect.hitl.HitlApprovalVerifier(
+                    () -> group.discovery().find(ai.badmonkey.agentspaces.api.ad.AssetCard.class, c -> true),
+                    () -> group.runtime().advertisement().membershipPolicy(),
+                    ai.badmonkey.agentspaces.connect.hitl.HitlClient.Trust.openCore(),
+                    card -> {
+                        String deskSpace = ai.badmonkey.agentspaces.connect.hitl.Hitl.spaceOf(card);
+                        return group.spaceNames().contains(deskSpace) ? group.space(deskSpace) : null;
+                    }, clock, Duration.ofSeconds(2)));
             for (String other : group.spaceNames()) {
                 if (!other.equals(spaceName)) {
                     gate.watch(other, group.space(other));

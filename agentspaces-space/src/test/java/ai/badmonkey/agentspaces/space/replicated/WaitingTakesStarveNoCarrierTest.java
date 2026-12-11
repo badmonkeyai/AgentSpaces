@@ -136,7 +136,8 @@ class WaitingTakesStarveNoCarrierTest {
         for (jdk.jfr.consumer.RecordedEvent e : jdk.jfr.consumer.RecordingFile.readAllEvents(recorded)) {
             pinned++;
             List<jdk.jfr.consumer.RecordedFrame> frames = e.getStackTrace() == null ? List.of() : e.getStackTrace().getFrames();
-            if (frames.stream().anyMatch(f -> WAIT_PATH.contains(f.getMethod().getType().getName() + "." + f.getMethod().getName()))) {
+            if (frames.stream().anyMatch(f -> WAIT_PATH.contains(f.getMethod().getType().getName() + "." + f.getMethod().getName()))
+                    && !jdkLinkageResidual(e, frames)) {
                 pinnedHere.add(e.getString("blockingOperation") + " for " + e.getDuration().toMillis() + " ms (" + e.getString("pinnedReason") + ") at "
                         + e.getStackTrace().getFrames().stream().limit(6).map(f -> f.getMethod().getType().getName() + "." + f.getMethod().getName()).toList());
             }
@@ -144,6 +145,26 @@ class WaitingTakesStarveNoCarrierTest {
         java.nio.file.Files.deleteIfExists(recorded);
         System.out.println(count + " waiting takes: " + pinned + " pinned event(s) in the JVM (the JDK's residual cases), " + pinnedHere.size() + " in the space's waits");
         assertThat(pinnedHere).as("a take waiting on a replica parks; its wait never pins a carrier").isEmpty();
+    }
+
+    /**
+     * A JDK residual pin on the wait path that holds no carrier for the wait: a contended monitor enter inside the JDK's
+     * own method-type interning (its weak-reference queue's lock, which the reference handler takes during a
+     * collection), hit when a park on the wait path links a method handle for the first time. Root-caused on
+     * 2026-12-10: the full core gate failed once with two such 0 ms events ({@code ReferenceQueue.poll} under
+     * {@code ReferencedKeyMap} under {@code MethodType.makeImpl}) on a loaded parallel build; run alone the test never
+     * meets them. The pin this test guards against blocks in the space's own wait ({@code Object.wait} or a monitor of
+     * ours), whose top frame is never in these JDK packages, so it still fails the test.
+     */
+    private static boolean jdkLinkageResidual(jdk.jfr.consumer.RecordedEvent e, List<jdk.jfr.consumer.RecordedFrame> frames) {
+        String operation = e.getString("blockingOperation");
+        if (operation == null || !operation.startsWith("Contended monitor enter") || frames.isEmpty()) {
+            return false;
+        }
+        String top = frames.get(0).getMethod().getType().getName();
+        boolean linking = frames.stream().limit(8).anyMatch(f -> f.getMethod().getType().getName()
+                .startsWith("java.lang.invoke."));
+        return linking && (top.startsWith("java.lang.ref.") || top.startsWith("jdk.internal.util."));
     }
 
     /**

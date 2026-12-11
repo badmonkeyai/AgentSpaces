@@ -291,9 +291,14 @@ class StorePeerTest {
     private void assertOneHolder(StoreFleet.Peer writer, String root, StoreFleet.Peer a, StoreFleet.Peer b) throws Exception {
         long started = System.nanoTime();
         // typically under a second of real time; the ceiling only means clearly broken
+        // the race that failed loaded gates (2026-11-15, the event-loop gate, the authorization phase 1 gate): when the
+        // wait passes its ceiling, name the state, so the next failure says which ordering it was
         assertThat(fleet.runUntil("store.race.one-receipt", Duration.ofSeconds(60), () -> StoreFleet.receiptHolders(writer, root).size() == 1
                 && a.contentStore().status().taken() + a.contentStore().status().abandoned() + b.contentStore().status().taken()
-                + b.contentStore().status().abandoned() >= 2)).as(a.contentStore().status() + " / " + b.contentStore().status()).isTrue();
+                + b.contentStore().status().abandoned() >= 2, () -> "receipts " + StoreFleet.receiptHolders(writer, root)
+                + "; a " + a.contentStore().status() + "; b " + b.contentStore().status()
+                + "; pins present at a " + a.contentSpace().readAll(Template.of(SignedPin.class), 10).size()))
+                .as(a.contentStore().status() + " / " + b.contentStore().status()).isTrue();
         System.out.printf("store race: one holder after %d ms%n", (System.nanoTime() - started) / 1_000_000);
         fleet.settle(8);
 

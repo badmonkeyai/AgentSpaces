@@ -345,6 +345,24 @@ final class TrieAudit {
         this.capable = which;
     }
 
+    /**
+     * Whether a stream is served {@code FULL} to a member (D29): the audit answers, descends and fetches a stream only
+     * with members it is served to both ways; the bus supplies it. Without one every stream is served to everyone.
+     */
+    private volatile java.util.function.BiPredicate<String, PeerId> serves = (stream, peer) -> true;
+    /** Whether this member collects a drop box's own entries from a member on a stream (D29b). */
+    private volatile java.util.function.BiPredicate<String, PeerId> collects = (stream, peer) -> false;
+    /** Counts a request the audit refused because the stream is not served to its sender (D29). */
+    private volatile java.util.function.BiConsumer<PeerId, String> withheld = (peer, stream) -> { };
+
+    void serving(java.util.function.BiPredicate<String, PeerId> serves,
+                 java.util.function.BiPredicate<String, PeerId> collects,
+                 java.util.function.BiConsumer<PeerId, String> withheld) {
+        this.serves = java.util.Objects.requireNonNull(serves, "serves");
+        this.collects = java.util.Objects.requireNonNull(collects, "collects");
+        this.withheld = java.util.Objects.requireNonNull(withheld, "withheld");
+    }
+
     boolean enabled() {
         return capable != null;
     }
@@ -640,6 +658,21 @@ final class TrieAudit {
             ReconcilableState state = states.get(stream);
             if (state == null) {
                 continue; // a stream this member does not hold says nothing to it
+            }
+            if (!serves.test(stream, from)) {
+                boolean root = e.getValue().stream().anyMatch(n -> n.count() == null && n.path().length == 0);
+                boolean ours;
+                synchronized (this) {
+                    ours = opened.containsKey(from);
+                }
+                if (root && ours && collects.test(stream, from)) {
+                    // D29b: a drop box's writer that reads its stream as audited answered this member's opening with
+                    // its root; this member pulls the writer's own entries by the text form, with acknowledgements
+                    fallback.add(stream);
+                    continue;
+                }
+                withheld.accept(from, stream); // D29: no node, line or fetch of a stream the sender may not read
+                continue;
             }
             if (state.streamHash() == null) {
                 // The partner audits the stream and this member's state for it keeps the text digest alone, so the
@@ -1360,8 +1393,8 @@ final class TrieAudit {
                     }
                     PeerId next = null;
                     for (PeerId member : members) {
-                        if (!w.asked.contains(member)) {
-                            next = member;
+                        if (!w.asked.contains(member) && serves.test(s.getKey(), member)) {
+                            next = member; // D29: an id is never asked of a member the stream is not served to
                             break;
                         }
                     }

@@ -92,7 +92,14 @@ public interface Authorizer {
          * (srad/large-networks-bulk-data.md LB-P-02); the scope is the root. A
          * holder consults it before serving. Defaults to every member.
          */
-        CONTENT_FETCH
+        CONTENT_FETCH,
+        /**
+         * Read a space (SPEC §11, v0.1.39; srad/authorization.md AZ-E-06): the read question a warranted group's
+         * authorizer answers from the role book's {@code read} permissions and the space's posture. The scope is the
+         * space name, so the OIDC scope reads {@code aspace:space-read:<space>}. An authorizer that knows no read rule
+         * (the membership and OIDC authorizers outside a warranted group) answers as for any other operation.
+         */
+        SPACE_READ
     }
 
     /**

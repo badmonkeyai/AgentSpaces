@@ -25,12 +25,14 @@ import java.util.Map;
  * {@code b} (wire or simple names) narrowed by guards (field filter clauses), with {@code n} for cardinality,
  * {@code within} (an ISO duration) for response, the {@code key} ({@code field:<name>} or {@code tag:<name>})
  * that groups entries, and the enforcement list ({@code gate}, {@code monitor}, {@code jury}, {@code approval},
- * {@code planner}). Reserved entry type {@code ...constraints.Constraint#v1}; tagged {@code charter},
- * {@code charterVersion}, and {@code unit}.
+ * {@code planner}), and for a unit whose enforcement includes {@code approval}, the {@code desk} whose bound approval
+ * admits its B (srad/springai-callback-updates.md D3; empty when none, and readers that predate it ignore it).
+ * Reserved entry type {@code ...constraints.Constraint#v1}; tagged {@code charter}, {@code charterVersion}, and
+ * {@code unit}.
  */
 public record Constraint(int v, String book, long version, String unit, String template, String a,
                          List<String> aGuard, String b, List<String> bGuard, int n, String within, String key,
-                         List<String> enforcement, Map<String, Object> jury) {
+                         List<String> enforcement, Map<String, Object> jury, String desk) {
 
     public static final int VERSION = 1;
     public static final String PRECEDENCE = "precedence";
@@ -41,6 +43,8 @@ public record Constraint(int v, String book, long version, String unit, String t
     public static final String GATE = "gate";
     public static final String MONITOR = "monitor";
     public static final String JURY = "jury";
+    /** A refusal of the unit's B is one a person's approval lifts (srad/springai-callback-updates.md SCU-R-03, R-04). */
+    public static final String APPROVAL = "approval";
 
     public Constraint {
         aGuard = aGuard == null ? List.of() : List.copyOf(aGuard);
@@ -50,6 +54,22 @@ public record Constraint(int v, String book, long version, String unit, String t
         b = b == null ? "" : b;
         within = within == null ? "" : within;
         key = key == null ? "" : key;
+        desk = desk == null ? "" : desk.strip();
+    }
+
+    /** A unit with no desk: the shape before srad/springai-callback-updates.md D3. */
+    public Constraint(int v, String book, long version, String unit, String template, String a, List<String> aGuard, String b,
+                      List<String> bGuard, int n, String within, String key, List<String> enforcement, Map<String, Object> jury) {
+        this(v, book, version, unit, template, a, aGuard, b, bGuard, n, within, key, enforcement, jury, "");
+    }
+
+    /**
+     * Whether a person's bound approval decides this unit's B (srad/springai-callback-updates.md SCU-R-04, R-05): the
+     * enforcement includes {@code approval} and the unit names its {@code desk} ({@code #name} or a desk card's id). Such a
+     * B is admitted only with an approval the desk gave for that very entry, whatever A entries the key holds.
+     */
+    public boolean bound() {
+        return approvable() && !desk.isBlank();
     }
 
     public Map<String, String> tags(String hash) {
@@ -62,5 +82,10 @@ public record Constraint(int v, String book, long version, String unit, String t
 
     public boolean juried() {
         return enforcement.contains(JURY);
+    }
+
+    /** Whether a person's approval lifts a refusal of this unit's B. */
+    public boolean approvable() {
+        return enforcement.contains(APPROVAL);
     }
 }

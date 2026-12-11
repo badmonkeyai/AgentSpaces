@@ -1008,6 +1008,7 @@ public class AgentSpacesAutoConfiguration {
      * @param chains         the application's chain factory, if any
      * @param pieceStores    the application's content-store backends
      * @param pdts           the holder the persistent-tree facades register with (PD-C-02)
+     * @param grantSources   the application's role grant sources for warranted groups (srad/authorization.md AZ-J-02)
      * @return the facade, groups joined and spaces attached
      */
     @Bean
@@ -1020,7 +1021,9 @@ public class AgentSpacesAutoConfiguration {
                                    ObjectProvider<BeaconLocator> locators,
                                    ObjectProvider<BootstrapChainFactory> chains,
                                    ObjectProvider<ai.badmonkey.agentspaces.content.PieceStore> pieceStores,
-                                   Pdts pdts) {
+                                   Pdts pdts,
+                                   ObjectProvider<ai.badmonkey.agentspaces.peering.warrants.GrantSource> grantSources) {
+        grantSources(grantSources.orderedStream().toList()); // AZ-J-02: collected like the locators
         List<ai.badmonkey.agentspaces.content.PieceStore> hosted = pieceStores.orderedStream().toList();
         if (!hosted.isEmpty()) {
             // LB-T-07: PieceStore beans join every group's swarm by kind.
@@ -1137,8 +1140,28 @@ public class AgentSpacesAutoConfiguration {
             // ISSUE-BootstrapRobustness FR-1: the composed chain is what the node
             // asks, so the pre-join check reads it, not the list it was built from.
             BeaconLocator composed = chains.chainFor(groupConfig, forGroup);
+            // srad/authorization.md §3.7: a warranted group advertises wire.authz=1, requires it of every candidate
+            // and carries this peer's grants before it joins, so its first write is judged correctly (AZ-J-01, J-08)
+            boolean warranted = groupConfig.getAuthz() != null && groupConfig.getAuthz().warranted();
+            List<ai.badmonkey.agentspaces.api.warrants.RoleGrant> sourced = List.of();
+            if (warranted) {
+                sourced = ai.badmonkey.agentspaces.space.warrants.GroupWarrants.prepare(node,
+                        warrantedGroupId(groupConfig), grantSourcesFor(groupConfig));
+            }
             GroupRuntime runtime = join(node, groupConfig, composed, canLocate(composed), identity);
             authorizers.register(groupConfig.getName(), runtime);
+            ai.badmonkey.agentspaces.space.warrants.GroupWarrants warrants = null;
+            if (warranted) {
+                if (runtime.founding().isEmpty()) {
+                    throw new IllegalStateException("group '" + groupConfig.getName() + "' sets authz.mode: warrants"
+                            + " but was joined without a signed founding; only a signed founding roots the warrants");
+                }
+                warrants = ai.badmonkey.agentspaces.space.warrants.GroupWarrants.create(node, runtime, identity, clock,
+                        sourced, groupConfig.getAuthz().getCredentialHints());
+                warrants.ownCredential(groupConfig.getJoinCredential());
+                ai.badmonkey.agentspaces.space.warrants.GroupWarrants bound = warrants;
+                authorizers.warrant(groupConfig.getName(), bound::authorizer);
+            }
             Authorizer authorizer = authorizers.forGroup(groupConfig.getName());
             DiscoveryService discovery = discoveryFor(properties.getDiscovery(), runtime, codec,
                     identity.peerId(), clock, roles);
@@ -1161,6 +1184,17 @@ public class AgentSpacesAutoConfiguration {
              * rotated epochs survive restarts. Null when the group is unencrypted.
              */
             GroupKeyRing ring = contentKeyRing(properties, groupConfig, runtime, contentKey, codec);
+            if (warrants != null) {
+                // AZ-J-03: the warrants space is attached before every other space of the group
+                AgentSpacesProperties.SpaceDef warrantsDef = new AgentSpacesProperties.SpaceDef();
+                warrantsDef.setName(ai.badmonkey.agentspaces.api.warrants.WarrantRules.SPACE);
+                ReplicatedSpace warrantsSpace = buildSpace(runtime, identity, warrantsDef, blocks, discovery, ring,
+                        authorizer, clock, null, null, 0, 0);
+                warrants.attach(warrantsSpace);
+                context.space(ai.badmonkey.agentspaces.api.warrants.WarrantRules.SPACE, warrantsSpace, writer);
+                context.warrants(warrants);
+                foundBook(warrants, groupConfig, runtime, identity);
+            }
             // srad/large-networks-bulk-data.md §7.2: the content swarm before the application
             // spaces, so each of them can escalate a large payload to it (LB-E-02).
             ai.badmonkey.agentspaces.content.Content content = null;
@@ -1228,33 +1262,45 @@ public class AgentSpacesAutoConfiguration {
             }
             Map<String, AgentSpacesProperties.PersistentTrees.SpaceEscalation> escalations =
                     pdts.escalations(properties.getPdt());
-            for (AgentSpacesProperties.SpaceDef spaceDef : groupConfig.getSpaces()) {
+            final ai.badmonkey.agentspaces.pdt.Pdt groupPdt = pdt;
+            final ai.badmonkey.agentspaces.api.spi.BulkPayloads groupBulk = bulk;
+            final long groupAbove = escalateAbove;
+            final boolean groupTrees = trees;
+            java.util.function.Function<AgentSpacesProperties.SpaceDef, ReplicatedSpace> spaceOf = spaceDef -> {
                 // srad/agentspaces-pdt.md §3.7, PD-E-01, PD-E-06: a space named under
                 // agentspaces.pdt.spaces escalates through the persistent trees, unsealed, with
                 // the flat swarm as its fallback unless it requires the trees.
                 AgentSpacesProperties.PersistentTrees.SpaceEscalation escalation = escalations.get(spaceDef.getName());
-                if (escalation != null && escalation.getEscalateAbove() > 0 && !trees) {
+                if (escalation != null && escalation.getEscalateAbove() > 0 && !groupTrees) {
                     throw new IllegalStateException("agentspaces.pdt.spaces." + spaceDef.getName()
                             + ".escalate-above needs agentspaces.pdt.enabled=true");
                 }
-                ai.badmonkey.agentspaces.api.spi.BulkPayloads spaceBulk = bulk;
-                long spaceAbove = escalateAbove;
+                ai.badmonkey.agentspaces.api.spi.BulkPayloads spaceBulk = groupBulk;
+                long spaceAbove = groupAbove;
                 ai.badmonkey.agentspaces.api.spi.BulkPayloads fallback = null;
                 boolean treesRequired = false;
                 boolean sealBefore = true;
                 if (escalation != null && escalation.getEscalateAbove() > 0) {
-                    spaceBulk = pdt != null ? pdt.payloads() : pdts.payloadsFor(groupConfig.getName());
+                    spaceBulk = groupPdt != null ? groupPdt.payloads() : pdts.payloadsFor(groupConfig.getName());
                     spaceAbove = escalation.getEscalateAbove();
-                    fallback = escalation.isRequire() ? null : bulk;
+                    fallback = escalation.isRequire() ? null : groupBulk;
                     treesRequired = escalation.isRequire();
                     sealBefore = false;
                 }
-                context.space(spaceDef.getName(),
-                        buildSpace(runtime, identity, spaceDef, blocks, discovery, ring,
-                                authorizer, clock, schemaRegistry, spaceBulk, spaceAbove,
-                                properties.getBlocks().getMaxPayload(), sealBefore, fallback, treesRequired),
-                        writer);
+                return buildSpace(runtime, identity, spaceDef, blocks, discovery, ring,
+                        authorizer, clock, schemaRegistry, spaceBulk, spaceAbove,
+                        properties.getBlocks().getMaxPayload(), sealBefore, fallback, treesRequired);
+            };
+            for (AgentSpacesProperties.SpaceDef spaceDef : groupConfig.getSpaces()) {
+                context.space(spaceDef.getName(), spaceOf.apply(spaceDef), writer);
             }
+            // A space opened while the peer runs (GroupContext.open) is built as a configured one with the
+            // default settings, so a peer joins a space another member created without restarting.
+            context.opener(name -> {
+                AgentSpacesProperties.SpaceDef def = new AgentSpacesProperties.SpaceDef();
+                def.setName(name);
+                return spaceOf.apply(def);
+            }, writer);
             if (properties.getCapabilities().isEnabled()) {
                 registerCapabilities(properties.getCapabilities(), context, runtime,
                         discovery, identity, codec, clock, blocks, ring, groupConfig,
@@ -1357,6 +1403,29 @@ public class AgentSpacesAutoConfiguration {
                                                       Authorizers authorizers, PeerNode node, PeerIdentity identity,
                                                       InstantSource clock) {
         return new ConstraintGates(spaces, properties, authorizers, node, identity, clock);
+    }
+
+    /**
+     * Says so when rule books are required but no gate runs to require them (srad/springai-callback-updates.md SCU-R-01,
+     * review finding 12): {@code agentspaces.rules.require.*} needs {@code agentspaces.rules.gate=true}, and without it
+     * the types the operator meant to fail closed are not judged at all.
+     */
+    @Bean
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(prefix = "agentspaces.rules", name = "gate",
+            havingValue = "false", matchIfMissing = true)
+    public RequiredBooksWithoutGate agentSpacesRequiredBooksWithoutGate(AgentSpacesProperties properties) {
+        return new RequiredBooksWithoutGate(properties.getRules().getRequire().keySet());
+    }
+
+    /** Logs, once at startup, that required rule books have no gate to require them (review finding 12). */
+    public static final class RequiredBooksWithoutGate {
+        RequiredBooksWithoutGate(java.util.Set<String> books) {
+            if (!books.isEmpty()) {
+                System.getLogger(AgentSpacesAutoConfiguration.class.getName()).log(System.Logger.Level.WARNING,
+                        "agentspaces.rules.require names " + books + " but agentspaces.rules.gate is not true: no gate"
+                                + " runs, so nothing is required; set agentspaces.rules.gate=true");
+            }
+        }
     }
 
     /** The flow reconciler per group (ISSUE-FlowManifest FR-2): created only when {@code agentspaces.flows.reconcile} is true. */
@@ -1488,6 +1557,78 @@ public class AgentSpacesAutoConfiguration {
                     + " content-key-rotation.rotate-every but the key-wrap capability is off;"
                     + " members could never fetch the epochs it mints");
         }
+    }
+
+    /** The grant sources of a warranted group: the configured grant, then the application's sources that apply. */
+    private List<ai.badmonkey.agentspaces.peering.warrants.GrantSource> grantSourcesFor(AgentSpacesProperties.Group config) {
+        List<ai.badmonkey.agentspaces.peering.warrants.GrantSource> sources = new ArrayList<>();
+        sources.add(ai.badmonkey.agentspaces.peering.warrants.GrantSource.configured(config.getAuthz().getGrant()));
+        for (ai.badmonkey.agentspaces.peering.warrants.GrantSource source : grantSources) {
+            if (source.appliesTo(config.getName())) {
+                sources.add(source);
+            }
+        }
+        return sources;
+    }
+
+    /** The application's grant sources (AZ-J-02), collected like the locators. */
+    private List<ai.badmonkey.agentspaces.peering.warrants.GrantSource> grantSources = List.of();
+
+    /**
+     * Sets the application's grant sources before the groups join (srad/authorization.md AZ-J-02).
+     *
+     * @param sources the sources, in order
+     */
+    public void grantSources(List<ai.badmonkey.agentspaces.peering.warrants.GrantSource> sources) {
+        this.grantSources = List.copyOf(sources);
+    }
+
+    /**
+     * The id of a group that may be warranted (AZ-M-13): one with a signed founding, held as {@code founding-document}
+     * or fetched by id ({@code join}). A group founded from a text has no founder key a replica can check.
+     */
+    static GroupId warrantedGroupId(AgentSpacesProperties.Group config) {
+        boolean hasDocument = config.getFoundingDocument() != null && !config.getFoundingDocument().isBlank();
+        boolean hasJoin = config.getJoin() != null && !config.getJoin().isBlank();
+        if (hasDocument) {
+            try {
+                return CborCodec.defaultCodec().fromWire(Base64.getDecoder().decode(config.getFoundingDocument().trim()),
+                        ai.badmonkey.agentspaces.peering.node.SignedGroupAdvertisement.class).advertisement().group();
+            } catch (RuntimeException e) {
+                throw new IllegalStateException("group '" + config.getName() + "': founding-document is not the"
+                        + " base64 CBOR of a signed founding advertisement", e);
+            }
+        }
+        if (hasJoin) {
+            return groupIdOf(config.getJoin());
+        }
+        throw new IllegalStateException("group '" + config.getName() + "' sets authz.mode: warrants but is founded"
+                + " from a text ('founding' or its name), which has no signed founding: the founder's key roots every"
+                + " right of a warranted group (srad/authorization.md AZ-M-13). Found it with a signed founding"
+                + " document (founding-document) or join it by id (join)");
+    }
+
+    /**
+     * The founder's first book (srad/authorization.md D5, D20): when this peer founded the group and finds no book,
+     * it writes version 1 with the configured default posture and each configured space's own posture.
+     */
+    private static void foundBook(ai.badmonkey.agentspaces.space.warrants.GroupWarrants warrants,
+                                  AgentSpacesProperties.Group config, GroupRuntime runtime, PeerIdentity identity) {
+        if (!runtime.advertisement().issuer().equals(identity.peerId()) || warrants.book().isPresent()) {
+            return;
+        }
+        Map<String, ai.badmonkey.agentspaces.api.warrants.RoleBook.SpaceRule> spaces = new java.util.TreeMap<>();
+        for (AgentSpacesProperties.SpaceDef def : config.getSpaces()) {
+            if (def.getPosture() != null && !def.getPosture().isBlank()) {
+                spaces.put(def.getName(), new ai.badmonkey.agentspaces.api.warrants.RoleBook.SpaceRule(
+                        def.getPosture().trim(), null));
+            }
+        }
+        String posture = config.getAuthz().getDefaultPosture() == null ? "guarded"
+                : config.getAuthz().getDefaultPosture().trim();
+        List<String> keys = config.getAuthz().getDelegationKeys().stream().map(String::trim).filter(k -> !k.isEmpty())
+                .map(k -> k.toLowerCase(java.util.Locale.ROOT)).distinct().toList();
+        warrants.writeBook(posture, List.of(), Map.of(), spaces, keys);
     }
 
     /**
@@ -2017,6 +2158,17 @@ public class AgentSpacesAutoConfiguration {
             // SPEC §7.5 AUTHORIZER (TODO-EFG §4): the profile's authorizer
             // decides SPACE_WRITE/SPACE_TAKE in the scope of the space name.
             builder.admission(SpaceAdmission.authorizer(authorizer, spaceDef.getName()));
+        }
+        if (authorizer instanceof ai.badmonkey.agentspaces.space.warrants.WarrantsAuthorizer warranted) {
+            // srad/authorization.md D3: every space of a warranted group advertises AUTHORIZER and judges each entry
+            if (admission == SpaceAdvertisement.Admission.ALLOWLIST
+                    || admission == SpaceAdvertisement.Admission.CREDENTIAL) {
+                throw new IllegalStateException("space '" + spaceDef.getName() + "' sets admission: "
+                        + spaceDef.getAdmission() + " in a warranted group; its spaces follow the warrants, so name"
+                        + " the agents in a role of the group's role book instead");
+            }
+            builder.admission(new ai.badmonkey.agentspaces.space.warrants.WarrantsAdmission(warranted.index(),
+                    spaceDef.getName()));
         }
         if (contentKey != null) {
             builder.keyRing(contentKey);

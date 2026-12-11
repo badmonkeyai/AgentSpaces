@@ -455,6 +455,10 @@ public final class AgentSpaces implements AutoCloseable {
         private volatile CapabilityRuntime capabilityRuntime;
         private volatile boolean ownsCapabilities;
         private volatile CapabilityPipes pipes;
+        private volatile ai.badmonkey.agentspaces.space.warrants.GroupWarrants warrants;
+        private volatile java.util.function.Function<String, Space> opener;
+        private volatile AgentId openerWriter;
+        private final Object openLock = new Object();
 
         private GroupContext(String name, GroupId groupId,
                              GroupRuntime runtime, DiscoveryService discovery) {
@@ -527,6 +531,27 @@ public final class AgentSpaces implements AutoCloseable {
         }
 
         /**
+         * The group's warrants (srad/authorization.md AZ-J-03): its roles, permissions, officers and the explanation of
+         * a decision, and, for an officer or a steward, writing books and grants. Empty for a legacy group.
+         *
+         * @return the warrants, when the group is warranted
+         */
+        public java.util.Optional<ai.badmonkey.agentspaces.space.warrants.GroupWarrants> warrants() {
+            return java.util.Optional.ofNullable(warrants);
+        }
+
+        /**
+         * Marks the group warranted. Wiring code calls this once, after attaching the {@code warrants} space.
+         *
+         * @param warrants the group's warrants
+         * @return this context
+         */
+        public GroupContext warrants(ai.badmonkey.agentspaces.space.warrants.GroupWarrants warrants) {
+            this.warrants = java.util.Objects.requireNonNull(warrants, "warrants");
+            return this;
+        }
+
+        /**
          * Registers a named space in this group. Wiring code calls this once
          * per space; the space also becomes bindable by name in annotations.
          *
@@ -583,6 +608,52 @@ public final class AgentSpaces implements AutoCloseable {
         /** Returns the names of this group's registered spaces. */
         public Set<String> spaceNames() {
             return Set.copyOf(spaces.keySet());
+        }
+
+        /**
+         * Lets {@link #open(String)} build spaces while the peer runs. Wiring code (the Spring starter) calls this
+         * once per group with a builder that makes a space exactly as it makes a configured one with default
+         * settings: the group's blocks, content key, admission, schemas and swarm.
+         *
+         * @param builder builds the space of a name, not yet registered
+         * @param writer  the agent id its local writes carry
+         * @return this context
+         */
+        public GroupContext opener(java.util.function.Function<String, Space> builder, AgentId writer) {
+            this.opener = Objects.requireNonNull(builder, "builder");
+            this.openerWriter = Objects.requireNonNull(writer, "writer");
+            return this;
+        }
+
+        /**
+         * The space of a name, opening it now when this group does not have it yet: a peer that learns of a space
+         * while running (one another member created, say) joins it without a restart. The space takes the group's
+         * default settings and advertises itself as a configured space does; it lives until the group closes.
+         *
+         * @param spaceName the space name
+         * @return the space, registered in this group
+         * @throws UnsupportedOperationException when this group was wired without an opener
+         */
+        public Space open(String spaceName) {
+            Objects.requireNonNull(spaceName, "spaceName");
+            Space existing = spaces.get(spaceName);
+            if (existing != null) {
+                return existing;
+            }
+            synchronized (openLock) {
+                existing = spaces.get(spaceName);
+                if (existing != null) {
+                    return existing;
+                }
+                java.util.function.Function<String, Space> builder = opener;
+                if (builder == null) {
+                    throw new UnsupportedOperationException("group '" + name
+                            + "' cannot open spaces while running; declare '" + spaceName + "' in its configuration");
+                }
+                Space built = Objects.requireNonNull(builder.apply(spaceName), "the opener built no space");
+                space(spaceName, built, openerWriter);
+                return built;
+            }
         }
 
         /**
@@ -952,6 +1023,10 @@ public final class AgentSpaces implements AutoCloseable {
         public void close() {
             binder.close();
             clients.clear();
+            ai.badmonkey.agentspaces.space.warrants.GroupWarrants bound = warrants;
+            if (bound != null) {
+                bound.close();
+            }
             CapabilityRuntime capabilities = capabilityRuntime;
             if (capabilities != null && ownsCapabilities) {
                 capabilities.close();

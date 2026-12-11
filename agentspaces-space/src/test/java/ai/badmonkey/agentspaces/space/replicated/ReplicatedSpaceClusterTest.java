@@ -552,6 +552,41 @@ class ReplicatedSpaceClusterTest {
                 .isEmpty();
     }
 
+    /**
+     * srad/springai-callback-updates.md SCU-A-05: a writer condition selects one peer's entry when another member
+     * wrote the same content. A take that must consume the desk's ticket takes the desk's, never the copy; a
+     * notification that names the desk hears only the desk.
+     */
+    @Test
+    void aWriterConditionTakesOnlyThatPeersEntryWhenAnotherWroteACopy() throws Exception {
+        Peer a = newPeer("a", 1);
+        Peer b = newPeer("b", 2, "a");
+        tickAll(4);
+        ai.badmonkey.agentspaces.common.id.PeerId desk = a.node().identity().peerId();
+        ai.badmonkey.agentspaces.common.id.PeerId other = b.node().identity().peerId();
+        List<SpaceEvent<TaskEntry>> heardFromDesk = new java.util.concurrent.CopyOnWriteArrayList<>();
+        b.space().notify(Template.of(TaskEntry.class).writtenBy(desk), heardFromDesk::add, MINUTES_30);
+        b.space().write(new TaskEntry("ticket", 1), MINUTES_30);   // the copy, written first
+        a.space().write(new TaskEntry("ticket", 1), MINUTES_30);   // the desk's
+        tickAll(4);
+        Template<TaskEntry> desks = Template.of(TaskEntry.class).writtenBy(desk);
+        assertThat(desks.toString()).contains("writer=");
+        assertThat(b.space().readAllIssued(Template.of(TaskEntry.class), 10)).hasSize(2);
+        assertThat(b.space().readAllIssued(desks, 10)).singleElement()
+                .satisfies(i -> assertThat(i.issuer().peer()).isEqualTo(desk));
+        assertThat(heardFromDesk).as("only the desk's write is heard").singleElement()
+                .satisfies(ev -> assertThat(ev.kind()).isEqualTo(SpaceEvent.Kind.WRITTEN));
+
+        TakenEntry<TaskEntry> taken = b.space().take(desks, MINUTES_10, Duration.ofSeconds(1)).orElseThrow();
+        b.space().complete(taken);
+        tickAll(4);
+        assertThat(b.space().take(desks, MINUTES_10, Duration.ZERO)).as("the desk's one entry is used").isEmpty();
+        assertThat(a.space().readAllIssued(Template.of(TaskEntry.class), 10)).as("the copy is left alone").singleElement()
+                .satisfies(i -> assertThat(i.issuer().peer()).isEqualTo(other));
+        assertThat(desks.matchesWriter(null)).as("an unknown writer never meets a named one").isFalse();
+        assertThat(Template.of(TaskEntry.class).matchesWriter(null)).as("no condition, any writer").isTrue();
+    }
+
     private void tickAll(int rounds) {
         for (int i = 0; i < rounds; i++) {
             nodes.forEach(PeerNode::tick);

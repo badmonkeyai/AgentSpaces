@@ -989,6 +989,8 @@ public final class PeerNode implements AutoCloseable {
                     });
     /** Per-group admission validators for POLICY groups. */
     private final Map<GroupId, MembershipValidator> groupValidators = new ConcurrentHashMap<>();
+    /** Per-group capability hints every candidate must advertise (srad/authorization.md AZ-J-08); absent: none. */
+    private final Map<GroupId, Map<String, String>> requiredMemberHints = new ConcurrentHashMap<>();
     /** Bound on per-issuer bucket state; least-recently-active evict (ASF-019). */
     private static final int RATE_BUCKETS_CAPACITY = 4_096;
 
@@ -2467,6 +2469,38 @@ public final class PeerNode implements AutoCloseable {
     }
 
     /**
+     * Requires every candidate of a group to advertise a capability hint (srad/authorization.md AZ-J-08): a member of a
+     * warranted group advertises {@code wire.authz=1}, and the group refuses a candidate whose self-advertisement does
+     * not carry it, whatever its membership policy. The founder is always admitted. Set it before joining the group, so
+     * no candidate is admitted without it; this node advertises the hint itself through {@link #groupHint}. A group
+     * with no requirement (every group that does not opt in) is unchanged.
+     *
+     * @param groupId the group
+     * @param key     the hint key
+     * @param value   the value every candidate must carry
+     */
+    public void requireMemberHint(GroupId groupId, String key, String value) {
+        Objects.requireNonNull(groupId, "groupId");
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(value, "value");
+        requiredMemberHints.compute(groupId, (g, current) -> {
+            Map<String, String> next = new java.util.HashMap<>(current == null ? Map.of() : current);
+            next.put(key, value);
+            return Map.copyOf(next);
+        });
+    }
+
+    /**
+     * The capability hints a group requires of every candidate ({@link #requireMemberHint}).
+     *
+     * @param groupId the group
+     * @return the required hints, empty when none
+     */
+    public Map<String, String> requiredMemberHints(GroupId groupId) {
+        return requiredMemberHints.getOrDefault(Objects.requireNonNull(groupId, "groupId"), Map.of());
+    }
+
+    /**
      * Removes one of this node's own credential hints; the next
      * self-advertisement no longer carries it.
      *
@@ -3605,7 +3639,16 @@ public final class PeerNode implements AutoCloseable {
         List<PeerAdvertisement.Endpoint> seeds = hint.endpoints();
         groupLocators.put(groupId, locator);
         groupNames.put(groupId, nameOf(groupAd, groupName));
-        groupHints.put(groupId, Map.copyOf(membershipHints));
+        // hints set for the group before the join (a warranted group's wire.authz and roles, srad/authorization.md
+        // §3.7) stay unless the join names the same key; a group nobody prepared gets exactly the join's hints
+        Map<String, String> prepared = groupHints.get(groupId);
+        if (prepared == null || prepared.isEmpty()) {
+            groupHints.put(groupId, Map.copyOf(membershipHints));
+        } else {
+            Map<String, String> merged = new java.util.HashMap<>(prepared);
+            merged.putAll(membershipHints);
+            groupHints.put(groupId, Map.copyOf(merged));
+        }
         if (validator != null) {
             groupValidators.put(groupId, validator);
         }
@@ -4611,6 +4654,7 @@ public final class PeerNode implements AutoCloseable {
         lastSelfAdFingerprint.remove(groupId);
         groupHints.remove(groupId);
         groupValidators.remove(groupId);
+        requiredMemberHints.remove(groupId);
         beaconSeals.remove(groupId);
         relayCounters.remove(groupId);
         relayedWith.remove(groupId);
@@ -5132,6 +5176,18 @@ public final class PeerNode implements AutoCloseable {
             public void ping(PeerId target, long nonce) {
                 // The probe carries the anti-entropy digests, when taken above, and the recent items (v0.1.17).
                 ProbeDigests probe = gossip.audits(target) ? probeTrie : probeText;
+                if (gossip.gated()) {
+                    if (hopsTo(runtime.id(), target) != 0) {
+                        // D29c: a probe that crosses a relay carries no stream hash and no item, as a relay's own
+                        // probe carries none, so no closed space's fingerprint crosses a member without read
+                        send(runtime.id(), target, Envelope.Kind.PING, new Bodies.Ping(nonce));
+                        return;
+                    }
+                    if (probe != ProbeDigests.NONE) {
+                        // D29: a closed space's hash goes only to its readers, so each target gets its own set
+                        probe = probeDigests(gossip, gossip.audits(target), target);
+                    }
+                }
                 send(runtime.id(), target, Envelope.Kind.PING, new Bodies.Ping(nonce,
                         probe.root(), probe.hashes(), gossip.piggyback(target)));
             }
@@ -6050,7 +6106,13 @@ public final class PeerNode implements AutoCloseable {
         // The inner frame is addressed to the ultimate target; the outer
         // RELAY_FRAME is addressed to the relay that carries it.
         byte[] inner = encodeFrame(groupId, to, kind, body);
+        // D29c (SPEC §7.5a): a frame of a closed space's stream never crosses a member without read on it
+        GossipBus gossip = runtime.gossip();
+        java.util.Set<String> gatedStreams = gossip.gated() ? streamsOf(kind, body) : java.util.Set.of();
         List<PeerId> path = pathTo(groupId, runtime, to);
+        if (path != null && !gatedStreams.isEmpty() && !path.stream().allMatch(hop -> gossip.mayRelay(hop, gatedStreams))) {
+            path = null; // the pinned path crosses a member without read; only a reader relay may carry this frame
+        }
         if (path != null) {
             PeerId first = path.get(0);
             if (!mayDial && needsDial(groupId, first)) {
@@ -6074,9 +6136,14 @@ public final class PeerNode implements AutoCloseable {
             unpin(groupId, to);
         }
         boolean relayNeedsDial = false;
+        boolean refusedRelay = false;
         for (PeerId relay : runtime.membership()
                 .withRole(PeerAdvertisement.PeerRole.RELAY)) {
             if (relay.equals(to) || relay.equals(peerId())) {
+                continue;
+            }
+            if (!gatedStreams.isEmpty() && !gossip.mayRelay(relay, gatedStreams)) {
+                refusedRelay = true; // D29c
                 continue;
             }
             if (!mayDial && needsDial(groupId, relay)) {
@@ -6096,7 +6163,104 @@ public final class PeerNode implements AutoCloseable {
                 dropConnection(relay, connection);
             }
         }
+        if (!relayNeedsDial && refusedRelay) {
+            // D29c: a reader with no reader link; counted and told, so the platform can raise it as a finding
+            for (String stream : gatedStreams) {
+                if (gossip.servingTo(stream, to) != ai.badmonkey.agentspaces.peering.gossip.ReconcilableState.Serving.NONE) {
+                    gossip.unroutable(stream, to);
+                }
+            }
+        }
         return relayNeedsDial ? null : false;
+    }
+
+    /**
+     * The gated streams a frame carries (D29c): a rumor's, announcement's, graft's or prune's stream, the streams a
+     * digest or a pull answer names, the streams a probe's hashes and items name, and those of every frame a batch
+     * holds. Read without verifying; asked only in a group where some stream is gated.
+     */
+    private java.util.Set<String> streamsOf(Envelope.Kind kind, Object body) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        try {
+            collectStreams(kind, body, out, 0);
+        } catch (RuntimeException e) {
+            return out; // a body this node made itself; nothing to read is nothing gated
+        }
+        return out;
+    }
+
+    private void collectStreams(Envelope.Kind kind, Object body, java.util.Set<String> out, int depth) {
+        Object decoded = body;
+        if (body instanceof byte[] bytes) {
+            Class<?> type = switch (kind) {
+                case RUMOR -> Bodies.Rumor.class;
+                case DIGEST -> Bodies.Digest.class;
+                case PULL_RESP -> Bodies.PullResp.class;
+                case HAVE -> Bodies.Have.class;
+                case GRAFT -> Bodies.Graft.class;
+                case PRUNE -> Bodies.Prune.class;
+                case PING -> Bodies.Ping.class;
+                case ACK -> Bodies.Ack.class;
+                case BATCH -> Bodies.Batch.class;
+                default -> null;
+            };
+            if (type == null) {
+                return;
+            }
+            decoded = codec.fromWire(bytes, type);
+        }
+        switch (decoded) {
+            case Bodies.Rumor r -> out.add(r.streamId());
+            case Bodies.Graft g -> out.add(g.streamId());
+            case Bodies.Prune p -> out.add(p.streamId());
+            case Bodies.Have h -> addItems(h.items(), out);
+            case Bodies.Ping p -> {
+                addKeys(p.hashes(), out);
+                addItems(p.have(), out);
+            }
+            case Bodies.Ack a -> {
+                addKeys(a.hashes(), out);
+                addItems(a.have(), out);
+            }
+            case Bodies.Digest d -> {
+                addKeys(d.digests(), out);
+                addKeys(d.hashes(), out);
+                if (d.want() != null) {
+                    out.addAll(d.want());
+                }
+                addKeys(d.tree(), out);
+                addKeys(d.ids(), out);
+            }
+            case Bodies.PullResp r -> {
+                addKeys(r.deltas(), out);
+                addKeys(r.remainder(), out);
+            }
+            case Bodies.Batch b -> {
+                if (depth > 0 || b.frames() == null) {
+                    return;
+                }
+                for (byte[] frame : b.frames()) {
+                    Envelope inner = codec.fromWire(frame, Envelope.class);
+                    if (inner != null) {
+                        collectStreams(inner.kind(), inner.body(), out, depth + 1);
+                    }
+                }
+            }
+            case null, default -> { }
+        }
+        out.remove(null);
+    }
+
+    private static void addKeys(Map<String, ?> map, java.util.Set<String> out) {
+        if (map != null) {
+            out.addAll(map.keySet());
+        }
+    }
+
+    private static void addItems(List<Bodies.HaveItem> items, java.util.Set<String> out) {
+        if (items != null) {
+            items.forEach(item -> out.add(item.streamId()));
+        }
     }
 
     // ------------------------------------------------------------ relay paths (group R)
@@ -6889,7 +7053,12 @@ public final class PeerNode implements AutoCloseable {
                             .put(envelope.from(), localMillis());
                 }
                 ProbeDigests probe = asked || probeHashesAlways || runtime.antiEntropyStretched()
-                        ? probeDigests(gossip, gossip.audits(envelope.from())) : ProbeDigests.NONE;
+                        ? probeDigests(gossip, gossip.audits(envelope.from()), envelope.from()) : ProbeDigests.NONE;
+                if (gossip.gated() && hopsTo(runtime.id(), envelope.from()) != 0) {
+                    // D29c: an acknowledgement that crosses a relay carries no stream hash and no item
+                    send(runtime.id(), envelope.from(), Envelope.Kind.ACK, new Bodies.Ack(ping.nonce(), null));
+                    break;
+                }
                 send(runtime.id(), envelope.from(), Envelope.Kind.ACK, new Bodies.Ack(ping.nonce(), null,
                         probe.root(), probe.hashes(), gossip.piggyback(envelope.from())));
             }
@@ -7735,8 +7904,13 @@ public final class PeerNode implements AutoCloseable {
      * root over those, toward any other the text digests' hashes and their root.
      */
     private static ProbeDigests probeDigests(GossipBus gossip, boolean trie) {
-        Map<String, byte[]> hashes = gossip.probeHashes(trie);
-        return new ProbeDigests(hashes == null ? gossip.rootDigest(trie) : null, hashes);
+        return probeDigests(gossip, trie, null);
+    }
+
+    /** {@link #probeDigests(GossipBus, boolean)} toward one member: the streams served to it alone (D29). */
+    private static ProbeDigests probeDigests(GossipBus gossip, boolean trie, PeerId to) {
+        Map<String, byte[]> hashes = gossip.probeHashes(trie, to);
+        return new ProbeDigests(hashes == null ? gossip.rootDigest(trie, to) : null, hashes);
     }
 
     /**
@@ -7772,7 +7946,7 @@ public final class PeerNode implements AutoCloseable {
             return; // the periodic round is on its base period and reconciles what moves
         }
         boolean trie = gossip.audits(from); // the kind the member used toward this node
-        boolean mismatch = hashes != null ? gossip.differs(hashes, trie) : gossip.differs(root, trie);
+        boolean mismatch = hashes != null ? gossip.differs(from, hashes, trie) : gossip.differs(from, root, trie);
         if (!mismatch) {
             return;
         }
@@ -8464,6 +8638,18 @@ public final class PeerNode implements AutoCloseable {
         }
         if (ad.issuer().equals(peerId())) {
             return true; // our own advertisement, flooded back: membership ignores it, and it is never recorded
+        }
+        Map<String, String> required = requiredMemberHints.get(groupAd.group());
+        if (required != null) {
+            for (Map.Entry<String, String> hint : required.entrySet()) {
+                if (!hint.getValue().equals(ad.resourceHints().get(hint.getKey()))) {
+                    // AZ-J-08: a warranted group refuses a candidate that does not advertise wire.authz=1
+                    LOG.log(System.Logger.Level.DEBUG, () -> "group " + groupAd.group().value() + ": "
+                            + ad.issuer().display() + " was refused: it does not advertise " + hint.getKey() + "="
+                            + hint.getValue());
+                    return false;
+                }
+            }
         }
         return switch (groupAd.membershipPolicy()) {
             case OPEN -> true;

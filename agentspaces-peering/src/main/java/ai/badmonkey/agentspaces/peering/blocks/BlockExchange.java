@@ -372,6 +372,9 @@ public final class BlockExchange {
         if (want == null || want.cid() == null) {
             return;
         }
+        if (!runtime.gossip().servesPayload(from, want.cid())) {
+            return; // D29d (SPEC §7.5a): a block a closed space's entry references goes only to its readers
+        }
         Optional<byte[]> held = store.get(want.cid(), clock.millis());
         if (held.isPresent()) {
             runtime.send(from, Envelope.Kind.BLOCK,

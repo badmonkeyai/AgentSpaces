@@ -1546,6 +1546,12 @@ public class AgentSpacesProperties {
         private List<String> seeds = new ArrayList<>();
         private List<SpaceDef> spaces = new ArrayList<>();
         /**
+         * Roles and permissions (srad/authorization.md §7.2): {@code authz.mode: warrants} makes this a warranted
+         * group, whose every space judges each write, take and tag against the signed role book and grants in the
+         * reserved {@code warrants} space. Absent: a legacy group, as before.
+         */
+        private Authz authz = new Authz();
+        /**
          * Who may join (spec §5.1): {@code open} (default) or {@code invite},
          * under which a candidate must present a join credential issued by the
          * founder, or under a delegation the founder signed, in its
@@ -1685,6 +1691,97 @@ public class AgentSpacesProperties {
         public void setSpaces(List<SpaceDef> spaces) {
             this.spaces = spaces;
         }
+
+        public Authz getAuthz() {
+            return authz;
+        }
+
+        public void setAuthz(Authz authz) {
+            this.authz = authz;
+        }
+    }
+
+    /**
+     * A group's roles and permissions (srad/authorization.md §7.2, AZ-G-02, AZ-M-13, AZ-J-02).
+     */
+    public static class Authz {
+
+        /** {@code warrants} for a warranted group; absent or {@code legacy} for a legacy group. */
+        private String mode;
+        /**
+         * This peer's own grants (the configured {@code GrantSource}): the roles hint text, {@code file:<path>} or
+         * {@code env:<NAME>}; typically {@code ${AUTHZ_GRANT:}}, which a launcher renders. Blank: no grant.
+         */
+        private String grant;
+        /**
+         * The default posture of the first role book this peer writes when it is the founder and finds no book:
+         * {@code guarded} (default, D5), {@code closed} or {@code open}.
+         */
+        private String defaultPosture = "guarded";
+
+        /** Whether the group is warranted. */
+        public boolean warranted() {
+            if (mode == null || mode.isBlank() || "legacy".equalsIgnoreCase(mode.trim())) {
+                return false;
+            }
+            if ("warrants".equalsIgnoreCase(mode.trim())) {
+                return true;
+            }
+            throw new IllegalStateException("agentspaces.groups[].authz.mode is warrants or legacy: " + mode);
+        }
+
+        public String getMode() {
+            return mode;
+        }
+
+        public void setMode(String mode) {
+            this.mode = mode;
+        }
+
+        public String getGrant() {
+            return grant;
+        }
+
+        public void setGrant(String grant) {
+            this.grant = grant;
+        }
+
+        public String getDefaultPosture() {
+            return defaultPosture;
+        }
+
+        public void setDefaultPosture(String defaultPosture) {
+            this.defaultPosture = defaultPosture;
+        }
+
+        /**
+         * Further hint keys whose values are delegated credentials this group proves {@code delegation:} subjects from,
+         * beside {@code aspace:join} (srad/authorization.md D25): an application that presents a delegated credential of
+         * its own under another key names it here. Empty: {@code aspace:join} alone.
+         */
+        private List<String> credentialHints = new ArrayList<>();
+        /**
+         * The keys the founder's first role book trusts to sign delegations (D25): raw Ed25519 public keys as 64
+         * lower-case hex characters. A peer presenting a delegated credential under a delegation one of them signed
+         * proves its {@code delegation:} subject. Empty: the founder's delegations alone.
+         */
+        private List<String> delegationKeys = new ArrayList<>();
+
+        public List<String> getCredentialHints() {
+            return credentialHints;
+        }
+
+        public void setCredentialHints(List<String> credentialHints) {
+            this.credentialHints = credentialHints == null ? new ArrayList<>() : credentialHints;
+        }
+
+        public List<String> getDelegationKeys() {
+            return delegationKeys;
+        }
+
+        public void setDelegationKeys(List<String> delegationKeys) {
+            this.delegationKeys = delegationKeys == null ? new ArrayList<>() : delegationKeys;
+        }
     }
 
     /**
@@ -1753,6 +1850,19 @@ public class AgentSpacesProperties {
         private String admission = "group";
         private List<String> allowedAgents = new ArrayList<>();
         private String credentialIssuer = "";
+        /**
+         * In a warranted group, this space's posture in the first role book its founder writes ({@code open},
+         * {@code guarded} or {@code closed}); unset takes the book's default. Ignored in a legacy group.
+         */
+        private String posture;
+
+        public String getPosture() {
+            return posture;
+        }
+
+        public void setPosture(String posture) {
+            this.posture = posture;
+        }
 
         public String getAdmission() {
             return admission;
@@ -3121,6 +3231,20 @@ public class AgentSpacesProperties {
         private boolean gate = false;
         private String space = "constraints";
         private int cacheKeys = 4096;
+        /**
+         * The rule books this peer requires, each with the types it must judge here
+         * ({@code agentspaces.rules.require.<book>=<type>,<type>}; srad/springai-callback-updates.md SCU-R-01): for those
+         * types the gate refuses while the book is not loaded, instead of failing open. Empty by default.
+         */
+        private java.util.Map<String, java.util.List<String>> require = new java.util.LinkedHashMap<>();
+
+        public java.util.Map<String, java.util.List<String>> getRequire() {
+            return require;
+        }
+
+        public void setRequire(java.util.Map<String, java.util.List<String>> require) {
+            this.require = require == null ? new java.util.LinkedHashMap<>() : require;
+        }
 
         public boolean isGate() {
             return gate;

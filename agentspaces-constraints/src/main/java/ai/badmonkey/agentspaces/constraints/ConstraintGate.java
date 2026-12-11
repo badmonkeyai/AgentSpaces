@@ -50,6 +50,11 @@ import java.util.function.Supplier;
  * {@link ConstraintViolated} (24 h lease) once per unit, key, and entry, and logs one line. The gate admits
  * everything when no version is loaded, when the entry names no key it can read, when the space is unreachable,
  * or when the engine throws (FR-9): a rule never stops a worker.
+ *
+ * <p>A peer may {@link #require} a book for some types (srad/springai-callback-updates.md SCU-R-01): for those types
+ * the gate fails closed instead, refusing while no version of the book that names the type is loaded
+ * ({@link Decision#BOOK_MISSING}) and when judging throws ({@link Decision#RULE_ERROR}). Every other type keeps
+ * failing open. {@link #check} answers the same question without recording anything (SCU-R-02).
  */
 public final class ConstraintGate implements AutoCloseable {
 
@@ -60,12 +65,55 @@ public final class ConstraintGate implements AutoCloseable {
     public static final Duration RENEW_EVERY = SUBSCRIPTION.dividedBy(3);
     private long nextRenewMillis = Long.MIN_VALUE;
 
-    /** The gate's answer. */
-    public record Decision(boolean admitted, String unit, String key, String reason) {
-        public static final Decision ADMIT = new Decision(true, "", "", "");
+    /**
+     * The gate's answer. {@code kind} says why a refusal was made (SCU-R-03), so a caller can tell a refusal only an
+     * approval would lift from one nothing will; it is empty when admitted.
+     */
+    public record Decision(boolean admitted, String unit, String key, String reason, String kind, String desk) {
+        /** A rule refused it. */
+        public static final String RULE = "rule";
+        /** A rule refused it for want of a person's approval; an approval would lift it. */
+        public static final String APPROVAL_REQUIRED = "approval-required";
+        /** The approval it carries is for another entry. */
+        public static final String APPROVAL_MISMATCH = "approval-mismatch";
+        /** The approval it carries ran an entry already. */
+        public static final String APPROVAL_USED = "approval-used";
+        /** A book this peer requires for the type is not loaded. */
+        public static final String BOOK_MISSING = "rule-book-missing";
+        /** Judging a type a required book covers threw. */
+        public static final String RULE_ERROR = "rule-error";
+
+        public static final Decision ADMIT = new Decision(true, "", "", "", "", "");
+
+        /**
+         * {@code desk} is the desk whose bound approval would lift an {@link #APPROVAL_REQUIRED} refusal of a unit that
+         * names one (srad/springai-callback-updates.md SCU-S-06), so a graph asks the desk the rule names; empty
+         * otherwise.
+         */
+        public Decision {
+            unit = unit == null ? "" : unit;
+            key = key == null ? "" : key;
+            reason = reason == null ? "" : reason;
+            kind = kind == null || admitted ? "" : kind;
+            desk = desk == null || admitted ? "" : desk;
+        }
+
+        /** A decision that names no desk. */
+        public Decision(boolean admitted, String unit, String key, String reason, String kind) {
+            this(admitted, unit, key, reason, kind, "");
+        }
+
+        /** A decision of kind {@link #RULE} when refused. */
+        public Decision(boolean admitted, String unit, String key, String reason) {
+            this(admitted, unit, key, reason, admitted ? "" : RULE);
+        }
 
         public static Decision refuse(String unit, String key, String reason) {
-            return new Decision(false, unit, key, reason);
+            return new Decision(false, unit, key, reason, RULE);
+        }
+
+        public static Decision refuse(String kind, String unit, String key, String reason) {
+            return new Decision(false, unit, key, reason, kind);
         }
     }
 
@@ -116,6 +164,13 @@ public final class ConstraintGate implements AutoCloseable {
     private final List<Runnable> changeListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     /** How many claim judgements this gate made ({@link #claimJudgements()}). */
     private final java.util.concurrent.atomic.AtomicLong claimJudgements = new java.util.concurrent.atomic.AtomicLong();
+    /** The books this peer requires, each with the simple names of the types it must judge (SCU-R-01). */
+    private final Map<String, Set<String>> required = new ConcurrentHashMap<>();
+    /** Refusals by {@code book/kind} (a refusal of no book counts under {@code -}), and the dry checks (SCU-R-06). */
+    private final Map<String, java.util.concurrent.atomic.AtomicLong> refusals = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong dryChecks = new java.util.concurrent.atomic.AtomicLong();
+    /** Checks the bound approvals of units that name a desk (SCU-R-04); null refuses every bound B. */
+    private volatile ApprovalVerifier approvals;
 
     private ConstraintGate(Space constraints, Authorizer authorizer, String scope, InstantSource clock, String by, int cacheKeys) {
         this.constraints = constraints;
@@ -549,39 +604,268 @@ public final class ConstraintGate implements AutoCloseable {
     /** May this entry be claimed (FR-8)? */
     public Decision beforeClaim(Space.Entry<?> candidate) {
         claimJudgements.incrementAndGet();
-        if (candidate == null || versions.isEmpty()) {
+        if (candidate == null) {
             return Decision.ADMIT;
         }
+        Event e;
+        RuntimeException failure = null;
         try {
-            Event e = Event.of(candidate, Event.Kind.CLAIMED, clock.instant());
-            return decide(e, candidate.entryId().value(), ConstraintViolated.CLAIM);
+            e = Event.of(candidate, Event.Kind.CLAIMED, clock.instant());
         } catch (RuntimeException ex) {
-            warn("gate failed open before a claim: " + ex);
+            e = null;
+            failure = ex;
+        }
+        return judge(e, failure, candidate.type(), candidate.entryId().value(), ConstraintViolated.CLAIM, true);
+    }
+
+    /**
+     * May this taken entry be kept (D10, srad/springai-callback-updates.md §10.6)? The same judgement as
+     * {@link #beforeClaim}, for an entry already taken: a take narrowed to an admitted candidate's key can claim another
+     * entry under that key, and the binder judges what it actually got before acting on it.
+     *
+     * @param entry    the taken value
+     * @param wireType the type the registry names it, or null for the class name
+     * @param entryId  the taken entry's id
+     * @param tags     its tags, or null
+     * @return the decision
+     */
+    public Decision beforeClaim(Object entry, String wireType, String entryId, Map<String, String> tags) {
+        claimJudgements.incrementAndGet();
+        if (entry == null) {
             return Decision.ADMIT;
         }
+        String wire = wireType == null ? entry.getClass().getName() : wireType;
+        Event e;
+        RuntimeException failure = null;
+        try {
+            e = Event.of(wire, entryId == null ? "" : entryId, clock.instant(), entry, tags == null ? Map.of() : tags, Event.Kind.CLAIMED);
+        } catch (RuntimeException ex) {
+            e = null;
+            failure = ex;
+        }
+        return judge(e, failure, wire, entryId == null ? "" : entryId, ConstraintViolated.CLAIM, true);
     }
 
     /** May this result be written (FR-8)? {@code wireType} is the type the registry names it, or null for the class name. */
     public Decision beforeResult(Object result, String wireType, Map<String, String> tags) {
-        if (result == null || versions.isEmpty()) {
+        if (result == null) {
+            return Decision.ADMIT;
+        }
+        String wire = wireType == null ? result.getClass().getName() : wireType;
+        Event e;
+        RuntimeException failure = null;
+        try {
+            e = Event.of(result, wire, tags, clock.instant(), Event.Kind.WRITTEN);
+        } catch (RuntimeException ex) {
+            e = null;
+            failure = ex;
+        }
+        return judge(e, failure, wire, "", ConstraintViolated.RESULT, true);
+    }
+
+    /**
+     * Would the gate admit this entry now (SCU-R-02)? The same judgement as {@link #beforeResult} ({@code kind}
+     * {@code WRITTEN}) or {@link #beforeClaim} ({@code kind} {@code CLAIMED}), from the events the gate holds, but it
+     * records no event, writes no {@link ConstraintViolated}, and logs nothing: a graph asks it before it acts, for
+     * example whether a refund needs a person's approval ({@link Decision#APPROVAL_REQUIRED}).
+     *
+     * @param entry    the entry, or a draft of it
+     * @param wireType the type the registry names it, or null for the class name
+     * @param tags     its tags, or null
+     * @param kind     {@code WRITTEN} to ask about a write, {@code CLAIMED} to ask about a claim
+     * @return the decision the gate would give
+     */
+    public Decision check(Object entry, String wireType, Map<String, String> tags, Event.Kind kind) {
+        dryChecks.incrementAndGet();
+        if (entry == null) {
+            return Decision.ADMIT;
+        }
+        String wire = wireType == null ? entry.getClass().getName() : wireType;
+        Event.Kind k = kind == null ? Event.Kind.WRITTEN : kind;
+        Event e;
+        RuntimeException failure = null;
+        try {
+            e = Event.of(entry, wire, tags == null ? Map.of() : tags, clock.instant(), k);
+        } catch (RuntimeException ex) {
+            e = null;
+            failure = ex;
+        }
+        return judge(e, failure, wire, "", k == Event.Kind.CLAIMED ? ConstraintViolated.CLAIM : ConstraintViolated.RESULT, false);
+    }
+
+    /**
+     * Requires a book for some types on this peer (SCU-R-01): for each of {@code types} (wire or simple names) the gate
+     * refuses while no loaded version of {@code book} names the type, and when judging the type throws, instead of
+     * admitting. Calling it again for a book replaces that book's types; an empty list stops requiring it. A book
+     * whose version names none of its required types (its rules for them not yet replicated, or removed by its author)
+     * counts as missing for them, so the operator's list is the one source of what must be judged.
+     *
+     * @param book  the book
+     * @param types the types the book must judge here
+     * @return this gate
+     */
+    public ConstraintGate require(String book, Collection<String> types) {
+        Objects.requireNonNull(book, "book");
+        Set<String> simple = new LinkedHashSet<>();
+        if (types != null) {
+            for (String t : types) {
+                // a binder may hand {@code a,b} over as one element: each comma-separated name counts
+                for (String one : t == null ? new String[0] : t.split(",")) {
+                    if (!one.isBlank()) {
+                        simple.add(Event.simpleName(one.trim()));
+                    }
+                }
+            }
+        }
+        synchronized (this) {
+            if (simple.isEmpty()) {
+                required.remove(book);
+            } else {
+                required.put(book, Set.copyOf(simple));
+            }
+        }
+        signalChange(); // a take waiting on a book no longer required may proceed
+        return this;
+    }
+
+    /**
+     * Installs the verifier of bound approvals (SCU-R-04). Without one, a B under a unit that names a desk is refused
+     * {@link Decision#APPROVAL_REQUIRED}.
+     *
+     * @param verifier the verifier, or null to remove it
+     * @return this gate
+     */
+    public ConstraintGate approvals(ApprovalVerifier verifier) {
+        this.approvals = verifier;
+        signalChange();
+        return this;
+    }
+
+    /** The verifier of bound approvals, or null when none is installed. */
+    public ApprovalVerifier approvalVerifier() {
+        return approvals;
+    }
+
+    /** The books this peer requires, each with the simple names of its types. */
+    public Map<String, Set<String>> required() {
+        return Map.copyOf(required);
+    }
+
+    /**
+     * The refusals this gate made, by {@code book/kind} ({@code -/kind} for one no book made), dry checks excluded
+     * (SCU-R-06).
+     *
+     * @return the counts
+     */
+    public Map<String, Long> refusalCounts() {
+        Map<String, Long> out = new java.util.TreeMap<>();
+        refusals.forEach((k, v) -> out.put(k, v.get()));
+        return out;
+    }
+
+    /** How many dry checks ({@link #check}) this gate answered. */
+    public long dryChecks() {
+        return dryChecks.get();
+    }
+
+    /**
+     * One judgement: a required book that is missing refuses first; then the gate fails open (no version loaded, or the
+     * event could not be read, or judging threw) unless a required book covers the type, when it fails closed.
+     */
+    private synchronized Decision judge(Event e, RuntimeException failure, String wire, String entryId, String eventKind,
+                                        boolean record) {
+        String simple = e != null ? e.type() : Event.simpleName(wire);
+        String coveredBy = coveringBook(simple);
+        if (coveredBy != null) {
+            Version v = versions.get(coveredBy);
+            if (v == null || !v.names(simple)) {
+                String reason = "rule book " + coveredBy + " is required for " + simple + " and is not loaded";
+                if (record) {
+                    warn(reason);
+                }
+                return counted(coveredBy, Decision.refuse(Decision.BOOK_MISSING, "", "", reason), record);
+            }
+        }
+        if (e == null) {
+            return failed(coveredBy, eventKind, failure, record);
+        }
+        if (versions.isEmpty()) {
             return Decision.ADMIT;
         }
         try {
-            Event e = Event.of(result, wireType == null ? result.getClass().getName() : wireType, tags, clock.instant(), Event.Kind.WRITTEN);
-            return decide(e, "", ConstraintViolated.RESULT);
+            return decide(e, entryId, eventKind, record);
         } catch (RuntimeException ex) {
-            warn("gate failed open before a result: " + ex);
-            return Decision.ADMIT;
+            return failed(coveredBy, eventKind, ex, record);
         }
     }
 
-    private synchronized Decision decide(Event e, String entryId, String eventKind) {
+    private Decision failed(String coveredBy, String eventKind, RuntimeException failure, boolean record) {
+        if (coveredBy == null) {
+            if (record) {
+                warn("gate failed open before a " + eventKind + ": " + failure);
+            }
+            return Decision.ADMIT;
+        }
+        String reason = "judging under required book " + coveredBy + " failed: " + failure;
+        if (record) {
+            warn(reason);
+        }
+        return counted(coveredBy, Decision.refuse(Decision.RULE_ERROR, "", "", reason), record);
+    }
+
+    /** The first required book that covers a type, or null. */
+    private String coveringBook(String simple) {
+        for (Map.Entry<String, Set<String>> r : required.entrySet()) {
+            if (r.getValue().contains(simple)) {
+                return r.getKey();
+            }
+        }
+        return null;
+    }
+
+    private Decision counted(String book, Decision d, boolean record) {
+        if (record && !d.admitted()) {
+            String b = book == null || book.isBlank() ? "-" : book;
+            refusals.computeIfAbsent(b + "/" + d.kind(), k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
+            for (java.util.function.BiConsumer<String, Decision> l : refusalListeners) {
+                try {
+                    l.accept(b, d);
+                } catch (RuntimeException e) {
+                    warn("a refusal listener failed: " + e);
+                }
+            }
+        }
+        return d;
+    }
+
+    private final List<java.util.function.BiConsumer<String, Decision>> refusalListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /**
+     * Runs a listener on every refusal the gate makes (dry checks excluded) with its book ({@code -} for none), for meters
+     * (srad/springai-callback-updates.md SCU-R-06). It runs on the judging thread, under the gate's lock: it must be quick.
+     *
+     * @param listener the listener
+     * @return a handle that removes it
+     */
+    public AutoCloseable onRefusal(java.util.function.BiConsumer<String, Decision> listener) {
+        java.util.function.BiConsumer<String, Decision> l = Objects.requireNonNull(listener, "listener");
+        refusalListeners.add(l);
+        return () -> refusalListeners.remove(l);
+    }
+
+    /** A bound approval to use up once every unit has admitted the entry (review finding 4, 2026-12-10). */
+    private record PendingUse(Version v, Constraint c, String desk, String approval, String hash) {
+    }
+
+    private synchronized Decision decide(Event e, String entryId, String eventKind, boolean record) {
+        List<PendingUse> uses = new ArrayList<>();
         for (Version v : versions.values()) {
             if (!v.names(e.type())) {
                 continue;
             }
             for (Constraint c : v.constraints()) {
-                if (!c.gated()) {
+                // a unit that names a desk says a person decides: judged whatever its enforcement list (finding 11)
+                if (!c.gated() && !c.bound()) {
                     continue;
                 }
                 String simple = e.type();
@@ -589,6 +873,24 @@ public final class ConstraintGate implements AutoCloseable {
                 boolean isA = Guards.matches(e, c.a(), Guards.parse(c.aGuard()));
                 boolean isB = !c.b().isBlank() && Guards.matches(e, c.b(), Guards.parse(c.bGuard()));
                 if (!isA && !isB) {
+                    continue;
+                }
+                if (isB && c.bound()) {
+                    if (!ConstraintViolated.RESULT.equals(eventKind)) {
+                        // D9 (owner 2026-12-10): a bound approval is judged and used where its entry is written; a
+                        // claim of the written entry is not judged again (who may write a B at all is warrants' job,
+                        // AS-132), so a pipeline that takes the approved entry downstream is not refused
+                        continue;
+                    }
+                    // a desk decides this B, entry by entry: A entries on the key do not admit it (SCU-R-04). Checked
+                    // here; used up only after every unit admits, so a later refusal does not burn the approval
+                    Decision d = bound(v, c, e, entryId, eventKind, record, false);
+                    if (!d.admitted()) {
+                        return d;
+                    }
+                    if (record && ConstraintViolated.RESULT.equals(eventKind)) {
+                        uses.add(new PendingUse(v, c, c.desk(), ApprovalBinding.approvalOf(e), ApprovalBinding.hash(e.type(), e.fields())));
+                    }
                     continue;
                 }
                 String key = e.keyValue(c.key());
@@ -599,12 +901,70 @@ public final class ConstraintGate implements AutoCloseable {
                 Marking m = MarkingEngine.mark(single, key, events(key), clock.instant(), decisions(v.book(), key));
                 if (!m.allows(simple)) {
                     String reason = m.explain(simple);
-                    refuse(v, c, key, entryId, eventKind);
-                    return Decision.refuse(c.unit(), key, reason.isBlank() ? simple + " is not enabled" : reason);
+                    if (record) {
+                        refuse(v, c, key, entryId, eventKind);
+                    }
+                    // a refusal a person's approval would lift says so (SCU-R-03); phase 2 adds the approval itself
+                    String kind = isB && c.approvable() ? Decision.APPROVAL_REQUIRED : Decision.RULE;
+                    return counted(v.book(), Decision.refuse(kind, c.unit(), key,
+                            reason.isBlank() ? simple + " is not enabled" : reason), record);
                 }
             }
         }
+        // every unit admitted: use each approval up once (two bound units naming one approval use it once)
+        Set<String> used = new LinkedHashSet<>();
+        for (PendingUse u : uses) {
+            if (!used.add(u.desk() + "|" + u.approval())) {
+                continue;
+            }
+            Decision d = bound(u.v(), u.c(), e, entryId, eventKind, record, true);
+            if (!d.admitted()) {
+                return d;
+            }
+        }
         return Decision.ADMIT;
+    }
+
+    /**
+     * A B under a unit that names a desk (SCU-R-04): admitted only when it carries an approval the verifier accepts for
+     * this entry's hash. A result being written uses the approval up; a claim and a dry check do not. This always fails
+     * closed: a unit that names a desk says a person decides, so a missing verifier, a missing approval or a verifier
+     * that throws refuses.
+     */
+    private Decision bound(Version v, Constraint c, Event e, String entryId, String eventKind, boolean record, boolean consume) {
+        String key = Objects.requireNonNullElse(e.keyValue(c.key()), "");
+        String id = ApprovalBinding.approvalOf(e);
+        String kind;
+        String reason;
+        ApprovalVerifier verifier = approvals;
+        if (id.isEmpty()) {
+            kind = Decision.APPROVAL_REQUIRED;
+            reason = e.type() + " needs an approval of " + c.desk() + " bound to it: ask the desk for this entry and carry "
+                    + ApprovalBinding.FIELD + "=<the ask's invocation id>";
+        } else if (verifier == null) {
+            kind = Decision.APPROVAL_REQUIRED;
+            reason = "no approval verifier on this peer for " + c.desk();
+        } else {
+            ApprovalVerifier.Result r;
+            try {
+                r = verifier.verify(c.desk(), id, ApprovalBinding.hash(e.type(), e.fields()), consume);
+            } catch (RuntimeException ex) {
+                r = new ApprovalVerifier.Result(ApprovalVerifier.Outcome.PENDING, "the approval could not be checked: " + ex);
+            }
+            if (r.accepted()) {
+                return Decision.ADMIT;
+            }
+            kind = switch (r.outcome()) {
+                case MISMATCH -> Decision.APPROVAL_MISMATCH;
+                case USED -> Decision.APPROVAL_USED;
+                default -> Decision.APPROVAL_REQUIRED;
+            };
+            reason = r.reason().isEmpty() ? r.outcome().name().toLowerCase(java.util.Locale.ROOT) : r.reason();
+        }
+        if (record) {
+            refuse(v, c, key, entryId, eventKind);
+        }
+        return counted(v.book(), new Decision(false, c.unit(), key, reason, kind, c.desk()), record);
     }
 
     private void refuse(Version v, Constraint c, String key, String entryId, String eventKind) {

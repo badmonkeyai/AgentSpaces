@@ -59,6 +59,8 @@ public final class Template<T> {
     private final List<TagCondition> tagConditions;
     /** A schema-name condition judged on the record before decoding (v0.1.24): a wire name or a simple name. */
     private final String typeName;
+    /** The peer whose entries alone match, or null for any writer (srad/springai-callback-updates.md SCU-A-05). */
+    private final ai.badmonkey.agentspaces.common.id.PeerId writer;
 
     private record Condition(String field, Matcher matcher, Method accessor) {
     }
@@ -82,10 +84,16 @@ public final class Template<T> {
     }
 
     private Template(Class<T> type, List<Condition> conditions, List<TagCondition> tagConditions, String typeName) {
+        this(type, conditions, tagConditions, typeName, null);
+    }
+
+    private Template(Class<T> type, List<Condition> conditions, List<TagCondition> tagConditions, String typeName,
+                     ai.badmonkey.agentspaces.common.id.PeerId writer) {
         this.type = type;
         this.conditions = conditions;
         this.tagConditions = tagConditions;
         this.typeName = typeName;
+        this.writer = writer;
     }
 
     /**
@@ -95,7 +103,7 @@ public final class Template<T> {
      */
     public Template<T> whereType(String name) {
         Objects.requireNonNull(name, "name");
-        return new Template<>(type, conditions, tagConditions, name);
+        return new Template<>(type, conditions, tagConditions, name, writer);
     }
 
     /** The type-name condition, or null. */
@@ -153,7 +161,7 @@ public final class Template<T> {
         Method accessor = accessorFor(type, field);
         List<Condition> extended = new ArrayList<>(conditions);
         extended.add(new Condition(field, matcher, accessor));
-        return new Template<>(type, List.copyOf(extended), tagConditions, typeName);
+        return new Template<>(type, List.copyOf(extended), tagConditions, typeName, writer);
     }
 
     /**
@@ -171,7 +179,7 @@ public final class Template<T> {
         TagCondition condition = new TagCondition(key, matcher);
         List<TagCondition> extended = new ArrayList<>(tagConditions);
         extended.add(condition);
-        return new Template<>(type, conditions, List.copyOf(extended), typeName);
+        return new Template<>(type, conditions, List.copyOf(extended), typeName, writer);
     }
 
     /**
@@ -186,6 +194,36 @@ public final class Template<T> {
     }
 
     /** Returns the entry type this template matches. */
+    /**
+     * Narrows the template to the entries one peer wrote (srad/springai-callback-updates.md SCU-A-05): a space matches
+     * it against the entry's authenticated writer, the peer whose key signed the record, at the same places it matches
+     * tags and fields (reads, takes, notifications). Content can be copied by any writer; the writer cannot, so a take
+     * that must consume one peer's entry, such as a desk's single-use approval ticket, names that peer here.
+     *
+     * @param peer the writing peer
+     * @return a new template with the condition
+     */
+    public Template<T> writtenBy(ai.badmonkey.agentspaces.common.id.PeerId peer) {
+        Objects.requireNonNull(peer, "peer");
+        return new Template<>(type, conditions, tagConditions, typeName, peer);
+    }
+
+    /** The peer whose entries alone match, or null for any writer. */
+    public ai.badmonkey.agentspaces.common.id.PeerId writer() {
+        return writer;
+    }
+
+    /**
+     * Whether an entry by this writer meets the template's writer condition; true when the template names none. A space
+     * calls it with the record's authenticated issuer; an unknown issuer never meets a named writer.
+     *
+     * @param issuer the entry's writer, or null when unknown
+     * @return whether it matches
+     */
+    public boolean matchesWriter(ai.badmonkey.agentspaces.common.id.AgentId issuer) {
+        return writer == null || issuer != null && writer.equals(issuer.peer());
+    }
+
     public Class<T> type() {
         return type;
     }
@@ -248,7 +286,7 @@ public final class Template<T> {
     @Override
     public String toString() {
         return "Template[" + type.getSimpleName() + ", conditions=" + conditions.size()
-                + ", tagConditions=" + tagConditions.size() + (typeName == null ? "" : ", type=" + typeName) + "]";
+                + ", tagConditions=" + tagConditions.size() + (typeName == null ? "" : ", type=" + typeName) + (writer == null ? "" : ", writer=" + writer) + "]";
     }
 
     private static Method accessorFor(Class<?> type, String field) {

@@ -342,6 +342,22 @@ public final class Authorizers {
     }
 
     /**
+     * Puts a warranted group's authorizer in front of the group's own (srad/authorization.md D3, AZ-E-05): the
+     * {@code WarrantsAuthorizer} answers from the role book and asks the group's membership or OIDC authorizer for
+     * what the book does not name. Call after {@link #register(String, GroupRuntime)}.
+     *
+     * @param groupName the configured group name
+     * @param wrap      builds the warrants authorizer over the group's own
+     * @return the group's authorizer now
+     */
+    Authorizer warrant(String groupName, java.util.function.UnaryOperator<Authorizer> wrap) {
+        Objects.requireNonNull(wrap, "wrap");
+        Authorizer warranted = wrap.apply(forGroup(groupName));
+        byGroup.put(groupName, warranted);
+        return warranted;
+    }
+
+    /**
      * Attaches the token channel to the node under the OIDC profiles: members'
      * hints flow into the {@link OidcAuthorizer} and this node's own token is
      * presented. A no-op under the membership profiles.

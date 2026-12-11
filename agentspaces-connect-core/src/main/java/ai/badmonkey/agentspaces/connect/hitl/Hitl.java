@@ -18,15 +18,11 @@ package ai.badmonkey.agentspaces.connect.hitl;
 import ai.badmonkey.agentspaces.api.ad.AssetCard;
 import ai.badmonkey.agentspaces.connect.AssetInvocations.AssetInvocationResult;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -84,6 +80,12 @@ public final class Hitl {
     public static final String AMENDED_ARGUMENTS = "amendedArguments";
     public static final String DECIDED_AT = "decidedAt";
     public static final String VALID_UNTIL = "validUntil";
+    /**
+     * {@code true} on an approving decision when the desk also wrote an {@link ApprovalTicket} for it
+     * (srad/springai-callback-updates.md SCU-A-02): whoever acts on the approval takes that ticket, so the approval runs
+     * once across the fleet.
+     */
+    public static final String TICKET = "ticket";
 
     public static final String APPROVED = "approved";
     public static final String REJECTED = "rejected";
@@ -181,12 +183,31 @@ public final class Hitl {
      * action is {@code <asset>#<operation>} and the arguments are {@link #argumentsOf} the call's parameters.
      */
     public static String argsHash(String action, String arguments) {
-        try {
-            byte[] d = MessageDigest.getInstance("SHA-256").digest((action + "#" + arguments).getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(d);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
+        return ai.badmonkey.agentspaces.constraints.ApprovalBinding.digest(action, arguments);
+    }
+
+    /**
+     * An ask that binds the desk's decision to one entry (srad/springai-callback-updates.md SCU-A-03): its action is
+     * {@code entry:<SimpleType>} and its arguments the entry's canonical fields ({@code ApprovalBinding}), so a rule
+     * gate checking the written entry finds the decision's {@code argsHash} equal to the entry's. Build it from a
+     * draft of the very entry that will be written; the {@code approval} field the entry later carries is not part
+     * of it.
+     *
+     * @param draft     the entry as it will be written
+     * @param wireType  the type the registry names it, or null for its class name
+     * @param question  the question for the person, rendered by the requester's own template, never by a model
+     * @param requester the asking agent's name
+     * @param within    the wait the requester accepts
+     * @param context   a link back (a run, a case); may be empty
+     * @return the ask
+     */
+    public static HitlClient.Ask boundAsk(Object draft, String wireType, String question, String requester, Duration within,
+                                          String context) {
+        java.util.Objects.requireNonNull(draft, "draft");
+        String type = ai.badmonkey.agentspaces.constraints.ApprovalBinding.typeOf(draft, wireType);
+        return new HitlClient.Ask(ai.badmonkey.agentspaces.constraints.ApprovalBinding.action(type),
+                ai.badmonkey.agentspaces.constraints.ApprovalBinding.argumentsOf(draft, wireType), question, "", requester, "",
+                within, context);
     }
 
     /**
@@ -199,7 +220,14 @@ public final class Hitl {
      * @param validUntil   until when a source accepts it as proof
      */
     public record Decision(String invocationId, String verdict, List<String> by, String proof, String channel, String reason,
-                           String argsHash, String amendedArguments, Instant decidedAt, Instant validUntil, String error) {
+                           String argsHash, String amendedArguments, Instant decidedAt, Instant validUntil, String error,
+                           boolean ticketed) {
+
+        /** A decision whose desk wrote no {@link ApprovalTicket}: the shape before SCU-A-02. */
+        public Decision(String invocationId, String verdict, List<String> by, String proof, String channel, String reason,
+                        String argsHash, String amendedArguments, Instant decidedAt, Instant validUntil, String error) {
+            this(invocationId, verdict, by, proof, channel, reason, argsHash, amendedArguments, decidedAt, validUntil, error, false);
+        }
 
         /** The decision a desk's result carries; a result with {@code ok=false} is a refused ask. */
         public static Decision of(AssetInvocationResult r) {
@@ -213,7 +241,7 @@ public final class Hitl {
             Instant until = instant(m.get(VALID_UNTIL)).orElse(decided == null ? null : decided.plus(DEFAULT_VALIDITY));
             return new Decision(r.invocationId(), m.getOrDefault(VERDICT, ""), by.isBlank() ? List.of() : Arrays.stream(by.split(",")).map(String::strip).toList(),
                     m.getOrDefault(PROOF, ""), m.getOrDefault(CHANNEL, ""), m.getOrDefault(REASON, ""), m.getOrDefault(ARGS_HASH, ""),
-                    m.getOrDefault(AMENDED_ARGUMENTS, ""), decided, until, null);
+                    m.getOrDefault(AMENDED_ARGUMENTS, ""), decided, until, null, "true".equalsIgnoreCase(m.getOrDefault(TICKET, "")));
         }
 
         /** Whether a person approved: approved, or amended (the call then runs with the amended arguments). */

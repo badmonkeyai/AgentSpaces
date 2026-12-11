@@ -1653,6 +1653,10 @@ public final class GoldenVectors {
         // legacy one and the per-entry one of wire.horizon=1. New entries only.
         json.append(horizonModeVectors(stamp, self, record));
 
+        // SPEC §7.5a (v0.1.39 draft): the warrants, the role book, the role grant, the permission grammar and the roles
+        // hint. New entries only, before wire_version.
+        json.append(warrantsVectors(codec, hex, identity, foundingGroup));
+
         // The envelope version every frame carries and every receiver checks first (SPEC §9).
         json.append(number("wire_version", WireCodec.WIRE_VERSION));
 
@@ -2782,6 +2786,344 @@ public final class GoldenVectors {
         }
         lines.values().forEach(line -> out.append(line).append('\n'));
         return out.toString();
+    }
+
+    /** An unchecked mirror of RoleBook (SPEC §7.5a, v0.1.39 draft), for the books the strict reader refuses. */
+    record RawRoleBook(int v, GroupId group, long version, HlcTimestamp issuedAt,
+                       @com.fasterxml.jackson.annotation.JsonProperty("default") String defaultPosture,
+                       List<String> officers, Map<String, ai.badmonkey.agentspaces.api.warrants.RoleBook.CustomRole> roles,
+                       Map<String, ai.badmonkey.agentspaces.api.warrants.RoleBook.SpaceRule> spaces,
+                       @JsonInclude(JsonInclude.Include.NON_NULL) List<String> delegationKeys, PeerId issuer,
+                       byte[] issuerKey, @JsonInclude(JsonInclude.Include.NON_NULL) byte[] sig) {
+        RawRoleBook(int v, GroupId group, long version, HlcTimestamp issuedAt, String defaultPosture, List<String> officers,
+                    Map<String, ai.badmonkey.agentspaces.api.warrants.RoleBook.CustomRole> roles,
+                    Map<String, ai.badmonkey.agentspaces.api.warrants.RoleBook.SpaceRule> spaces, PeerId issuer, byte[] issuerKey,
+                    byte[] sig) {
+            this(v, group, version, issuedAt, defaultPosture, officers, roles, spaces, null, issuer, issuerKey, sig);
+        }
+    }
+
+    /** An unchecked mirror of RoleGrant (SPEC §7.5a, v0.1.39 draft), for the grants the strict reader refuses. */
+    record RawRoleGrant(int v, GroupId group, String subject, List<String> roles, long book, long version,
+                        HlcTimestamp issuedAt, Instant notBefore, Instant notAfter, PeerId issuer, byte[] issuerKey,
+                        @JsonInclude(JsonInclude.Include.NON_NULL) byte[] sig) {
+    }
+
+    /**
+     * SPEC §7.5a (v0.1.39 draft, the warrants): the role book, the role grant, the permission grammar and the roles
+     * hint. New entries only; they go before wire_version. The group is founding_group_id, whose founder is the golden
+     * identity; the officer, the steward and a third member are keys derived from fixed seeds
+     * (sha-256 of "aspace-warrants-golden-<name>"), so every signature is stable across runs. Each record is signed
+     * over the label aspace-warrants-v1 and its encoding without sig.
+     *   warrants_permission_cases     twelve permission texts: the text, its canonical text, its canonical CBOR (two with a
+ *                                 kind that holds '/', D36)
+     *   warrants_permission_malformed refused texts with the position and the expected token
+     *   warrants_role_book_cbor       the founder's book: one officer, roles worker and reporter, spaces jobs, ledger, chat
+     *   warrants_role_book_officers_at_cap_cbor   four officers (the cap)
+     *   warrants_role_book_officers_over_cap_cbor five officers: undecodable
+     *   warrants_role_book_builtin_role_cbor      a custom role named steward: undecodable
+     *   warrants_role_book_sensitive_by_steward_cbor a steward's book with a stamp permission: refused
+     *   warrants_role_book_delegation_keys_cbor   the founder's book v2 trusting one delegation signer key (D25)
+     *   warrants_role_grant_cbor      the founder grants worker to a delegation
+     *   warrants_role_grant_officer_cbor, warrants_role_grant_steward_cbor  founder to officer, officer to steward
+     *   warrants_role_grant_steward_by_steward_cbor  a steward grants steward to the member: valid
+     *   warrants_role_grant_officer_by_steward_cbor  a steward grants officer: refused
+     *   warrants_role_grant_steward_self_cbor        a steward grants steward to itself: refused
+     *   warrants_role_grant_expired_cbor             past notAfter at the judging instant
+     *   warrants_role_grant_officer_delegation_cbor  officer to a delegation: undecodable
+     *   warrants_role_grant_revoke_cbor              a newer, empty grant for the delegation
+     *   warrants_roles_hint           the aspace:roles value carrying warrants_role_grant_cbor
+     *   warrants_cases                each record vector, its signer's standing, the judging instant and the verdict; then
+     *                                 (D36, 2026-12-10) kind cases, record "kind": a permission text, a schema name, whether
+     *                                 the permission's kind covers it, and the kind a refusal names it by ("names", absent
+     *                                 when no kind can)
+     */
+    private static String warrantsVectors(CborCodec codec, HexFormat hex, PeerIdentity founder, GroupId group) throws Exception {
+        assertSameNames(ai.badmonkey.agentspaces.api.warrants.RoleBook.class, RawRoleBook.class);
+        assertSameNames(ai.badmonkey.agentspaces.api.warrants.RoleGrant.class, RawRoleGrant.class);
+        ObjectMapper mapper = new ObjectMapper();
+        StringBuilder json = new StringBuilder();
+        byte[] label = "aspace-warrants-v1".getBytes(StandardCharsets.US_ASCII);
+
+        // the permission grammar
+        List<String> texts = List.of("read ledger", "write results", "take jobs any", "take jobs/Order#v1 own",
+                "read */Note#v1", "write chat/ChatMessage own stamp subject,issuer", "write chat stamp confirm",
+                "op CONNECTOR_SERVE orders", "op DIRECTIVE_ISSUER", "op SPACE_READ ledger",
+                // D36 (2026-12-10): a kind may hold '/', to name a namespaced schema name or its tail
+                "write findings/https://example.org/console#Finding", "take */a2ui/v1/ChatMessage");
+        List<Map<String, Object>> cases = new java.util.ArrayList<>();
+        for (String text : texts) {
+            ai.badmonkey.agentspaces.api.warrants.Permission p = ai.badmonkey.agentspaces.api.warrants.Permission.parse(text);
+            byte[] bytes = codec.toBytes(p);
+            require(codec.fromWire(bytes, ai.badmonkey.agentspaces.api.warrants.Permission.class).equals(p), text + " round-trips");
+            Map<String, Object> c = new java.util.LinkedHashMap<>();
+            c.put("text", text);
+            c.put("canonical", p.text());
+            c.put("cbor", hex.formatHex(bytes));
+            cases.add(c);
+        }
+        json.append("  \"warrants_permission_cases\": ").append(mapper.writeValueAsString(cases)).append(",\n");
+        List<Map<String, Object>> malformed = new java.util.ArrayList<>();
+        for (String text : List.of("", "delete jobs", "read", "write jobs any", "read jobs stamp subject", "write chat stamp",
+                "write chat stamp a,a", "read jobs/", "op FLY", "take jobs any own")) {
+            try {
+                ai.badmonkey.agentspaces.api.warrants.Permission.parse(text);
+                throw new IllegalStateException("'" + text + "' parsed");
+            } catch (ai.badmonkey.agentspaces.api.warrants.PermissionSyntaxException e) {
+                Map<String, Object> c = new java.util.LinkedHashMap<>();
+                c.put("text", text);
+                c.put("position", e.position());
+                c.put("expected", e.expected());
+                malformed.add(c);
+            }
+        }
+        json.append("  \"warrants_permission_malformed\": ").append(mapper.writeValueAsString(malformed)).append(",\n");
+
+        // the signers
+        KeyPair officer = Ed25519.fromSeed(Digests.sha256("aspace-warrants-golden-officer".getBytes(StandardCharsets.UTF_8)));
+        KeyPair steward = Ed25519.fromSeed(Digests.sha256("aspace-warrants-golden-steward".getBytes(StandardCharsets.UTF_8)));
+        KeyPair member = Ed25519.fromSeed(Digests.sha256("aspace-warrants-golden-member".getBytes(StandardCharsets.UTF_8)));
+        java.util.function.Function<KeyPair, PeerId> peerOf = k -> PeerId.fromPublicKey(Ed25519.rawPublicKey(k.getPublic()));
+        java.util.function.Function<KeyPair, byte[]> rawOf = k -> Ed25519.rawPublicKey(k.getPublic());
+        String officerSubject = ai.badmonkey.agentspaces.api.warrants.WarrantRules.peerSubject(peerOf.apply(officer));
+        String stewardSubject = ai.badmonkey.agentspaces.api.warrants.WarrantRules.peerSubject(peerOf.apply(steward));
+        String memberSubject = ai.badmonkey.agentspaces.api.warrants.WarrantRules.peerSubject(peerOf.apply(member));
+        String delegation = ai.badmonkey.agentspaces.api.warrants.WarrantRules.delegationSubject(
+                Digests.sha256("aspace-warrants-golden-delegation".getBytes(StandardCharsets.UTF_8)));
+        String reporterAgent = ai.badmonkey.agentspaces.api.warrants.WarrantRules.agentSubject(new AgentId(peerOf.apply(member), "reporter-1"));
+        Instant notBefore = Instant.parse("2026-01-01T00:00:00Z");
+        Instant notAfter = notBefore.plus(Duration.ofDays(7));
+        Instant judgedAt = Instant.parse("2026-01-02T00:00:00Z");
+        HlcTimestamp founderStamp = new HlcTimestamp(1767225600000L, 0, founder.peerId().value());
+        java.util.function.Function<KeyPair, HlcTimestamp> stampOf = k -> new HlcTimestamp(1767225600000L, 0, peerOf.apply(k).value());
+
+        // the books
+        Map<String, ai.badmonkey.agentspaces.api.warrants.RoleBook.CustomRole> roles = new java.util.LinkedHashMap<>();
+        roles.put("worker", new ai.badmonkey.agentspaces.api.warrants.RoleBook.CustomRole("Takes jobs and posts results",
+                List.of(ai.badmonkey.agentspaces.api.warrants.Permission.parse("take jobs any"),
+                        ai.badmonkey.agentspaces.api.warrants.Permission.parse("write results own"))));
+        roles.put("reporter", new ai.badmonkey.agentspaces.api.warrants.RoleBook.CustomRole("Reads the private ledger",
+                List.of(ai.badmonkey.agentspaces.api.warrants.Permission.parse("read ledger"))));
+        Map<String, ai.badmonkey.agentspaces.api.warrants.RoleBook.SpaceRule> spaces = new java.util.LinkedHashMap<>();
+        spaces.put("jobs", new ai.badmonkey.agentspaces.api.warrants.RoleBook.SpaceRule("guarded", null));
+        spaces.put("ledger", new ai.badmonkey.agentspaces.api.warrants.RoleBook.SpaceRule("closed", null));
+        spaces.put("chat", new ai.badmonkey.agentspaces.api.warrants.RoleBook.SpaceRule("guarded", List.of("subject")));
+        java.util.function.BiFunction<ai.badmonkey.agentspaces.api.warrants.RoleBook, java.util.function.Function<byte[], byte[]>, byte[]> bookBytes =
+                (b, signer) -> codec.toBytes(b.withSig(signer.apply(b.signingBytes())));
+        java.util.function.Function<byte[], byte[]> founderSigns = founder::sign;
+        java.util.function.Function<KeyPair, java.util.function.Function<byte[], byte[]>> keySigns = k -> m -> Ed25519.sign(k.getPrivate(), m);
+
+        Map<String, byte[]> records = new java.util.LinkedHashMap<>();
+        List<Map<String, Object>> verdicts = new java.util.ArrayList<>();
+        java.util.function.Consumer<Object[]> verdict = a -> {
+            Map<String, Object> c = new java.util.LinkedHashMap<>();
+            c.put("vector", a[0]);
+            c.put("record", a[1]);
+            c.put("signer", a[2]);
+            if (a[3] != null) {
+                c.put("now", a[3]);
+            }
+            c.put("verdict", a[4]);
+            c.put("why", a[5]);
+            verdicts.add(c);
+        };
+
+        ai.badmonkey.agentspaces.api.warrants.RoleBook book = new ai.badmonkey.agentspaces.api.warrants.RoleBook(1, group, 1,
+                founderStamp, "guarded", List.of(officerSubject), roles, spaces, founder.peerId(), founder.rawPublicKey(), null);
+        records.put("warrants_role_book_cbor", bookBytes.apply(book, founderSigns));
+        verdict.accept(new Object[] {"warrants_role_book_cbor", "book", "founder", null, "valid", "the founder signs any book"});
+        List<String> four = List.of(officerSubject, stewardSubject, memberSubject,
+                ai.badmonkey.agentspaces.api.warrants.WarrantRules.agentSubject(new AgentId(founder.peerId(), "ops")));
+        ai.badmonkey.agentspaces.api.warrants.RoleBook atCap = new ai.badmonkey.agentspaces.api.warrants.RoleBook(1, group, 2,
+                founderStamp, "guarded", four, roles, spaces, founder.peerId(), founder.rawPublicKey(), null);
+        records.put("warrants_role_book_officers_at_cap_cbor", bookBytes.apply(atCap, founderSigns));
+        verdict.accept(new Object[] {"warrants_role_book_officers_at_cap_cbor", "book", "founder", null, "valid", "four officers, the cap"});
+        List<String> five = new java.util.ArrayList<>(four);
+        five.add(ai.badmonkey.agentspaces.api.warrants.WarrantRules.agentSubject(new AgentId(founder.peerId(), "ops-2")));
+        five.sort(ai.badmonkey.agentspaces.common.codec.CanonicalMaps.KEY_ORDER);
+        records.put("warrants_role_book_officers_over_cap_cbor", rawBook(codec, label, new RawRoleBook(1, group, 2, founderStamp, "guarded",
+                five, roles, spaces, founder.peerId(), founder.rawPublicKey(), null), founderSigns));
+        verdict.accept(new Object[] {"warrants_role_book_officers_over_cap_cbor", "book", "founder", null, "undecodable", "five officers, over the cap of four"});
+        Map<String, ai.badmonkey.agentspaces.api.warrants.RoleBook.CustomRole> builtIn = new java.util.LinkedHashMap<>(roles);
+        builtIn.put("steward", new ai.badmonkey.agentspaces.api.warrants.RoleBook.CustomRole("A second steward",
+                List.of(ai.badmonkey.agentspaces.api.warrants.Permission.parse("take jobs any"))));
+        records.put("warrants_role_book_builtin_role_cbor", rawBook(codec, label, new RawRoleBook(1, group, 2, founderStamp, "guarded",
+                List.of(officerSubject), builtIn, spaces, founder.peerId(), founder.rawPublicKey(), null), founderSigns));
+        verdict.accept(new Object[] {"warrants_role_book_builtin_role_cbor", "book", "founder", null, "undecodable", "a custom role redefines the built-in steward"});
+        Map<String, ai.badmonkey.agentspaces.api.warrants.RoleBook.CustomRole> stamping = new java.util.LinkedHashMap<>(roles);
+        stamping.put("poster", new ai.badmonkey.agentspaces.api.warrants.RoleBook.CustomRole("Posts as a person",
+                List.of(ai.badmonkey.agentspaces.api.warrants.Permission.parse("write chat own stamp subject"))));
+        ai.badmonkey.agentspaces.api.warrants.RoleBook sensitive = new ai.badmonkey.agentspaces.api.warrants.RoleBook(1, group, 2,
+                stampOf.apply(steward), "guarded", List.of(officerSubject), stamping, spaces, peerOf.apply(steward), rawOf.apply(steward), null);
+        records.put("warrants_role_book_sensitive_by_steward_cbor", bookBytes.apply(sensitive, keySigns.apply(steward)));
+        verdict.accept(new Object[] {"warrants_role_book_sensitive_by_steward_cbor", "book", "steward", null, "refused",
+                "sensitive: a steward signs no book with a stamp permission"});
+        // D25 (2026-12-09): a book that trusts a delegation signer key; the key is the third member's, from its fixed seed
+        ai.badmonkey.agentspaces.api.warrants.RoleBook trusting = new ai.badmonkey.agentspaces.api.warrants.RoleBook(1, group, 2,
+                founderStamp, "guarded", List.of(officerSubject), roles, spaces, List.of(hex.formatHex(rawOf.apply(member))),
+                founder.peerId(), founder.rawPublicKey(), null);
+        records.put("warrants_role_book_delegation_keys_cbor", bookBytes.apply(trusting, founderSigns));
+        verdict.accept(new Object[] {"warrants_role_book_delegation_keys_cbor", "book", "founder", null, "valid",
+                "the founder trusts one delegation signer key"});
+
+        // the grants
+        java.util.function.BiFunction<ai.badmonkey.agentspaces.api.warrants.RoleGrant, java.util.function.Function<byte[], byte[]>, byte[]> grantBytes =
+                (g, signer) -> codec.toBytes(g.withSig(signer.apply(g.signingBytes())));
+        ai.badmonkey.agentspaces.api.warrants.RoleGrant worker = new ai.badmonkey.agentspaces.api.warrants.RoleGrant(1, group, delegation,
+                List.of("worker"), 1, 1, founderStamp, notBefore, notAfter, founder.peerId(), founder.rawPublicKey(), null);
+        byte[] workerBytes = grantBytes.apply(worker, founderSigns);
+        records.put("warrants_role_grant_cbor", workerBytes);
+        verdict.accept(new Object[] {"warrants_role_grant_cbor", "grant", "founder", judgedAt.toString(), "valid", "the founder grants worker to a delegation"});
+        records.put("warrants_role_grant_officer_cbor", grantBytes.apply(new ai.badmonkey.agentspaces.api.warrants.RoleGrant(1, group,
+                officerSubject, List.of("officer"), 1, 1, founderStamp, notBefore, notAfter, founder.peerId(), founder.rawPublicKey(), null), founderSigns));
+        verdict.accept(new Object[] {"warrants_role_grant_officer_cbor", "grant", "founder", judgedAt.toString(), "valid",
+                "the founder grants officer to a subject the book lists"});
+        records.put("warrants_role_grant_steward_cbor", grantBytes.apply(new ai.badmonkey.agentspaces.api.warrants.RoleGrant(1, group,
+                stewardSubject, List.of("steward"), 1, 1, stampOf.apply(officer), notBefore, notAfter, peerOf.apply(officer), rawOf.apply(officer), null),
+                keySigns.apply(officer)));
+        verdict.accept(new Object[] {"warrants_role_grant_steward_cbor", "grant", "officer", judgedAt.toString(), "valid", "an officer grants steward"});
+        records.put("warrants_role_grant_steward_by_steward_cbor", grantBytes.apply(new ai.badmonkey.agentspaces.api.warrants.RoleGrant(1, group,
+                memberSubject, List.of("steward"), 1, 1, stampOf.apply(steward), notBefore, notAfter, peerOf.apply(steward), rawOf.apply(steward), null),
+                keySigns.apply(steward)));
+        verdict.accept(new Object[] {"warrants_role_grant_steward_by_steward_cbor", "grant", "steward", judgedAt.toString(), "valid",
+                "a steward grants steward to another subject"});
+        records.put("warrants_role_grant_officer_by_steward_cbor", grantBytes.apply(new ai.badmonkey.agentspaces.api.warrants.RoleGrant(1, group,
+                memberSubject, List.of("officer"), 1, 2, stampOf.apply(steward), notBefore, notAfter, peerOf.apply(steward), rawOf.apply(steward), null),
+                keySigns.apply(steward)));
+        verdict.accept(new Object[] {"warrants_role_grant_officer_by_steward_cbor", "grant", "steward", judgedAt.toString(), "refused",
+                "officer: only the founder or an officer grants officer"});
+        records.put("warrants_role_grant_steward_self_cbor", grantBytes.apply(new ai.badmonkey.agentspaces.api.warrants.RoleGrant(1, group,
+                stewardSubject, List.of("steward"), 1, 2, stampOf.apply(steward), notBefore, notAfter, peerOf.apply(steward), rawOf.apply(steward), null),
+                keySigns.apply(steward)));
+        verdict.accept(new Object[] {"warrants_role_grant_steward_self_cbor", "grant", "steward", judgedAt.toString(), "refused",
+                "self: a steward never grants to itself"});
+        records.put("warrants_role_grant_expired_cbor", grantBytes.apply(new ai.badmonkey.agentspaces.api.warrants.RoleGrant(1, group,
+                reporterAgent, List.of("reporter"), 1, 1, new HlcTimestamp(Instant.parse("2025-12-01T00:00:00Z").toEpochMilli(), 0,
+                founder.peerId().value()), Instant.parse("2025-12-01T00:00:00Z"), Instant.parse("2025-12-08T00:00:00Z"),
+                founder.peerId(), founder.rawPublicKey(), null), founderSigns));
+        verdict.accept(new Object[] {"warrants_role_grant_expired_cbor", "grant", "founder", judgedAt.toString(), "expired",
+                "expired: the judging instant is past notAfter"});
+        records.put("warrants_role_grant_officer_delegation_cbor", rawGrant(codec, label, new RawRoleGrant(1, group, delegation,
+                List.of("officer"), 1, 2, founderStamp, notBefore, notAfter, founder.peerId(), founder.rawPublicKey(), null), founderSigns));
+        verdict.accept(new Object[] {"warrants_role_grant_officer_delegation_cbor", "grant", "founder", judgedAt.toString(), "undecodable",
+                "an officer is never a delegation"});
+        records.put("warrants_role_grant_revoke_cbor", grantBytes.apply(new ai.badmonkey.agentspaces.api.warrants.RoleGrant(1, group, delegation,
+                List.of(), 1, 2, new HlcTimestamp(1767225600000L + 1, 0, founder.peerId().value()), notBefore, notAfter, founder.peerId(),
+                founder.rawPublicKey(), null), founderSigns));
+        verdict.accept(new Object[] {"warrants_role_grant_revoke_cbor", "grant", "founder", judgedAt.toString(), "valid",
+                "a newer, empty grant for the delegation revokes warrants_role_grant_cbor"});
+
+        // every verdict as Java's model gives it
+        for (Map<String, Object> c : verdicts) {
+            String name = (String) c.get("vector");
+            byte[] bytes = records.get(name);
+            ai.badmonkey.agentspaces.api.warrants.WarrantRules.Standing standing = ai.badmonkey.agentspaces.api.warrants.WarrantRules.Standing
+                    .valueOf(((String) c.get("signer")).toUpperCase(java.util.Locale.ROOT));
+            String got;
+            try {
+                if ("book".equals(c.get("record"))) {
+                    ai.badmonkey.agentspaces.api.warrants.RoleBook b = ai.badmonkey.agentspaces.api.warrants.RoleBook.read(bytes);
+                    require(b.verifies(), name + " verifies");
+                    got = ai.badmonkey.agentspaces.api.warrants.WarrantRules.refusal(b, standing, List.of(officerSubject)).isPresent() ? "refused" : "valid";
+                } else {
+                    ai.badmonkey.agentspaces.api.warrants.RoleGrant g = ai.badmonkey.agentspaces.api.warrants.RoleGrant.read(bytes);
+                    require(g.verifies(), name + " verifies");
+                    got = ai.badmonkey.agentspaces.api.warrants.WarrantRules.refusal(g, standing).isPresent() ? "refused"
+                            : g.liveAt(Instant.parse((String) c.get("now"))) ? "valid" : "expired";
+                }
+            } catch (RuntimeException e) {
+                got = "undecodable";
+            }
+            require(got.equals(c.get("verdict")), name + " is " + c.get("verdict") + " (Java says " + got + ")");
+        }
+        // D36 (2026-12-10): whether a permission's kind covers an entry's schema name, and the kind a refusal names it by
+        String chatIri = "https://example.org/agentspaces/a2ui/v1/ChatMessage";
+        String findingIri = "https://example.org/console#Finding";
+        Object[][] kinds = {
+                {"write jobs/Order#v1", "ai.x.Order#v1", "covered", "the tail after a '.'"},
+                {"write chat/ChatMessage", chatIri, "covered", "the tail after a '/'"},
+                {"write chat/" + chatIri, chatIri, "covered", "the full name"},
+                {"write chat/v1/ChatMessage", chatIri, "covered", "a longer tail after a '/'"},
+                {"write findings/console#Finding", findingIri, "covered", "the tail after the last '/'"},
+                {"write chat", chatIri, "covered", "no kind covers every kind but the reserved ones"},
+                {"write chat/ChatMessage#v1", chatIri, "not-covered", "no tail of the name is ChatMessage#v1"},
+                {"write findings/Finding", findingIri, "not-covered", "'#' is no boundary"},
+                {"write chat/Message", chatIri, "not-covered", "a tail starts after a boundary"},
+                {"write files/https://example.org/app/", "https://example.org/app/", "covered",
+                        "the full name; its tail after the last '/' is empty, so a refusal names the full name"},
+                {"write jobs/Kind", "x.Bad,Kind", "not-covered", "no kind can express a name with ','; a refusal names none"},
+                {"write *", ai.badmonkey.agentspaces.api.warrants.WarrantRules.GRANT_TYPE, "not-covered",
+                        "no kind covers every kind but RoleBook and RoleGrant"}};
+        for (Object[] k : kinds) {
+            ai.badmonkey.agentspaces.api.warrants.Permission p = ai.badmonkey.agentspaces.api.warrants.Permission.parse((String) k[0]);
+            String name = (String) k[1];
+            boolean covered = p.kind() == null
+                    ? !name.equals(ai.badmonkey.agentspaces.api.warrants.WarrantRules.BOOK_TYPE)
+                    && !name.equals(ai.badmonkey.agentspaces.api.warrants.WarrantRules.GRANT_TYPE)
+                    : ai.badmonkey.agentspaces.api.warrants.Permission.kindCovers(p.kind(), name);
+            require((covered ? "covered" : "not-covered").equals(k[2]), k[0] + " on " + name + " is " + k[2]);
+            Map<String, Object> c = new java.util.LinkedHashMap<>();
+            c.put("record", "kind");
+            c.put("permission", k[0]);
+            c.put("schemaName", name);
+            c.put("verdict", k[2]);
+            String names = ai.badmonkey.agentspaces.api.warrants.Permission.namingKind(name);
+            if (names != null) {
+                require(ai.badmonkey.agentspaces.api.warrants.Permission.kindCovers(names, name), names + " covers " + name);
+                c.put("names", names);
+            }
+            c.put("why", k[3]);
+            verdicts.add(c);
+        }
+        for (Map.Entry<String, byte[]> r : records.entrySet()) {
+            json.append(field(r.getKey(), hex.formatHex(r.getValue())));
+        }
+        String hint = ai.badmonkey.agentspaces.api.warrants.WarrantRules.hint(List.of(ai.badmonkey.agentspaces.api.warrants.RoleGrant.read(workerBytes)));
+        require(java.util.Arrays.equals(codec.toBytes(ai.badmonkey.agentspaces.api.warrants.WarrantRules.readHint(hint)), codec.toBytes(List.of(
+                ai.badmonkey.agentspaces.api.warrants.RoleGrant.read(workerBytes)))), "the hint carries the grant");
+        json.append(field("warrants_roles_hint", hint));
+        json.append("  \"warrants_cases\": ").append(mapper.writeValueAsString(verdicts)).append(",\n");
+        return json.toString();
+    }
+
+    /** A mirror book's bytes, signed over the label and its encoding without sig, undecodable by the strict reader. */
+    private static byte[] rawBook(CborCodec codec, byte[] label, RawRoleBook unsigned, java.util.function.Function<byte[], byte[]> signer) {
+        byte[] body = codec.toBytes(unsigned);
+        byte[] message = java.util.Arrays.copyOf(label, label.length + body.length);
+        System.arraycopy(body, 0, message, label.length, body.length);
+        RawRoleBook signed = new RawRoleBook(unsigned.v(), unsigned.group(), unsigned.version(), unsigned.issuedAt(), unsigned.defaultPosture(),
+                unsigned.officers(), unsigned.roles(), unsigned.spaces(), unsigned.delegationKeys(), unsigned.issuer(), unsigned.issuerKey(),
+                signer.apply(message));
+        byte[] bytes = codec.toBytes(signed);
+        boolean refused;
+        try {
+            ai.badmonkey.agentspaces.api.warrants.RoleBook.read(bytes);
+            refused = false;
+        } catch (RuntimeException expected) {
+            refused = true;
+        }
+        require(refused, "the mirror book is undecodable");
+        return bytes;
+    }
+
+    /** A mirror grant's bytes, signed over the label and its encoding without sig, undecodable by the strict reader. */
+    private static byte[] rawGrant(CborCodec codec, byte[] label, RawRoleGrant unsigned, java.util.function.Function<byte[], byte[]> signer) {
+        byte[] body = codec.toBytes(unsigned);
+        byte[] message = java.util.Arrays.copyOf(label, label.length + body.length);
+        System.arraycopy(body, 0, message, label.length, body.length);
+        RawRoleGrant signed = new RawRoleGrant(unsigned.v(), unsigned.group(), unsigned.subject(), unsigned.roles(), unsigned.book(),
+                unsigned.version(), unsigned.issuedAt(), unsigned.notBefore(), unsigned.notAfter(), unsigned.issuer(), unsigned.issuerKey(),
+                signer.apply(message));
+        byte[] bytes = codec.toBytes(signed);
+        boolean refused;
+        try {
+            ai.badmonkey.agentspaces.api.warrants.RoleGrant.read(bytes);
+            refused = false;
+        } catch (RuntimeException expected) {
+            refused = true;
+        }
+        require(refused, "the mirror grant is undecodable");
+        return bytes;
     }
 
     private static String field(String name, String value) {

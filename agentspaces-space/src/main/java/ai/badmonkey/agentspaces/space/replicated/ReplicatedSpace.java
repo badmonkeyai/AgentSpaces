@@ -368,6 +368,17 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
      */
     private final java.util.LinkedHashMap<String, Long> collectedAcks = new java.util.LinkedHashMap<>();
     /**
+     * The acknowledged lines of states and claims a rule that judges entries refused on evidence that may be late
+     * (srad/authorization.md AZ-J-07, AZ-Q-REL-02): acknowledged so partners stop re-offering them on every round,
+     * and forgotten when the rule's evidence moves ({@link #evidenceMoved}), so anti-entropy offers them again and they
+     * are judged on the new evidence. Under {@link #lock}.
+     */
+    private final Set<String> admissionAcks = new HashSet<>();
+    /** Set by the admission's evidence listener; the participant forgets {@link #admissionAcks} on its next run. */
+    private volatile boolean evidenceMoved;
+    /** The admission's evidence registration, or null under a rule that does not judge entries. */
+    private volatile AutoCloseable evidenceRegistration;
+    /**
      * When each acknowledgement of a state or claim refused at the door is forgotten (P6, srad/replication-by-entry.md
      * phase 4): once what it refused is past the horizon at which every honest holder collects it. Kept, the line
      * would hold this replica's audited set apart from its partners' for good after they collect, and every round
@@ -794,6 +805,14 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         // name that is already open fails here, loudly, instead of silently
         // stealing the first handle's replication.
         this.local = builder.local;
+        if (!local) {
+            // AZ-E-04 (SPEC §7.5a): a peer that may neither read nor write a closed space attaches no replica of it
+            java.util.Optional<String> refused = admission.refusesAttach(identity.peerId(),
+                    builder.clock.instant().toEpochMilli());
+            if (refused.isPresent()) {
+                throw new IllegalStateException(refused.get());
+            }
+        }
         if (local) {
             // A writer-local space (Builder.local): nobody else reads it, so it registers nothing on the bus, no
             // rumor handler and no anti-entropy state. Its sweep runs from the tick alone.
@@ -831,6 +850,17 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
                 @Override
                 public void matched(PeerId from) {
                     ReplicatedSpace.this.digestMatched(from);
+                }
+
+                // Read secrecy (SPEC §7.5a, D29): whom this space is served to, by the admission's evidence.
+                @Override
+                public ReconcilableState.Serving servingTo(PeerId peer) {
+                    return ReplicatedSpace.this.servingTo(peer);
+                }
+
+                @Override
+                public byte[] acknowledgementsFor(PeerId peer) {
+                    return ReplicatedSpace.this.acknowledgementsFor(peer);
                 }
 
                 // A dial-only member answers a relayed or another member's DIGEST for these entries alone (§9.4).
@@ -916,6 +946,16 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         // Lease lapses and collections fire from the space's own participant as well as from the digest, so they keep
         // time without gossip traffic; the participant wakes only at the earliest deadline (EL-T-09).
         this.dueRegistration = runtime.onDueWall("space:" + builder.name, clock, this::runDue);
+        if (admission.judgesEntries() && !local) {
+            runtime.gossip().gatedStream(streamId); // D29: its serving may vary by member, so relays are checked
+        }
+        if (admission.judgesEntries()) {
+            // AZ-J-07: a moved book or grant re-opens what was refused on the old evidence, from this participant
+            this.evidenceRegistration = admission.onEvidenceChange(() -> {
+                evidenceMoved = true;
+                lowerDue(sweepDue, Long.MIN_VALUE + 1);
+            });
+        }
         // Spec §7.5: a member creates a space by publishing its advertisement. A writer-local space publishes none
         // (see refreshAdvertisement).
         refreshAdvertisement();
@@ -1461,29 +1501,30 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             return writeAs(actor, entry, lease, tags);
         }
 
+        // D29h: a view reads as its own agent, so two agents of one replica may read differently
         @Override
         public <T> Optional<T> read(Template<T> template) {
-            return ReplicatedSpace.this.read(template);
+            return readAs(actor.id(), template);
         }
 
         @Override
         public <T> Optional<T> read(Template<T> template, Duration timeout) {
-            return ReplicatedSpace.this.read(template, timeout);
+            return awaiting(timeout, template, () -> readAs(actor.id(), template));
         }
 
         @Override
         public <T> List<T> readAll(Template<T> template, int limit) {
-            return ReplicatedSpace.this.readAll(template, limit);
+            return readAllAs(actor.id(), template, limit);
         }
 
         @Override
         public <T> List<Issued<T>> readAllIssued(Template<T> template, int limit) {
-            return ReplicatedSpace.this.readAllIssued(template, limit);
+            return readAllIssuedAs(actor.id(), template, ANY_ISSUER, limit);
         }
 
         @Override
         public <T> List<Issued<T>> readAllIssued(Template<T> template, java.util.function.Predicate<AgentId> issuer, int limit) {
-            return ReplicatedSpace.this.readAllIssued(template, issuer, limit);
+            return readAllIssuedAs(actor.id(), template, issuer, limit);
         }
 
         @Override
@@ -1500,7 +1541,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
 
         @Override
         public <T> List<Entry<T>> readAllEntries(Template<T> template, int limit) {
-            return ReplicatedSpace.this.readAllEntries(template, limit);
+            return readAllEntriesAs(actor.id(), template, limit);
         }
 
         @Override
@@ -1530,7 +1571,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         @Override
         public <T> Subscription notify(Template<T> template, SpaceListener<T> listener,
                                        Lease lease) {
-            return ReplicatedSpace.this.notify(template, listener, lease);
+            return notifyAs(actor.id(), template, listener, lease);
         }
 
         @Override
@@ -1990,6 +2031,11 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             // lock of its own which another thread holds while it reads this space (a reduce binding's drain) would
             // otherwise deadlock with this run (2026-11-23). A deadline lowered meanwhile is kept by the minimum.
             sweepIfDue();
+            if (evidenceMoved) {
+                evidenceMoved = false;
+                reconsiderRefused();
+                servingMoved();
+            }
             synchronized (lock) {
                 sweepDue.accumulateAndGet(nextDueLocked(), Math::min);
             }
@@ -2283,7 +2329,16 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         Objects.requireNonNull(entry, "entry");
         Objects.requireNonNull(lease, "lease");
         Objects.requireNonNull(tags, "tags");
-        requireWritable(actor, "write", SpaceAdmission.Scope.WRITE);
+        if (admission.judgesEntries()) {
+            // srad/authorization.md AZ-E-01: a rule that judges entries refuses the write by kind and tags here
+            if (readOnly()) {
+                requireWritable(actor, "write", SpaceAdmission.Scope.WRITE);
+            }
+            requireEntryAdmitted(actor, "write", SpaceAdmission.Scope.WRITE,
+                    new SpaceAdmission.EntryFacts(registerSchema(entry.getClass()), actor.id(), tags, () -> entry));
+        } else {
+            requireWritable(actor, "write", SpaceAdmission.Scope.WRITE);
+        }
         return commitWrite(prepareWrite(actor, entry, lease, tags));
     }
 
@@ -2298,11 +2353,50 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
 
     /** Admission is judged per acting agent (spec §7.5), so two views of one replica can differ. */
     private void requireAdmitted(AgentIdentity actor, String operation, SpaceAdmission.Scope scope) {
-        if (!admits(actor.id(), scope, nowMillis())) {
+        long now = nowMillis();
+        if (!admits(actor.id(), scope, now)) {
             throw new SpaceAdmissionException("agent " + actor.id().encoded()
                     + " is not admitted to " + operation + " on space '" + name
-                    + "' (" + admission + ")");
+                    + "' (" + admission.explain(actor.id(), scope, null, now).orElse(String.valueOf(admission)) + ")");
         }
+    }
+
+    /**
+     * srad/authorization.md AZ-E-01: refuses a local mutation of one entry that a rule judging entries does not admit,
+     * naming the missing permission and the roles that hold it.
+     */
+    private void requireEntryAdmitted(AgentIdentity actor, String operation, SpaceAdmission.Scope scope,
+                                      SpaceAdmission.EntryFacts facts) {
+        long now = nowMillis();
+        if (!admission.admitsEntry(actor.id(), scope, facts, now)) {
+            throw new SpaceAdmissionException("agent " + actor.id().encoded() + " is not admitted to " + operation
+                    + " on space '" + name + "': " + admission.explain(actor.id(), scope, facts, now)
+                    .orElse(String.valueOf(admission)));
+        }
+    }
+
+    /** What a replica knows of a held record for a rule that judges entries (AZ-E-02). */
+    private SpaceAdmission.EntryFacts factsOf(EntryRecord record) {
+        return new SpaceAdmission.EntryFacts(record.type(), record.issuer(), record.tags(),
+                () -> decodeValue(record).orElse(null));
+    }
+
+    /** The facts of a held entry by id, or of an unknown entry (no record held yet) of an unknown writer. */
+    private SpaceAdmission.EntryFacts factsOf(EntryId entryId) {
+        EntryRecord record;
+        synchronized (lock) {
+            record = crdt.state(entryId).map(EntryState::record).orElse(null);
+        }
+        return record == null ? new SpaceAdmission.EntryFacts(null, null, Map.of(), null) : factsOf(record);
+    }
+
+    /** Whether an agent may perform the scope on one entry here now: per entry under a rule that judges entries. */
+    private boolean admitsEntry(AgentId agent, SpaceAdmission.Scope scope, SpaceAdmission.EntryFacts facts,
+                                long nowMillis) {
+        if (!admission.judgesEntries()) {
+            return admits(agent, scope, nowMillis);
+        }
+        return admission.admitsEntry(agent, scope, facts, nowMillis);
     }
 
     /** Whether an agent may perform the scope here now (spec §7.5): WRITE for records, TAKE for claims and completions. */
@@ -2599,6 +2693,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             }
             valueCache.put(prepared.entryId(), prepared.value());
             indexCredential(prepared.entryId());
+            bindPayload(prepared.signed().payloadRef()); // D29d
             /**
              * Builds a signed state DTO for the entry: {@link SpaceWire.EntryStateDto}
              * plus a signature by this node over the mutable state. The local node is
@@ -2617,7 +2712,46 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
 
     @Override
     public <T> Optional<T> read(Template<T> template) {
+        return readAs(issuer, template);
+    }
+
+    /**
+     * D29h (SPEC §7.5a Read secrecy): the judgement of one agent's local read. Null when the agent reads every entry,
+     * which is every space but a {@code closed} one of a warranted group; else the test of each entry. An agent that may
+     * read no entry of the space and holds no entry of its own here is refused at once, naming what it needs, and the
+     * rule counts the refusal. D44: an agent always reads the entries it issued itself, so one that holds an entry of
+     * its own reads those, as this replica holds them.
+     */
+    private java.util.function.Predicate<EntryRecord> readable(AgentId agent, String operation) {
+        if (!admission.judgesEntries()) {
+            return null;
+        }
+        long now = nowMillis();
+        if (admission.readsAll(agent, now)) {
+            return null;
+        }
+        if (!issuedAny(agent) && !admission.readsAny(agent, now)) {
+            throw new SpaceAdmissionException("agent " + agent.encoded() + " is not admitted to " + operation
+                    + " on space '" + name + "': " + admission.explainRead(agent, now).orElse(String.valueOf(admission)));
+        }
+        return record -> admission.admitsRead(agent, factsOf(record), now);
+    }
+
+    /** D44: whether this replica holds a live entry the agent issued itself. */
+    private boolean issuedAny(AgentId agent) {
+        synchronized (lock) {
+            for (EntryRecord record : liveRecords(null)) {
+                if (agent.equals(record.issuer())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private <T> Optional<T> readAs(AgentId agent, Template<T> template) {
         Objects.requireNonNull(template, "template");
+        java.util.function.Predicate<EntryRecord> readable = readable(agent, "read");
         registerSchema(template.type());
         // Snapshot the candidate records under the lock, then decode outside it.
         // decodeIfMatches never waits on the network (P7): a missing block only
@@ -2628,6 +2762,9 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             candidates = availableRecords(candidateType(template));
         }
         for (EntryRecord record : candidates) {
+            if (readable != null && !readable.test(record)) {
+                continue;
+            }
             Optional<T> value = decodeIfMatches(template, record);
             if (value.isPresent()) {
                 return value;
@@ -2643,10 +2780,15 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
 
     @Override
     public <T> List<T> readAll(Template<T> template, int limit) {
+        return readAllAs(issuer, template, limit);
+    }
+
+    private <T> List<T> readAllAs(AgentId agent, Template<T> template, int limit) {
         Objects.requireNonNull(template, "template");
         if (limit <= 0) {
             throw new IllegalArgumentException("limit must be positive: " + limit);
         }
+        java.util.function.Predicate<EntryRecord> readable = readable(agent, "read");
         registerSchema(template.type());
         // Snapshot under the lock, decode outside it; entries whose block has not
         // arrived are skipped this time (see read()).
@@ -2656,6 +2798,9 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         }
         List<T> results = new ArrayList<>();
         for (EntryRecord record : candidates) {
+            if (readable != null && !readable.test(record)) {
+                continue;
+            }
             decodeIfMatches(template, record).ifPresent(results::add);
             if (results.size() == limit) {
                 break;
@@ -2680,11 +2825,17 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
      */
     @Override
     public <T> List<Issued<T>> readAllIssued(Template<T> template, java.util.function.Predicate<AgentId> issuer, int limit) {
+        return readAllIssuedAs(this.issuer, template, issuer, limit);
+    }
+
+    private <T> List<Issued<T>> readAllIssuedAs(AgentId agent, Template<T> template,
+                                                java.util.function.Predicate<AgentId> issuer, int limit) {
         Objects.requireNonNull(template, "template");
         Objects.requireNonNull(issuer, "issuer");
         if (limit <= 0) {
             throw new IllegalArgumentException("limit must be positive: " + limit);
         }
+        java.util.function.Predicate<EntryRecord> readable = readable(agent, "read");
         registerSchema(template.type());
         List<EntryRecord> candidates;
         synchronized (lock) {
@@ -2695,6 +2846,9 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         List<Issued<T>> results = new ArrayList<>();
         for (EntryRecord record : candidates) {
             if (issuer != ANY_ISSUER && (record.issuer() == null || !issuer.test(record.issuer()))) {
+                continue;
+            }
+            if (readable != null && !readable.test(record)) {
                 continue;
             }
             decodeIfMatches(template, record).ifPresent(value ->
@@ -2815,10 +2969,15 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
 
     @Override
     public <T> List<Entry<T>> readAllEntries(Template<T> template, int limit) {
+        return readAllEntriesAs(issuer, template, limit);
+    }
+
+    private <T> List<Entry<T>> readAllEntriesAs(AgentId agent, Template<T> template, int limit) {
         Objects.requireNonNull(template, "template");
         if (limit <= 0) {
             throw new IllegalArgumentException("limit must be positive: " + limit);
         }
+        java.util.function.Predicate<EntryRecord> readable = readable(agent, "read");
         registerSchema(template.type());
         // Issue #16 §9.2: the readAll visibility rule (live, unclaimed, decodable
         // now) over the records this replica holds; the attestation is read
@@ -2835,6 +2994,9 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         }
         List<Entry<T>> results = new ArrayList<>();
         for (EntryRecord record : candidates) {
+            if (readable != null && !readable.test(record)) {
+                continue;
+            }
             decodeIfMatches(template, record).ifPresent(value ->
                     results.add(EntryView.of(record, value, attested.contains(record.entryId())
                             ? Attestation.AGENT_ATTESTED : Attestation.PEER_ASSERTED)));
@@ -2963,13 +3125,21 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
 
     @Override
     public <T> Subscription notify(Template<T> template, SpaceListener<T> listener, Lease lease) {
+        return notifyAs(issuer, template, listener, lease);
+    }
+
+    /**
+     * A subscription of one agent (D29h): its events leave out the entries that agent may not read, judged at each
+     * event, so a read granted later shows the next ones.
+     */
+    private <T> Subscription notifyAs(AgentId agent, Template<T> template, SpaceListener<T> listener, Lease lease) {
         Objects.requireNonNull(template, "template");
         Objects.requireNonNull(listener, "listener");
         Objects.requireNonNull(lease, "lease");
         // A subscription declares interest in a type: register it so replicated
         // deltas of that type decode into events on this replica.
         registerSchema(template.type());
-        Sub sub = new Sub(template, listener, localMillis() + lease.duration().toMillis());
+        Sub sub = new Sub(agent, template, listener, localMillis() + lease.duration().toMillis());
         subscriptions.add(sub);
         return sub;
     }
@@ -2984,6 +3154,10 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             reconcileRegistration.close();
             dueRegistration.close();
             keyInstalls.close();
+            AutoCloseable evidence = evidenceRegistration;
+            if (evidence != null) {
+                evidence.close();
+            }
         } catch (Exception e) {
             throw new IllegalStateException("failed deregistering space '" + name + "'", e);
         }
@@ -3235,7 +3409,11 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             record Candidate<V>(EntryRecord entry, V value, double bid) {
             }
             List<Candidate<T>> candidates = new ArrayList<>();
+            boolean judged = admission.judgesEntries();
             for (EntryRecord record : liveRecords(candidateType(template))) {
+                if (judged && !admission.admitsEntry(holder, SpaceAdmission.Scope.TAKE, factsOf(record), now)) {
+                    continue; // srad/authorization.md AZ-E-01: an entry this agent may not take is no candidate
+                }
                 Optional<T> value = decodeIfMatches(template, record);
                 if (value.isEmpty()) {
                     continue;
@@ -3394,9 +3572,22 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         // needs the TAKE scope, like the claim it finishes); on a read-only
         // space a bare completion of work already held may still land, but its
         // result is a write and is refused like any other.
-        requireAdmitted(actor, "complete", SpaceAdmission.Scope.TAKE);
+        if (admission.judgesEntries()) {
+            requireEntryAdmitted(actor, "complete", SpaceAdmission.Scope.TAKE, factsOf(t.entryId()));
+        } else {
+            requireAdmitted(actor, "complete", SpaceAdmission.Scope.TAKE);
+        }
         if (result != null) {
-            requireWritable(actor, "complete with result", SpaceAdmission.Scope.WRITE);
+            if (admission.judgesEntries()) {
+                if (readOnly()) {
+                    requireWritable(actor, "complete with result", SpaceAdmission.Scope.WRITE);
+                }
+                Object written = result;
+                requireEntryAdmitted(actor, "complete with result", SpaceAdmission.Scope.WRITE,
+                        new SpaceAdmission.EntryFacts(registerSchema(result.getClass()), actor.id(), tags, () -> written));
+            } else {
+                requireWritable(actor, "complete with result", SpaceAdmission.Scope.WRITE);
+            }
         }
         if (t.provisional && t.lost) {
             throw new LeaseExpiredException("provisional take of entry " + t.entryId() + " lost its race; its work is void");
@@ -3740,7 +3931,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             }
         }
         if (runtime.revocationView().refuses(displaced.holder(), claimKey(proof), stateSigningTime(dto, null))
-                || !admits(displaced.holder(), SpaceAdmission.Scope.TAKE, nowMillis())
+                || !admitsEntry(displaced.holder(), SpaceAdmission.Scope.TAKE, factsOf(dto.record()), nowMillis())
                 || !id.equals(dto.record().spaceId())
                 || !verifyState(dto, proof, true)) {
             return;
@@ -4267,6 +4458,11 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             // activity (IDLE-WORK items 6 and 8). The merge keeps the held record, so equality is exact.
             EntryState before = crdt.state(entryId).orElse(null);
             EntryState incoming = dto.toState();
+            if (!dto.completed() && admission.judgesEntries()) {
+                // D29i: a state that is not completed is signed by the record's issuer (§11a.4), so the merge of these
+                // is the state the writer itself wrote, whatever a reader later did to the entry
+                writerStates.merge(entryId, incoming, EntryState::merge);
+            }
             changed = before == null || !before.merge(incoming).equals(before);
             if (changed) {
                 setCrdt(crdt.merge(entryId, incoming), entryId);
@@ -4289,6 +4485,9 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             isNew = !wasKnown;
             if (isNew && blocks != null && dto.record().payloadRef() != null && !isBulkRef(dto.record())) {
                 blocks.retain(dto.record().payloadRef()); // LB-B-04
+            }
+            if (isNew) {
+                bindPayload(dto.record().payloadRef()); // D29d
             }
             EntryState merged = crdt.state(entryId).orElseThrow();
             nowCompleted = !wasCompleted && merged.completed();
@@ -4477,6 +4676,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         }
         AgentId actor = record.issuer();
         SpaceAdmission.Scope scope = SpaceAdmission.Scope.WRITE;
+        EntryRecord judged = record;
         synchronized (lock) {
             EntryState local = crdt.state(record.entryId()).orElse(null);
             if (local != null) {
@@ -4487,6 +4687,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
                     }
                     actor = claim.claim().holder();
                     scope = SpaceAdmission.Scope.TAKE;
+                    judged = local.record(); // the entry the holder took, as this replica holds it
                 } else if (dto.completed()
                         || dto.leaseStamp().compareTo(local.lease().stamp()) <= 0) {
                     return true; // already-known state, or a withdrawal: no privilege
@@ -4494,10 +4695,17 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
                 // Otherwise a renewal: the issuer must still be admitted to write.
             }
         }
-        if (admits(actor, scope, nowMillis())) {
+        SpaceAdmission.EntryFacts facts = admission.judgesEntries() ? factsOf(judged) : null;
+        if (admitsEntry(actor, scope, facts, nowMillis())) {
             return true;
         }
-        if (admission.strikesOnRefusal()) {
+        boolean strikes = facts == null ? admission.strikesOnRefusal()
+                : admission.strikesOnRefusal(actor, facts, nowMillis());
+        if (facts != null && !strikes) {
+            acknowledgeAdmissionRefusal(record.entryId(), "e:" + record.entryId().value() + "=" + stateHash(dto.toState()),
+                    SpaceStateCrdt.collectionHorizon(dto.toState(), maxLeaseMillis()));
+        }
+        if (strikes) {
             // The record (or claim) is authentic, so the refusal is attributable,
             // and the rule rests on local configuration that cannot be late.
             report(actor.peer(), (scope == SpaceAdmission.Scope.TAKE
@@ -4751,8 +4959,14 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         // an AUTHORIZER rule may consult a cache; under a rule whose evidence
         // can be late (CREDENTIAL, AUTHORIZER) the claim is dropped silently and
         // anti-entropy re-offers it once the evidence is here.
-        boolean admitted = admits(claim.claim().holder(), SpaceAdmission.Scope.TAKE, nowMillis());
+        boolean admitted = admission.judgesEntries()
+                ? admission.admitsEntry(claim.claim().holder(), SpaceAdmission.Scope.TAKE, factsOf(entryId), nowMillis())
+                : admits(claim.claim().holder(), SpaceAdmission.Scope.TAKE, nowMillis());
         if (!admitted && !admission.strikesOnRefusal()) {
+            if (admission.judgesEntries()) {
+                acknowledgeAdmissionRefusal(entryId, "c:" + entryId.value() + "=" + claimHash(claim.claim()),
+                        claim.claim().expiresAtMillis() + SpaceStateCrdt.lapsedKeepMillis(maxLeaseMillis()));
+            }
             return false;
         }
         String violation = null;
@@ -5009,6 +5223,63 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             displacedOwn.put(entryId, new Reoffer(lost, localMillis()));
             anyDisplacedOwn = true;
             reofferDue = true;
+        }
+    }
+
+    /**
+     * Acknowledges a state or claim a rule that judges entries refused on evidence that may be late (AZ-J-07,
+     * AZ-Q-REL-02): partners stop re-offering it on every round, the line is forgotten past its collection horizon,
+     * and sooner when the evidence moves ({@link #reconsiderRefused}).
+     */
+    private void acknowledgeAdmissionRefusal(EntryId entryId, String line, long horizon) {
+        synchronized (lock) {
+            if (acknowledge(entryId, line)) {
+                if (admissionAcks.size() >= 2 * REFUSED_ACK_CAP) {
+                    admissionAcks.retainAll(refusedAckOrder.keySet()); // the cap and the sweep let the others go
+                }
+                admissionAcks.add(line);
+                forgetRefusedAfter(line, horizon);
+                bump();
+            }
+        }
+    }
+
+    /**
+     * Forgets every acknowledgement of an admission refusal (AZ-J-07): the rule's evidence moved (a book or a grant
+     * arrived, a grant became live or lapsed), so anti-entropy offers those states and claims again and each is judged
+     * on the new evidence. A late grant thus heals on the next round after it arrives.
+     */
+    private void reconsiderRefused() {
+        synchronized (lock) {
+            if (admissionAcks.isEmpty()) {
+                return;
+            }
+            for (String line : admissionAcks) {
+                EntryId entryId = refusedAckOrder.remove(line);
+                if (entryId != null) {
+                    crdt = crdt.withoutAck(entryId, line);
+                    collectedAcks.remove(line);
+                    unscheduleRefused(line);
+                }
+            }
+            admissionAcks.clear();
+            reconsidered.incrementAndGet();
+            bump();
+        }
+    }
+
+    /** How many times admission refusals were reconsidered on moved evidence (AZ-J-07), for tests. */
+    private final java.util.concurrent.atomic.AtomicLong reconsidered = new java.util.concurrent.atomic.AtomicLong();
+
+    /** How many times this replica forgot its admission refusals because the evidence moved (AZ-J-07). */
+    public long admissionReconsiderations() {
+        return reconsidered.get();
+    }
+
+    /** How many admission refusals this replica holds acknowledged now (AZ-Q-REL-02). */
+    public int admissionRefusalsAcknowledged() {
+        synchronized (lock) {
+            return admissionAcks.size();
         }
     }
 
@@ -5416,7 +5687,186 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         synchronized (lock) {
             snapshot = crdt;
         }
+        if (admission.judgesEntries() && admission.dropBox(identity.peerId(), nowMillis())) {
+            return dropBoxDigest(snapshot);
+        }
         return snapshot.legacyDigest();
+    }
+
+    // ------------------------------------------------------------- read secrecy (SPEC §7.5a, srad/authorization.md D29)
+
+    /**
+     * How this replica serves the space to a member now (D29): the admission's answer for this peer and the member.
+     * Every space whose rule does not judge entries is served to everyone without asking.
+     *
+     * @param peer the member
+     * @return the serving
+     */
+    public ReconcilableState.Serving servingTo(PeerId peer) {
+        if (!admission.judgesEntries()) {
+            return ReconcilableState.Serving.FULL;
+        }
+        return admission.serving(identity.peerId(), peer, nowMillis());
+    }
+
+    /**
+     * The acknowledgements a reader offers a drop box's writer in place of its digest (D29b): an {@code e:} line for
+     * each entry the writer's peer wrote that this replica holds, sorted as a digest's lines, and nothing else. The
+     * writer learns that its entries arrived and nothing of anyone else's. Each line names the hash of the state the
+     * writer itself wrote (D29i), never this replica's current hash, so a later take or completion here changes nothing
+     * the writer sees. Public for tests and diagnostics.
+     *
+     * @param peer the drop box's writer
+     * @return the lines, UTF-8
+     */
+    public byte[] acknowledgementsFor(PeerId peer) {
+        java.util.TreeSet<String> lines = new java.util.TreeSet<>();
+        synchronized (lock) {
+            crdt.forEachHeld((entryId, state, stateHash, claim, claimHash) -> {
+                if (state != null && peer.equals(state.record().issuer().peer())) {
+                    EntryState written = writerStates.get(entryId);
+                    if (written != null) {
+                        lines.add("e:" + entryId.value() + "=" + SpaceStateCrdt.stateHash(written));
+                    }
+                }
+            });
+        }
+        StringBuilder sb = new StringBuilder();
+        lines.forEach(line -> sb.append(line).append('\n'));
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Own entries a reader acknowledged in a drop box (D29b), with the state hash each was acknowledged at: the digest
+     * leaves them out until this replica's own state of them moves (a renewal, a withdrawal). Guarded by {@link #lock}.
+     */
+    private final Map<EntryId, String> dropAcked = new HashMap<>();
+
+    /**
+     * D29i: per entry, the merge of the states its writer signed (every state that is not completed), the state the
+     * writer itself holds; only in a space whose rule judges entries. Guarded by {@link #lock}; forgotten at collection.
+     */
+    private final Map<EntryId, EntryState> writerStates = new HashMap<>();
+
+    /** The members served at the last evidence change, so a member newly served gets a targeted round (D29). */
+    private final Set<PeerId> servedAtEvidence = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /**
+     * A drop box's digest (D29b): an {@code e:} line for each entry this peer wrote that no reader has acknowledged at
+     * its current state, and nothing else. Empty, hence equal to the empty digest a reader opens with, once every own
+     * entry has arrived.
+     */
+    private byte[] dropBoxDigest(SpaceStateCrdt snapshot) {
+        PeerId self = identity.peerId();
+        java.util.TreeSet<String> lines = new java.util.TreeSet<>();
+        synchronized (lock) {
+            snapshot.forEachHeld((entryId, state, stateHash, claim, claimHash) -> {
+                if (state != null && self.equals(state.record().issuer().peer())
+                        && !stateHash.equals(dropAcked.get(entryId))) {
+                    lines.add("e:" + entryId.value() + "=" + stateHash);
+                }
+            });
+        }
+        StringBuilder sb = new StringBuilder();
+        lines.forEach(line -> sb.append(line).append('\n'));
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * A drop box's answer to a reader's acknowledgements (D29b): the state of every own entry the reader did not name
+     * and no reader acknowledged at its current state, and of every own entry the reader named at another state (its
+     * copy may be older). Every own entry the reader named counts as acknowledged at this replica's current state from
+     * then on, so the digest stops offering it. Nothing but this peer's own entries ever goes.
+     */
+    private ReconcilableState.Bounded dropBoxDelta(byte[] remoteDigest, long budget, boolean first) {
+        Set<String> remote = remoteLines(remoteDigest);
+        Map<String, String> named = new HashMap<>();
+        for (String line : remote) {
+            int eq = line.indexOf('=');
+            if (line.startsWith("e:") && eq > 2) {
+                named.put(line.substring(2, eq), line.substring(eq + 1));
+            }
+        }
+        PeerId self = identity.peerId();
+        List<Offer> offers = new ArrayList<>();
+        synchronized (lock) {
+            boolean[] moved = {false};
+            crdt.forEachHeld((entryId, state, stateHash, claim, claimHash) -> {
+                if (state == null || !self.equals(state.record().issuer().peer())) {
+                    return;
+                }
+                String theirs = named.get(entryId.value());
+                SpaceWire.EntryStateDto signed = signedStates.get(entryId);
+                if (theirs == null) {
+                    if (!stateHash.equals(dropAcked.get(entryId)) && signed != null) {
+                        offers.add(new Offer(entryId, signed, state.present(), null));
+                    }
+                    return;
+                }
+                if (!theirs.equals(stateHash) && signed != null) {
+                    offers.add(new Offer(entryId, signed, state.present(), null));
+                }
+                if (!stateHash.equals(dropAcked.put(entryId, stateHash))) {
+                    moved[0] = true;
+                }
+            });
+            dropAcked.keySet().removeIf(entryId -> crdt.state(entryId).isEmpty());
+            if (moved[0]) {
+                bump();
+            }
+        }
+        if (offers.isEmpty()) {
+            return new ReconcilableState.Bounded(new byte[0], 0);
+        }
+        dropBoxAnswers.incrementAndGet();
+        return bounded(offers, budget, first);
+    }
+
+    private final java.util.concurrent.atomic.AtomicLong dropBoxAnswers = new java.util.concurrent.atomic.AtomicLong();
+
+    /** Answers this replica gave a reader as a drop box (D29b), each carrying only its own entries; for tests. */
+    public long dropBoxAnswers() {
+        return dropBoxAnswers.get();
+    }
+
+    /**
+     * Ties a payload held outside the space (a block CID or a content root) to this space's stream on the bus, so its
+     * bytes are served as the space is (D29d): only in a space whose rule judges entries, the warrants.
+     */
+    private void bindPayload(String ref) {
+        if (ref != null && admission.judgesEntries() && !local) {
+            runtime.gossip().bindPayload(ref, streamId);
+        }
+    }
+
+    /** Whether this replica is a drop box now (D29b): its peer may write the closed space and may not read it. */
+    public boolean dropBox() {
+        return admission.judgesEntries() && admission.dropBox(identity.peerId(), nowMillis());
+    }
+
+    /**
+     * The warrants moved (D29): the digest is taken again, since a drop box's lines and a member's serving may have
+     * changed, and each member now served (as a reader, or as a drop box this replica collects from) that was not at
+     * the last change gets a targeted round at once, so a grant that arrives starts the flow within one round.
+     */
+    private void servingMoved() {
+        synchronized (lock) {
+            bump();
+        }
+        Set<PeerId> now = new HashSet<>();
+        for (PeerId member : runtime.sampler().members()) {
+            ReconcilableState.Serving serving = servingTo(member);
+            if (serving == ReconcilableState.Serving.FULL || serving == ReconcilableState.Serving.COLLECT) {
+                now.add(member);
+            }
+        }
+        for (PeerId member : now) {
+            if (!servedAtEvidence.contains(member)) {
+                runtime.gossip().antiEntropyWith(member);
+            }
+        }
+        servedAtEvidence.retainAll(now);
+        servedAtEvidence.addAll(now);
     }
 
     /**
@@ -5615,6 +6065,9 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
      */
     ReconcilableState.Bounded deltaFor(byte[] remoteDigest, long budget, boolean first) {
         sweepIfDue(); // spec §7.3: never offer a tombstone we would collect ourselves
+        if (dropBox()) {
+            return dropBoxDelta(remoteDigest, budget, first); // D29b: own entries only
+        }
         Set<String> remote = remoteLines(remoteDigest);
         List<Offer> offers = new ArrayList<>();
         synchronized (lock) {
@@ -5844,6 +6297,9 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
 
     byte[] deltaFor(byte[] remoteDigest) { // package-private for tests
         sweepIfDue(); // spec §7.3: never offer a tombstone we would collect ourselves
+        if (dropBox()) {
+            return dropBoxDelta(remoteDigest, Long.MAX_VALUE, true).delta(); // D29b: own entries only
+        }
         Set<String> remote = remoteLines(remoteDigest);
         List<SpaceWire.EntryStateDto> states = new ArrayList<>();
         Map<String, SpaceWire.SignedClaim> missingClaims = new HashMap<>();
@@ -6221,8 +6677,8 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
     private Map<String, Boolean> askAuthorizer(List<Map.Entry<String, SpaceWire.SignedClaim>> claimList,
                                                boolean[] claimVerified, List<SpaceWire.EntryStateDto> stateList,
                                                Prechecked[] checked) {
-        if (admission.rule() != SpaceAdvertisement.Admission.AUTHORIZER) {
-            return null;
+        if (admission.rule() != SpaceAdvertisement.Admission.AUTHORIZER || admission.judgesEntries()) {
+            return null; // a rule that judges entries is asked per entry, under the lock (AZ-E-02)
         }
         long now = nowMillis();
         Map<String, Boolean> answers = new HashMap<>();
@@ -6357,6 +6813,10 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             return false;
         }
         if (!template.matchesType(record.type())) {
+            return false;
+        }
+        // the writer is on the signed record, so a template naming one never decodes another's entry (SCU-A-05)
+        if (!template.matchesWriter(record.issuer())) {
             return false;
         }
         // Issue #16 §9.2 matching order: type, tags, then decode and fields. The
@@ -6803,6 +7263,13 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             }
         }
         if (!collected.isEmpty()) {
+            if (admission.judgesEntries() && !local) {
+                for (EntryId entryId : collected) {
+                    crdt.state(entryId).map(EntryState::record).map(EntryRecord::payloadRef)
+                            .ifPresent(ref -> runtime.gossip().unbindPayload(ref, streamId)); // D29d
+                    writerStates.remove(entryId); // D29i
+                }
+            }
             if (blocks != null || bulk != null) {
                 for (EntryId entryId : collected) {
                     crdt.state(entryId).map(EntryState::record).map(EntryRecord::payloadRef)
@@ -7605,9 +8072,11 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         }
         boolean isolated = Boolean.TRUE.equals(DELIVERING_BATCH.get()); // an event a batch deferred (RE-M-08)
         EntryView<Object> details = null;
+        boolean judged = admission.judgesEntries();
         for (Sub sub : subscriptions) {
             if (!sub.closed && sub.template.matchesTags(record.tags()) && sub.template.matchesType(record.type())
-                    && sub.template.matches(value)) {
+                    && sub.template.matchesWriter(record.issuer()) && sub.template.matches(value)
+                    && (!judged || readsEvent(sub.agent, record))) {
                 if (details == null) {
                     boolean attested;
                     synchronized (lock) {
@@ -7632,6 +8101,12 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
                 }
             }
         }
+    }
+
+    /** D29h: whether a subscription's agent may read the entry an event is about. */
+    private boolean readsEvent(AgentId agent, EntryRecord record) {
+        long now = nowMillis();
+        return admission.readsAll(agent, now) || admission.admitsRead(agent, factsOf(record), now);
     }
 
     /**
@@ -7981,6 +8456,8 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
     }
 
     private final class Sub implements Subscription {
+        /** The agent the subscription reads as (D29h). */
+        private final AgentId agent;
         private final Template<?> template;
         @SuppressWarnings("rawtypes")
         private final SpaceListener listener;
@@ -7989,7 +8466,8 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         /** Whether a throw of this listener was logged; later ones are only counted. */
         private final AtomicBoolean failureLogged = new AtomicBoolean();
 
-        private Sub(Template<?> template, SpaceListener<?> listener, long expiryMillis) {
+        private Sub(AgentId agent, Template<?> template, SpaceListener<?> listener, long expiryMillis) {
+            this.agent = agent;
             this.template = template;
             this.listener = listener;
             this.expiryMillis = expiryMillis;

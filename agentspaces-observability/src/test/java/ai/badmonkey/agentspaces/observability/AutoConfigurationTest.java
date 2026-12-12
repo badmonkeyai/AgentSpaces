@@ -52,19 +52,22 @@ class AutoConfigurationTest {
     }
 
     @Test
-    void aRegistryMeansMicrometerAndThePostProcessorBindsTheFacade() throws Exception {
+    void aRegistryMeansMicrometerAndTheHandOffBindsTheFacadeAtTheEarliestPhase() throws Exception {
         AgentSpacesInstrumentation instrumentation = configuration.agentSpacesInstrumentation(
                 provider(ObservationRegistry.create()), AgentSpacesObservabilityProperties.defaults(),
                 provider(null), provider(null));
         assertThat(instrumentation).isInstanceOf(MicrometerAgentSpacesInstrumentation.class);
         try (AgentSpaces spaces = new AgentSpaces(PeerIdentity.generate(), InstantSource.system())) {
-            AgentSpacesObservabilityAutoConfiguration.agentSpacesInstrumentationBinder(provider(instrumentation))
-                    .postProcessAfterInitialization(spaces, "agentSpaces");
+            var handOff = configuration.agentSpacesInstrumentationHandOff(provider(spaces), provider(instrumentation));
+            assertThat(spaces.instrumentation()).as("nothing is resolved before the hand-off starts")
+                    .isSameAs(AgentSpacesInstrumentation.NOOP);
+            assertThat(handOff.getPhase()).isEqualTo(Integer.MIN_VALUE);
+            handOff.start();
+            assertThat(handOff.isRunning()).isTrue();
             assertThat(spaces.instrumentation()).isSameAs(instrumentation);
         }
         try (AgentSpaces spaces = new AgentSpaces(PeerIdentity.generate(), InstantSource.system())) {
-            AgentSpacesObservabilityAutoConfiguration.agentSpacesInstrumentationBinder(provider(null))
-                    .postProcessAfterInitialization(spaces, "agentSpaces");
+            configuration.agentSpacesInstrumentationHandOff(provider(spaces), provider(null)).start();
             assertThat(spaces.instrumentation()).isSameAs(AgentSpacesInstrumentation.NOOP);
         }
     }

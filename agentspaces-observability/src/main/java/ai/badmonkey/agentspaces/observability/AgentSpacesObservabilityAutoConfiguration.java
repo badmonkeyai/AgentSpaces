@@ -20,7 +20,8 @@ import ai.badmonkey.agentspaces.api.observation.SpaceProcessContext;
 import io.micrometer.observation.ObservationHandler;
 import io.micrometer.observation.ObservationRegistry;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.beans.factory.config.BeanPostProcessor;
+import ai.badmonkey.agentspaces.agent.AgentSpaces;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -65,15 +66,19 @@ public class AgentSpacesObservabilityAutoConfiguration {
     }
 
     /**
-     * Hands the instrumentation to the {@code AgentSpaces} facade.
+     * Hands the instrumentation to the {@code AgentSpaces} facade once every singleton exists, at the earliest
+     * lifecycle phase (§10.15 of srad/springai-callback-updates.md: a post-processor on the facade built the
+     * observation registry, and a fleet-aware observation handler, while the facade was still being created).
      *
-     * @param instrumentation the instrumentation, resolved when the facade is built
-     * @return the post-processor
+     * @param spaces          the facade
+     * @param instrumentation the instrumentation, resolved at the hand-off
+     * @return the hand-off
      */
     @Bean
-    public static BeanPostProcessor agentSpacesInstrumentationBinder(
+    public SmartLifecycle agentSpacesInstrumentationHandOff(ObjectProvider<AgentSpaces> spaces,
             ObjectProvider<AgentSpacesInstrumentation> instrumentation) {
-        return new InstrumentationBinder(() -> instrumentation.getIfAvailable(() -> AgentSpacesInstrumentation.NOOP));
+        return new InstrumentationHandOff(spaces,
+                () -> instrumentation.getIfAvailable(() -> AgentSpacesInstrumentation.NOOP));
     }
 
     /**

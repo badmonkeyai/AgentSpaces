@@ -67,7 +67,9 @@ public final class Ref<T> {
      * The value of the single head, or the merge of §3.6.1 when several heads
      * exist, or the empty value when the ref has no version. Never writes a head.
      * A head whose root cannot be loaded within the load timeout is ignored and
-     * counted (S7 of §6.4).
+     * counted (S7 of §6.4). While every live version is still loading, the read
+     * answers the last version it found loaded (or the latest version this
+     * reader holds), never the empty value, until a newer one loads.
      *
      * @return the value
      */
@@ -134,7 +136,10 @@ public final class Ref<T> {
         return refs.at(state, Objects.requireNonNull(root, "root"));
     }
 
-    /** The heads a reader sees now, without waiting for a fetch. */
+    /**
+     * The heads a reader sees now, without waiting for a fetch; while every live version is still loading, the last
+     * heads a read found loaded.
+     */
     public Heads heads() {
         return refs.heads(state, false);
     }

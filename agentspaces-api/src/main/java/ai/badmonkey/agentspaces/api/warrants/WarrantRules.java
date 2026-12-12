@@ -126,6 +126,68 @@ public final class WarrantRules {
     }
 
     /**
+     * A signer's rank for replacing grants (D46): founder over officer over steward; no standing ranks lowest.
+     *
+     * @param standing the standing
+     * @return 3 for the founder, 2 for an officer, 1 for a steward, 0 for none
+     */
+    public static int rank(Standing standing) {
+        return switch (Objects.requireNonNull(standing, "standing")) {
+            case FOUNDER -> 3;
+            case OFFICER -> 2;
+            case STEWARD -> 1;
+            case NONE -> 0;
+        };
+    }
+
+    /**
+     * Whether a signer of this standing may grant the role (D46): the founder and an officer grant every role; a steward
+     * every role but {@code officer}; a signer without standing none.
+     *
+     * @param standing the signer's standing
+     * @param role     a role's wire name
+     * @return whether it may grant it
+     */
+    public static boolean mayGrant(Standing standing, String role) {
+        return switch (Objects.requireNonNull(standing, "standing")) {
+            case FOUNDER, OFFICER -> true;
+            case STEWARD -> !Role.OFFICER.wire().equals(role);
+            case NONE -> false;
+        };
+    }
+
+    /**
+     * Outrank to replace (D46, SPEC §7.5a): why a newer grant for a subject does not replace the grant counted for it, or
+     * empty when it does. It replaces only when its signer stands at least as high as the counted grant's signer
+     * (founder over officer over steward) and every role either grant names is one the newer signer may grant.
+     * Otherwise the counted grant keeps counting and the newer one is dropped and counted {@code outranked}, without a
+     * strike: it verifies. So a steward cannot revoke an officer, another officer's or the founder's grant, or a grant
+     * naming {@code officer}, by writing a higher version for its subject.
+     *
+     * @param olderSigner the standing of the counted grant's signer
+     * @param olderRoles  the roles the counted grant names
+     * @param newerSigner the standing of the newer grant's signer
+     * @param newerRoles  the roles the newer grant names (empty for a revocation)
+     * @return the refusal, or empty when the newer grant replaces the counted one
+     */
+    public static Optional<String> replaceRefusal(Standing olderSigner, java.util.Collection<String> olderRoles, Standing newerSigner,
+                                                  java.util.Collection<String> newerRoles) {
+        if (rank(newerSigner) < rank(olderSigner)) {
+            return Optional.of("outranked: a grant a " + olderSigner.name().toLowerCase(java.util.Locale.ROOT)
+                    + " signed is replaced only by a signer that stands as high");
+        }
+        for (java.util.Collection<String> roles : List.of(olderRoles, newerRoles)) {
+            for (String role : roles) {
+                if (!mayGrant(newerSigner, role)) {
+                    return Optional.of("outranked: a " + newerSigner.name().toLowerCase(java.util.Locale.ROOT)
+                            + " may not grant " + role + ", which the grants name");
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
      * Why a valid book does not count from a signer of the given standing, or empty when it counts. A steward signs
      * a book only when it holds no sensitive permission ({@link #sensitive}) and keeps the officers of the book it
      * supersedes.

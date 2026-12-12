@@ -40,6 +40,15 @@ public final class Refusals {
     public static final long LOG_INTERVAL_MILLIS = 60_000L;
     /** The most writer, space and reason keys the log remembers; past it the oldest are forgotten. */
     static final int MAX_LOG_KEYS = 4096;
+    /**
+     * The most refusal lines logged in one minute, whatever the keys (authorization audit 2026-12-10, AZ6-04): a member
+     * that names a new agent on each write would otherwise make every refusal a fresh key and log each one. Past it the
+     * lines are counted as suppressed, and the next minute's first line says how many were.
+     */
+    static final int MAX_LINES_PER_MINUTE = 600;
+    /** The most characters of a writer's name, and of an explanation, a log line carries. */
+    static final int MAX_WRITER_CHARS = 200;
+    static final int MAX_EXPLAIN_CHARS = 1000;
 
     /** What an officer did: how many writes, and when the last was judged. */
     public record OfficerWrites(long count, long lastMillis) {
@@ -51,6 +60,9 @@ public final class Refusals {
     private final Map<String, OfficerWrites> officers = new ConcurrentHashMap<>();
     private final AtomicLong logged = new AtomicLong();
     private final AtomicLong suppressed = new AtomicLong();
+    private long windowStart = Long.MIN_VALUE;
+    private int windowLines;
+    private long windowSuppressed;
 
     /**
      * Counters for one group.
@@ -83,10 +95,58 @@ public final class Refusals {
             lastLogged.clear(); // bounded: a hostile flood of writer names forgets the log memory, never the counts
         }
         lastLogged.put(key, nowMillis);
+        long flooded;
+        synchronized (this) {
+            if (windowStart == Long.MIN_VALUE || nowMillis - windowStart >= LOG_INTERVAL_MILLIS || nowMillis < windowStart) {
+                flooded = windowSuppressed;
+                windowStart = nowMillis;
+                windowLines = 0;
+                windowSuppressed = 0;
+            } else {
+                flooded = 0;
+            }
+            if (windowLines >= MAX_LINES_PER_MINUTE) {
+                windowSuppressed++;
+                suppressed.incrementAndGet();
+                return;
+            }
+            windowLines++;
+        }
         logged.incrementAndGet();
-        LOG.log(System.Logger.Level.INFO, "warrants refused " + verb + " by "
-                + (writer == null ? "an unknown writer" : writer.encoded()) + " on space '" + space + "' of group "
-                + group + " (" + reason + "): " + explain);
+        if (flooded > 0) {
+            LOG.log(System.Logger.Level.WARNING, "warrants refusals of group " + group + ": " + flooded
+                    + " more refusal lines were not logged in the last minute (more than " + MAX_LINES_PER_MINUTE
+                    + " a minute); the counters hold every refusal");
+        }
+        LOG.log(System.Logger.Level.INFO, line(group, writer, space, verb, reason, explain));
+    }
+
+    /**
+     * One refusal's log line. Every part that entry data can name (the writer's agent name, the space, the explanation,
+     * which names the entry's kind) is made printable and bounded, so a hostile writer cannot forge log lines or grow
+     * them (authorization audit 2026-12-10, AZ6-04).
+     */
+    static String line(String group, AgentId writer, String space, String verb, String reason, String explain) {
+        return "warrants refused " + verb + " by " + (writer == null ? "an unknown writer"
+                : printable(writer.encoded(), MAX_WRITER_CHARS)) + " on space '" + printable(space, MAX_WRITER_CHARS)
+                + "' of group " + group + " (" + printable(reason, 64) + "): " + printable(explain, MAX_EXPLAIN_CHARS);
+    }
+
+    /** The text with every control character shown as {@code ?} and cut to the bound, marked with an ellipsis. */
+    static String printable(String text, int max) {
+        if (text == null) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(Math.min(text.length(), max + 1));
+        for (int i = 0; i < text.length() && out.length() < max; i++) {
+            char c = text.charAt(i);
+            out.append(Character.isISOControl(c) || Character.getType(c) == Character.LINE_SEPARATOR
+                    || Character.getType(c) == Character.PARAGRAPH_SEPARATOR ? '?' : c);
+        }
+        if (text.length() > max) {
+            out.append('\u2026');
+        }
+        return out.toString();
     }
 
     /**

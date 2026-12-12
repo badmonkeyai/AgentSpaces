@@ -3449,20 +3449,30 @@ public final class AgentBinder implements AutoCloseable {
      */
     private void dispatch(Object result, Space space, Space resultSpace, Lease resultLease,
                           TakenEntry<?> taken, Bound handle, Method site, String label) {
-        dispatch(result, space, resultSpace, resultLease, taken, handle, site, label, replyOf(taken));
+        dispatch(result, space, resultSpace, resultLease, taken, handle, site, label, carriedOf(taken));
     }
 
-    /** The input's {@code aspace.reply}, which every result answering it carries (SPEC §10.6, v0.1.39). */
-    private static String replyOf(TakenEntry<?> taken) {
-        if (taken == null) {
-            return null;
+    /**
+     * The input's tags every result answering it carries: {@code aspace.reply} (SPEC §10.6, v0.1.39), and the call's
+     * {@code aspace.correlation} and {@code aspace.input}, so a caller resuming a step can find an earlier attempt's
+     * answer from any worker, as it finds a served agent's (srad/springai-callback-updates.md SCU-S-10, §10.9).
+     */
+    private static Map<String, String> carriedOf(TakenEntry<?> taken) {
+        if (taken == null || taken.tags() == null) {
+            return Map.of();
         }
-        Map<String, String> tags = taken.tags();
-        return tags == null ? null : tags.get(ai.badmonkey.agentspaces.agent.remote.RemoteActions.REPLY_TAG);
+        Map<String, String> carried = new LinkedHashMap<>();
+        for (String tag : ai.badmonkey.agentspaces.agent.remote.RemoteActions.CARRIED_TAGS) {
+            String value = taken.tags().get(tag);
+            if (value != null) {
+                carried.put(tag, value);
+            }
+        }
+        return carried;
     }
 
     private void dispatch(Object result, Space space, Space resultSpace, Lease resultLease,
-                          TakenEntry<?> taken, Bound handle, Method site, String label, String reply) {
+                          TakenEntry<?> taken, Bound handle, Method site, String label, Map<String, String> carried) {
         if (result == null) {
             if (taken != null) {
                 space.complete(taken);
@@ -3480,7 +3490,7 @@ public final class AgentBinder implements AutoCloseable {
                 if (element instanceof Entries) {
                     throw new IllegalArgumentException(label + " returned a fork inside a fork");
                 }
-                dispatch(element, null, resultSpace, resultLease, null, handle, site, label, reply);
+                dispatch(element, null, resultSpace, resultLease, null, handle, site, label, carried);
             }
             return;
         }
@@ -3515,13 +3525,34 @@ public final class AgentBinder implements AutoCloseable {
             merged.putAll(tags);
             tags = merged;
         }
-        if (reply != null && !tags.containsKey(ai.badmonkey.agentspaces.agent.remote.RemoteActions.REPLY_TAG)) {
-            // the answer carries its call's reply tag, unless the handler tagged it itself (SPEC §10.6, v0.1.39)
+        if (!carried.isEmpty()) {
+            // the answer carries its call's reply, correlation and input tags, unless the handler set them itself
+            // (SPEC §10.6, v0.1.39; SCU-S-10)
             Map<String, String> answered = new LinkedHashMap<>(tags);
-            answered.put(ai.badmonkey.agentspaces.agent.remote.RemoteActions.REPLY_TAG, reply);
+            carried.forEach(answered::putIfAbsent);
             tags = answered;
         }
-        gateResult(entry, tags);
+        try {
+            gateResult(entry, tags);
+        } catch (ai.badmonkey.agentspaces.constraints.ConstraintRefusedException refused) {
+            if (taken == null || !carried.containsKey(ai.badmonkey.agentspaces.agent.remote.RemoteActions.REPLY_TAG)) {
+                throw refused; // not a call: the take lapses as before
+            }
+            // a call: the same work would be refused again, so the take is finished and the caller told why
+            // (SPEC §10.6; srad/springai-callback-updates.md §10.12)
+            ai.badmonkey.agentspaces.agent.remote.Refused answer = new ai.badmonkey.agentspaces.agent.remote.Refused(
+                    ai.badmonkey.agentspaces.agent.remote.Refused.VERSION, refused.unit(), refused.key(), refused.kind(),
+                    refused.reason());
+            if (resultSpace == space) {
+                space.complete(taken, answer, resultLease, carried);
+            } else {
+                space.complete(taken);
+                resultSpace.write(answer, resultLease, carried);
+            }
+            LOG.log(System.Logger.Level.INFO, label + ": the rule gate refused the result (" + refused.kind()
+                    + "); answered the call with Refused");
+            return;
+        }
         if (taken != null && resultSpace == space) {
             if (tags.isEmpty()) {
                 space.complete(taken, entry, resultLease);

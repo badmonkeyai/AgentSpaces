@@ -63,6 +63,8 @@ public final class SimNetwork {
     /** Orders a release against a concurrent send on the same link, so no frame is stranded in a queue nobody drains. */
     private final Object holdLock = new Object();
     private final Set<String> oneWayDrops = new CopyOnWriteArraySet<>();
+    /** Pairs whose links pass through a forwarder that never passes a close on ({@link #forwarder}). */
+    private final Set<String> forwardedPairs = new CopyOnWriteArraySet<>();
     private final Map<String, java.util.concurrent.atomic.AtomicLong> oneWayDropped = new ConcurrentHashMap<>();
     private final Map<String, java.util.List<Consumer<byte[]>>> taps = new ConcurrentHashMap<>();
     private final Map<String, java.util.function.UnaryOperator<byte[]>> corruptors = new ConcurrentHashMap<>();
@@ -351,6 +353,47 @@ public final class SimNetwork {
         oneWayDrops.add(directed(from, to));
     }
 
+    /**
+     * Puts the links between two nodes behind a forwarder that never passes a close on (Docker Desktop's port
+     * forwarder on k3d, 2026-12-11): when one end closes its link, the other end is not told, and what it sends
+     * afterwards vanishes with no error, as frames written into a proxy whose far side is gone do. Links opened before
+     * and after the call are both covered; a partition still fails them.
+     *
+     * @param nodeA one node
+     * @param nodeB the other node
+     */
+    public void forwarder(String nodeA, String nodeB) {
+        forwardedPairs.add(pairKey(nodeA, nodeB));
+    }
+
+    /** Addresses whose dials hang until a connect timeout ({@link #unreachable}), with the time and the timeout. */
+    private final Map<String, Unreachable> unreachable = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong unreachableDials = new java.util.concurrent.atomic.AtomicLong();
+
+    private record Unreachable(ai.badmonkey.agentspaces.common.time.TimeSource time, java.time.Duration connectTimeout) {
+    }
+
+    /**
+     * Makes an address unreachable as an unroutable one is (a pod address seen from the host of a k3d cluster,
+     * 2026-12-11): a dial to it is neither accepted nor refused, but waits out the connect timeout on the given time
+     * source and then fails, as a connect whose SYN nobody answers does. With a {@link VirtualTime} the wait is
+     * virtual, on the dialling task's thread; such a dial must run on a thread that time source started.
+     *
+     * @param address        the address
+     * @param time           the time source the dial waits on
+     * @param connectTimeout how long a dial waits before it fails
+     */
+    public void unreachable(String address, ai.badmonkey.agentspaces.common.time.TimeSource time,
+                            java.time.Duration connectTimeout) {
+        unreachable.put(Objects.requireNonNull(address, "address"), new Unreachable(Objects.requireNonNull(time, "time"),
+                Objects.requireNonNull(connectTimeout, "connectTimeout")));
+    }
+
+    /** How many dials waited out a connect timeout at an {@link #unreachable} address. */
+    public long unreachableDials() {
+        return unreachableDials.get();
+    }
+
     /** Restores the direction {@link #oneWay} dropped. */
     public void twoWay(String from, String to) {
         oneWayDrops.remove(directed(from, to));
@@ -521,6 +564,17 @@ public final class SimNetwork {
 
         @Override
         public TransportConnection dial(String address) throws IOException {
+            Unreachable hole = unreachable.get(address);
+            if (hole != null) {
+                unreachableDials.incrementAndGet();
+                try {
+                    hole.time().sleep(hole.connectTimeout());
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("interrupted dialing " + address, e);
+                }
+                throw new IOException("connect timed out: " + nodeId + " -> " + address);
+            }
             Listener listener = listeners.get(address);
             if (listener == null) {
                 throw new IOException("no listener at " + address);
@@ -575,6 +629,9 @@ public final class SimNetwork {
         @Override
         public void send(byte[] frame) throws IOException {
             SimConnection target = peer;
+            if (!closed && target != null && target.closed && forwardedPairs.contains(pairKey(localNode, remoteNode))) {
+                return; // the far end closed behind a forwarder that never said so: the frame goes nowhere
+            }
             if (closed || target == null || target.closed) {
                 throw new IOException("connection closed: " + localNode + " -> " + remoteNode);
             }
@@ -630,6 +687,9 @@ public final class SimNetwork {
             }
             closeListener.run();
             SimConnection other = peer;
+            if (forwardedPairs.contains(pairKey(localNode, remoteNode))) {
+                return; // the forwarder keeps the other end open and never tells it
+            }
             if (other != null && !other.closed) {
                 other.closed = true;      // the remote end sees the close at once, as a socket would
                 other.closeListener.run();

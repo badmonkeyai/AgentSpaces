@@ -177,6 +177,26 @@ class AgentBinderTagsTest {
                 .containsEntry("r2", "null");
     }
 
+    /**
+     * SPEC §10.6 step tags (srad/springai-callback-updates.md SCU-S-10, §10.9): an answer also carries its input's
+     * aspace.correlation and aspace.input, so a resumed step finds an earlier attempt's answer from a plain worker.
+     */
+    @Test
+    void anAnswerCarriesItsInputsStepTagsOnEveryPath() throws Exception {
+        binder.bind(new Answerer());
+        Map<String, String> step = Map.of("aspace.reply", "call-1", "aspace.correlation", "desk:e-1/desk/tool/1",
+                "aspace.input", "abc123");
+        tasks.write(new ReplyTask("r1"), HOUR, step);
+        tasks.write(new ForkTask("f1"), HOUR, step);
+        await(() -> tasks.readAll(Template.of(Done.class), 10).size() == 1
+                && results.readAll(Template.of(Done.class), 10).size() == 2, Duration.ofSeconds(5));
+
+        List<Space.Entry<Done>> answers = new java.util.ArrayList<>(tasks.readAllEntries(Template.of(Done.class), 10));
+        answers.addAll(results.readAllEntries(Template.of(Done.class), 10));
+        assertThat(answers).hasSize(3).allSatisfy(e -> assertThat(e.tags())
+                .containsEntry("aspace.correlation", "desk:e-1/desk/tool/1").containsEntry("aspace.input", "abc123"));
+    }
+
     @AgentSpec(name = "labeller", description = "Labels what it writes", goals = {"label"})
     public static class Labeller {
         @SpaceTake(space = "tasks", pollTimeout = "50ms")

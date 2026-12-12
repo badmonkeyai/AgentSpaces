@@ -40,7 +40,9 @@
  * ({@link ai.badmonkey.agentspaces.space.warrants.WarrantsAdmission#onEvidenceChange}); anti-entropy then offers it
  * again and it is judged on the new evidence. A newer book is not fetched by entry id (a grant names the book's
  * version, not its id): it arrives by anti-entropy like any entry. Re-offering every round cost 27 times the idle
- * traffic.</li>
+ * traffic. A take or completion of an entry the replica does not hold is not judged yet: it is held pending (bounded
+ * as the acknowledgements are), acknowledged the same way, and judged by the entry's real owner once the record
+ * arrives (D50).</li>
  * <li><b>A delegation is proved through {@code aspace:join}.</b> A peer proves a {@code delegation:<hash>} subject
  * with the delegated credential it already presents to join (and any configured credential hints), never inside
  * {@code aspace:roles}, whose format the golden vectors pin as a plain array of grants. The judge applies the

@@ -156,11 +156,19 @@ class WarrantedSpaceTest {
 
     /** Builds and attaches a member's {@code warrants} space: from here on the book can reach this replica. */
     private void attachWarrants(Node n, boolean bypass) {
-        ReplicatedSpace warrantsSpace = ReplicatedSpace.builder(n.runtime(), WarrantRules.SPACE, n.id(), "app").clock(clock)
-                .settleWindow(Duration.ZERO)
-                .admission(bypass ? SpaceAdmission.group() : n.warrants().admission(WarrantRules.SPACE)).build();
+        ReplicatedSpace warrantsSpace = warrantsSpace(n, bypass);
         n.warrants().attach(warrantsSpace);
         n.spaces().put(WarrantRules.SPACE, warrantsSpace);
+    }
+
+    /**
+     * Builds a member's {@code warrants} space as the starter does, its record types known from the start (D49). It
+     * hears the gossip bus from here on, attached or not.
+     */
+    private ReplicatedSpace warrantsSpace(Node n, boolean bypass) {
+        return ReplicatedSpace.builder(n.runtime(), WarrantRules.SPACE, n.id(), "app").clock(clock)
+                .settleWindow(Duration.ZERO).schemaRegistry(GroupWarrants.schemaRegistry())
+                .admission(bypass ? SpaceAdmission.group() : n.warrants().admission(WarrantRules.SPACE)).build();
     }
 
     private Node node(String name, long seed, PeerIdentity id, String... seeds) throws IOException {
@@ -578,6 +586,120 @@ class WarrantedSpaceTest {
                     Rec.with().params(Params.of("harness", "sim")).kind(Kind.PERF));
         }
         System.out.println("D27: join to first member write accepted, ms: " + delays);
+    }
+
+    /**
+     * D49 (srad/authorization.md §6.8, 2026-12-11): the {@code warrants} space joins the gossip bus as it is built,
+     * before {@link GroupWarrants#attach} first reads it. Built with its record types known, a book that reaches it in
+     * that window decodes and counts at once: no {@code forged} refusal, no strike against the founder. Before D49 the
+     * space's registry was empty until attach, so the book decoded to nothing and was judged a forgery.
+     */
+    @Test
+    void aBookDeliveredBeforeAttachReadsItCountsWithNoForgeryAndNoStrike() throws Exception {
+        Node f = node("f", 1, founderId);
+        writeBook(f);
+        Node m = build("m", 2, WarrantsFixtures.id("d49-member"), false, true, List.of(), JoinCredentials.HINT_KEY,
+                null, List.of(), true, "f");
+        ReplicatedSpace unattached = warrantsSpace(m, false);
+        assertThat(tickUntil(60, () -> unattached.knownEntries() > 0))
+                .as("the founder's book reaches the space before attach").isNotNegative();
+        assertThat(m.warrants().book()).as("the book counted on arrival, before attach").isPresent();
+        assertThat(m.warrants().index().refusals().countReason("forged")).as("no forged refusal").isZero();
+        assertThat(strikes(m.node(), founderId.peerId())).as("the founding peer is not struck").isZero();
+
+        m.warrants().attach(unattached);
+        m.spaces().put(WarrantRules.SPACE, unattached);
+        assertThat(m.warrants().book().map(RoleBook::version)).contains(1L);
+        assertThat(m.warrants().index().refusals().countReason("forged")).isZero();
+        assertThat(strikes(m.node(), founderId.peerId())).isZero();
+    }
+
+    /**
+     * D50 (srad/authorization.md §6.8, 2026-12-11): after a partition a replica can hear a take before the entry it
+     * takes, since an anti-entropy batch merges its claims before its states. Such a take is not judged while the
+     * replica does not hold the entry: it waits, acknowledged, and is judged by the entry's real writer once the record
+     * arrives. Replica {@code r} hears only the owner after the heal, so the owner's take of its own entry, heard
+     * before the entry, lands with it. Replica {@code s} hears only a stranger (a spoiler that bypasses its own check)
+     * that took the same entry, so the stranger's take, heard before the entry too, is still refused there, counted and
+     * not struck. Before D50 a replica judged such a take as a take of another's entry, refused the owner's in the
+     * guarded space, and acknowledged it, so it did not land until the warrants next moved.
+     */
+    @Test
+    void anOwnersTakeHeardBeforeItsEntryLandsOnceTheEntryArrivesAndAStrangersTakeIsStillRefused() throws Exception {
+        Node f = node("f", 1, founderId);
+        Node o = node("o", 2, WarrantsFixtures.id("d50-owner"), "f");
+        Node x = node("x", 3, WarrantsFixtures.id("d50-stranger"), true, true, List.of(), "f");
+        Node r = node("r", 4, WarrantsFixtures.id("d50-replica"), "f");
+        Node s = node("s", 5, WarrantsFixtures.id("d50-second-replica"), "f");
+        writeBook(f);
+        assertThat(tickUntil(60, () -> List.of(o, r, s).stream().allMatch(n -> n.warrants().book().isPresent())))
+                .as("the book reaches every honest member").isNotNegative();
+        tickUntil(3, () -> false); // each replica has handled the book's arrival (its participant ran since)
+
+        // r and s are cut off before the entry exists, and hear no rumor of it after: each learns the entry and a take
+        // of it together, from one anti-entropy batch
+        AutoCloseable noRumors = network.filter(null, null, frame -> List.of("r", "s").contains(frame.to())
+                && frame.header().map(h -> h.carriesKind("RUMOR") && h.carriesStream("space:jobs")).orElse(false)
+                ? ai.badmonkey.agentspaces.test.LinkFilter.Verdict.drop()
+                : ai.badmonkey.agentspaces.test.LinkFilter.Verdict.pass());
+        List<String> cuts = new ArrayList<>(List.of("r|f", "r|o", "r|x", "r|s", "s|f", "s|o", "s|x"));
+        cut(cuts);
+        o.space("jobs").write(new TaskEntry("o's job", 1), HOUR);
+        assertThat(tickUntil(30, () -> holds(x.space("jobs"), TaskEntry.class)
+                && holds(f.space("jobs"), TaskEntry.class))).isNotNegative();
+        // the owner and the stranger each take it while cut off from each other
+        cuts.addAll(List.of("o|x", "x|f"));
+        cut(cuts);
+        Optional<TakenEntry<TaskEntry>> strangers = x.space("jobs").take(Template.of(TaskEntry.class), HOUR, Duration.ZERO);
+        Optional<TakenEntry<TaskEntry>> owners = o.space("jobs").take(Template.of(TaskEntry.class), HOUR, Duration.ZERO);
+        assertThat(strangers).as("the spoiler fools itself").isPresent();
+        assertThat(owners).as("guarded: the owner takes its own entry").isPresent();
+        ai.badmonkey.agentspaces.api.entry.EntryId entry = owners.get().entryId();
+        ai.badmonkey.agentspaces.common.id.AgentId owner = o.id().agent("app");
+        ai.badmonkey.agentspaces.common.id.AgentId stranger = x.id().agent("app");
+        assertThat(x.space("jobs").currentClaim(entry).map(c -> c.holder())).contains(stranger);
+
+        // r now hears only the owner, and s only the stranger
+        cuts.removeAll(List.of("r|o", "s|x"));
+        cut(cuts);
+        assertThat(tickUntil(60, () -> r.space("jobs").knownEntries() > 0 && s.space("jobs").knownEntries() > 0))
+                .isNotNegative();
+        assertThat(r.space("jobs").currentClaim(entry).map(c -> c.holder()))
+                .as("the owner's take lands at r with the entry, not on some later move of the warrants").contains(owner);
+        assertThat(s.space("jobs").currentClaim(entry)).as("the stranger's take is refused at s").isEmpty();
+        for (Node judge : List.of(r, s)) {
+            assertThat(judge.space("jobs").claimsJudgedLate()).as(judge.name() + ": a take waited for its entry")
+                    .isPositive();
+            assertThat(judge.space("jobs").claimsPending()).as(judge.name() + ": nothing still waits").isZero();
+        }
+        assertThat(takesRefused(r)).as("r refused nothing: it heard no stranger").isZero();
+        assertThat(takesRefused(s)).as("s refused and counted the stranger's take").isPositive();
+
+        // healed, every honest replica holds the owner's take, and nobody is struck
+        noRumors.close();
+        network.heal();
+        assertThat(tickUntil(60, () -> List.of(f, o, r, s).stream().allMatch(n ->
+                n.space("jobs").currentClaim(entry).map(c -> c.holder().equals(owner)).orElse(false))))
+                .as("the owner's take everywhere").isNotNegative();
+        for (Node honest : List.of(f, o, r, s)) {
+            assertThat(strikes(honest.node(), x.id().peerId())).as(honest.name() + ": refused, never struck").isZero();
+            assertThat(strikes(honest.node(), o.id().peerId())).isZero();
+        }
+    }
+
+    /** Partitions exactly the given pairs ({@code a|b}), healing every other. */
+    private void cut(List<String> pairs) {
+        network.heal();
+        for (String pair : pairs) {
+            String[] ends = pair.split("\\|");
+            network.partition(ends[0], ends[1]);
+        }
+    }
+
+    /** The takes of {@code jobs} a replica refused, whatever the reason. */
+    private static long takesRefused(Node n) {
+        return n.warrants().index().refusals().counts().entrySet().stream()
+                .filter(e -> e.getKey().startsWith("jobs|take|")).mapToLong(Map.Entry::getValue).sum();
     }
 
     /** The namespace the D36 case names its {@link Finding} entries in, as a platform names its own kinds. */

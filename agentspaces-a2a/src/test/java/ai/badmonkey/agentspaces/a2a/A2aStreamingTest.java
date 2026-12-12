@@ -84,6 +84,11 @@ class A2aStreamingTest {
 
     /** Reads SSE data lines off a streaming response until it closes. */
     private List<JsonNode> streamEvents(String body) throws Exception {
+        return streamEvents(body, event -> { });
+    }
+
+    /** The stream's events, each handed to {@code onEvent} as it arrives. */
+    private List<JsonNode> streamEvents(String body, java.util.function.Consumer<JsonNode> onEvent) throws Exception {
         HttpResponse<java.io.InputStream> response = http.send(HttpRequest.newBuilder(
                         URI.create("http://localhost:" + port + "/agents/worker"))
                 .POST(HttpRequest.BodyPublishers.ofString(body))
@@ -96,7 +101,9 @@ class A2aStreamingTest {
             String line;
             while ((line = reader.readLine()) != null) {
                 if (line.startsWith("data: ")) {
-                    events.add(json.readTree(line.substring("data: ".length())));
+                    JsonNode event = json.readTree(line.substring("data: ".length()));
+                    events.add(event);
+                    onEvent.accept(event);
                 }
             }
         }
@@ -106,15 +113,18 @@ class A2aStreamingTest {
     @Test
     @Timeout(60)
     void messageStreamFollowsTheTaskToCompletion() throws Exception {
-        // A worker that waits before taking (so the snapshot reads submitted)
-        // and holds the take briefly (so a working poll lands) before completing.
+        // A worker that takes only after the stream's first event (so the snapshot reads submitted) and completes
+        // only after the stream reported working: gated on what the stream sent, not on sleeps, which a loaded build
+        // machine outran (the snapshot then read working; core gate 2026-12-12).
+        java.util.concurrent.CountDownLatch snapshotSent = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch workingSent = new java.util.concurrent.CountDownLatch(1);
         Thread worker = Thread.ofVirtual().start(() -> {
             try {
-                Thread.sleep(400);
+                snapshotSent.await(20, java.util.concurrent.TimeUnit.SECONDS);
                 var taken = space.take(Template.of(A2aTaskEntry.class),
                         Lease.of(Duration.ofMinutes(1)), Duration.ofSeconds(20))
                         .orElseThrow();
-                Thread.sleep(400);
+                workingSent.await(20, java.util.concurrent.TimeUnit.SECONDS);
                 space.complete(taken, new A2aTaskResult(taken.entry().taskId(),
                         "worker", "streamed answer"), Lease.of(Duration.ofHours(1)));
             } catch (InterruptedException e) {
@@ -126,7 +136,12 @@ class A2aStreamingTest {
                 {"jsonrpc":"2.0","id":7,"method":"message/stream","params":{"message":
                 {"role":"user","parts":[{"kind":"text","text":"stream me"}],
                 "messageId":"m1"}}}
-                """);
+                """, event -> {
+            snapshotSent.countDown();
+            if ("working".equals(event.path("result").path("status").path("state").asText())) {
+                workingSent.countDown();
+            }
+        });
         worker.join(Duration.ofSeconds(10));
 
         // First event: the task snapshot, still unclaimed.

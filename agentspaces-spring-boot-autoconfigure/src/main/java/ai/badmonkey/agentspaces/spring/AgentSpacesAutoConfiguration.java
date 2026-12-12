@@ -1188,8 +1188,10 @@ public class AgentSpacesAutoConfiguration {
                 // AZ-J-03: the warrants space is attached before every other space of the group
                 AgentSpacesProperties.SpaceDef warrantsDef = new AgentSpacesProperties.SpaceDef();
                 warrantsDef.setName(ai.badmonkey.agentspaces.api.warrants.WarrantRules.SPACE);
+                // D49: the space decodes books and grants from its first frame, before attach reads them
                 ReplicatedSpace warrantsSpace = buildSpace(runtime, identity, warrantsDef, blocks, discovery, ring,
-                        authorizer, clock, null, null, 0, 0);
+                        authorizer, clock, ai.badmonkey.agentspaces.space.warrants.GroupWarrants.schemaRegistry(),
+                        null, 0, 0);
                 warrants.attach(warrantsSpace);
                 context.space(ai.badmonkey.agentspaces.api.warrants.WarrantRules.SPACE, warrantsSpace, writer);
                 context.warrants(warrants);

@@ -141,7 +141,50 @@ class StorePeerTest {
         links.forEach(l -> fleet.network.release(l[0], l[1], ai.badmonkey.agentspaces.test.SimNetwork.Order.FIFO, 1));
         fleet.settle(8);
         writer.content().holdTree(root);
-        assertOneHolder(writer, root, a, b);
+        assertOneHolder(writer, root, handle.entryId(), a, b);
+    }
+
+    @Test
+    void aRaceLoserThatLearnsOfTheWinnerInsideItsTakeNeverTakesThePin() throws Exception {
+        // The partition race above, in the order a product space makes the usual one (store-race, root-caused
+        // 2026-12-10): a take judges its race only after its settle window, so the claims meet first and the loser's
+        // take answers empty. The loser never begins a fetch, so it counts the pin neither taken nor abandoned. With
+        // the fleet's zero window this order needs the loser's take thread to be slower than the links' release, which
+        // a loaded host makes now and then (3 of 20 runs beside 8 busy threads); the wait used to require both stores
+        // to count the pin and so failed at its ceiling though the winner held it. Here the window makes the order.
+        fleet.contentSettleWindow(Duration.ofSeconds(30));
+        StoreFleet.Spec racer = StoreFleet.Spec.store(StorePolicy.of(1L << 30)).storeBuilder(sb -> sb.takeLease(Duration.ofDays(1)));
+        StoreFleet.Peer a = fleet.newPeer("race-a", 22, racer);
+        StoreFleet.Peer b = fleet.newPeer("race-b", 23, racer, "race-a");
+        StoreFleet.Peer writer = fleet.newPeer("writer", 24, StoreFleet.Spec.member(), "race-a");
+        fleet.settle(6);
+        assertThat(fleet.runUntil("store.card.two-seen", Duration.ofSeconds(30), () -> storeCards(writer).size() == 2)).isTrue();
+        String root = StoreFleet.facts(writer, "inside", 300, 13).root();
+
+        List<String[]> links = List.of(new String[]{"race-a", "race-b"}, new String[]{"race-b", "race-a"},
+                new String[]{"race-a", "writer"}, new String[]{"race-b", "writer"});
+        links.forEach(l -> fleet.network.hold(l[0], l[1]));
+        var handle = fleet.writePin(writer, racePin(writer, root), Duration.ofMinutes(10));
+        assertThat(fleet.runUntil("store.race.both-claimed", Duration.ofSeconds(30), () -> a.contentSpace().currentClaim(handle.entryId()).isPresent()
+                && b.contentSpace().currentClaim(handle.entryId()).isPresent())).as("both stores claimed the pin").isTrue();
+        // the claim lattice picks the winner the same way on every replica, so the test can name it now
+        ai.badmonkey.agentspaces.space.replicated.TakeClaim claimA = a.contentSpace().currentClaim(handle.entryId()).orElseThrow();
+        ai.badmonkey.agentspaces.space.replicated.TakeClaim claimB = b.contentSpace().currentClaim(handle.entryId()).orElseThrow();
+        assertThat(claimA.holder()).isNotEqualTo(claimB.holder());
+        boolean aWins = ai.badmonkey.agentspaces.space.replicated.TakeClaim.merge(claimA, claimB).equals(claimA);
+        StoreFleet.Peer winner = aWins ? a : b;
+        StoreFleet.Peer loser = aWins ? b : a;
+        assertThat(a.contentStore().status().taken() + a.contentStore().status().abandoned() + b.contentStore().status().taken()
+                + b.contentStore().status().abandoned()).as("neither take has judged its race yet").isZero();
+
+        links.forEach(l -> fleet.network.release(l[0], l[1], ai.badmonkey.agentspaces.test.SimNetwork.Order.FIFO, 1));
+        writer.content().holdTree(root);
+        assertOneHolder(writer, root, handle.entryId(), a, b);
+        assertThat(StoreFleet.receiptHolders(writer, root)).containsExactly(winner.id());
+        assertThat(winner.contentStore().status().taken()).isEqualTo(1);
+        assertThat(loser.contentStore().status().taken()).as("the loser's take answered empty").isZero();
+        assertThat(loser.contentStore().status().abandoned()).as("so it began no fetch to abandon").isZero();
+        assertThat(loser.contentStore().status().refused()).isZero();
     }
 
     @Test
@@ -205,7 +248,7 @@ class StorePeerTest {
         assertThat(fleet.runUntil("store.race.claim-reaches-loser", Duration.ofSeconds(30), () -> loser.contentSpace().currentClaim(handle.entryId())
                 .map(c -> c.holder().peer().equals(winner.id())).orElse(false)))
                 .as("the winner's claim reached the loser, so the loser's watch saw it").isTrue();
-        assertOneHolder(writer, root, a, b);
+        assertOneHolder(writer, root, handle.entryId(), a, b);
         // two more holding intervals, so the loser's race watch has run with the winner's claim in view
         fleet.settle(2 * (int) (StoreFleet.HOLDING.toMillis() / 250));
         assertThat(loser.contentStore().ledger().holds(root)).as("the loser's watch kept the holding (winner "
@@ -283,21 +326,36 @@ class StorePeerTest {
         // not fix. LeaseRaceLateClaimTest scripts that order and asserts the count.
     }
 
+    /** The peer whose claim on the pin entry a store's replica holds now, if any. */
+    private static java.util.Optional<ai.badmonkey.agentspaces.common.id.PeerId> claimHolder(StoreFleet.Peer store,
+                                                                                         ai.badmonkey.agentspaces.api.entry.EntryId pin) {
+        return store.contentSpace().currentClaim(pin).map(c -> c.holder().peer());
+    }
+
     private static StorePin racePin(StoreFleet.Peer writer, String root) {
         return new StorePin(StorePin.VERSION, root, StorePin.KIND_TREE, 3600, 1, writer.id(), List.of(), null);
     }
 
     /** Waits for one receipt and both stores done with the pin, then checks that only the store with the receipt holds and charges. */
-    private void assertOneHolder(StoreFleet.Peer writer, String root, StoreFleet.Peer a, StoreFleet.Peer b) throws Exception {
+    private void assertOneHolder(StoreFleet.Peer writer, String root, ai.badmonkey.agentspaces.api.entry.EntryId pin,
+                                 StoreFleet.Peer a, StoreFleet.Peer b) throws Exception {
         long started = System.nanoTime();
         // typically under a second of real time; the ceiling only means clearly broken
         // the race that failed loaded gates (2026-11-15, the event-loop gate, the authorization phase 1 gate): when the
         // wait passes its ceiling, name the state, so the next failure says which ordering it was
+        //
+        // Root cause (2026-12-10): the wait asked that both stores count the pin, taken or abandoned. A loser whose
+        // take judges its race after the winner's claim arrived gets an empty take and counts nothing, which is right
+        // (aRaceLoserThatLearnsOfTheWinnerInsideItsTakeNeverTakesThePin). The wait then failed at its ceiling, by when
+        // the fleet had run hours on and the winner's holding and receipt had lapsed (taken=1, released=1, used=0),
+        // which read as a fetch that never ended. A store is done with the pin once it counted it, or once its replica's
+        // claim names the other store: from then on its completion is refused, so it can only abandon a fetch it runs.
+        java.util.function.Predicate<StoreFleet.Peer> done = s -> s.contentStore().status().taken() + s.contentStore().status().abandoned() > 0
+                || claimHolder(s, pin).map(h -> !h.equals(s.id())).orElse(false);
         assertThat(fleet.runUntil("store.race.one-receipt", Duration.ofSeconds(60), () -> StoreFleet.receiptHolders(writer, root).size() == 1
-                && a.contentStore().status().taken() + a.contentStore().status().abandoned() + b.contentStore().status().taken()
-                + b.contentStore().status().abandoned() >= 2, () -> "receipts " + StoreFleet.receiptHolders(writer, root)
-                + "; a " + a.contentStore().status() + "; b " + b.contentStore().status()
-                + "; pins present at a " + a.contentSpace().readAll(Template.of(SignedPin.class), 10).size()))
+                && done.test(a) && done.test(b), () -> "receipts " + StoreFleet.receiptHolders(writer, root)
+                + "; a " + a.contentStore().status() + ", claim " + claimHolder(a, pin) + "; b " + b.contentStore().status()
+                + ", claim " + claimHolder(b, pin) + "; pins present at a " + a.contentSpace().readAll(Template.of(SignedPin.class), 10).size()))
                 .as(a.contentStore().status() + " / " + b.contentStore().status()).isTrue();
         System.out.printf("store race: one holder after %d ms%n", (System.nanoTime() - started) / 1_000_000);
         fleet.settle(8);

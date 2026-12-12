@@ -172,4 +172,40 @@ class AgentBinderGateTest {
         Thread.sleep(2500);
         assertThat(payments.readAll(Template.of(PaymentOrder.class), 10)).hasSize(1);
     }
+
+    /**
+     * srad/springai-callback-updates.md §10.12: a refused result for a call (the input carries aspace.reply) is answered
+     * with {@code Refused}, under the call's reply and step tags, and the take is finished, not retried.
+     */
+    @Test
+    void aRefusedResultForACallIsAnsweredWithRefusedAndNotRetried() throws Exception {
+        publish(new Constraint(1, "rb", 1, "k3", Constraint.CARDINALITY, "Paid", List.of(), "", List.of(), 1, "",
+                "field:claimId", List.of("gate"), Map.of()));
+        Payer payer = new Payer();
+        binder.bind(payer);
+        payments.write(new PaymentOrder("c-9", 10), Lease.of(Duration.ofMinutes(5)));
+        for (int i = 0; i < 50 && payments.readAll(Template.of(Paid.class), 10).isEmpty(); i++) {
+            Thread.sleep(100);
+        }
+        // the second payment for c-9 is a call: it carries a reply tag and step tags
+        payments.write(new PaymentOrder("c-9", 11), Lease.of(Duration.ofMinutes(5)),
+                Map.of("aspace.reply", "call-9", "aspace.correlation", "desk:e-9/desk/pay/1", "aspace.input", "h9"));
+        java.util.List<ai.badmonkey.agentspaces.api.space.Space.Entry<ai.badmonkey.agentspaces.agent.remote.Refused>> answers =
+                java.util.List.of();
+        for (int i = 0; i < 50 && answers.isEmpty(); i++) {
+            Thread.sleep(100);
+            answers = payments.readAllEntries(Template.of(ai.badmonkey.agentspaces.agent.remote.Refused.class), 10);
+        }
+        assertThat(answers).singleElement().satisfies(e -> {
+            assertThat(e.value().unit()).isEqualTo("k3");
+            assertThat(e.value().key()).isEqualTo("c-9");
+            assertThat(e.value().kind()).isEqualTo("rule");
+            assertThat(e.tags()).containsEntry("aspace.reply", "call-9")
+                    .containsEntry("aspace.correlation", "desk:e-9/desk/pay/1").containsEntry("aspace.input", "h9");
+        });
+        assertThat(payments.readAll(Template.of(PaymentOrder.class), 10)).as("the call's input is finished").isEmpty();
+        Thread.sleep(2500); // past the take lease: nothing reappears to be taken and refused again
+        assertThat(payments.readAll(Template.of(PaymentOrder.class), 10)).isEmpty();
+        assertThat(payer.paid.get()).as("the handler ran once for the call").isEqualTo(2);
+    }
 }

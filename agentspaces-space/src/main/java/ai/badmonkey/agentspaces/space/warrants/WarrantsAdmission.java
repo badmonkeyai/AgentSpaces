@@ -216,14 +216,6 @@ public final class WarrantsAdmission implements SpaceAdmission {
         return Optional.of(index.judge(agent, verb, space, facts.kind(), own, facts.tags(), nowMillis).explain());
     }
 
-    /** The read question (AZ-E-04, E-06): whether the agent may read this space now. */
-    public boolean admitsRead(AgentId agent, long nowMillis) {
-        if (warrants) {
-            return true;
-        }
-        return index.judge(agent, Permission.READ, space, null, false, Map.of(), nowMillis).permitted();
-    }
-
     /**
      * Read secrecy (SPEC §7.5a, D29, AZ-E-04): how this replica serves the space to a member, judged by this replica's
      * own counted book for both peers ({@link WarrantsIndex#peerReads}, {@link WarrantsIndex#peerWrites}). Only a

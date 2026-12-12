@@ -492,6 +492,32 @@ class ReadSecrecyTest {
                 .isEmpty();
     }
 
+    /**
+     * D29c, the gate for streams a node holds no replica of (authorization audit 2026-12-10, AZ6-16): a closed space's
+     * stream ({@code space:vault}, which no node here built) and a ref's push stream of a closed space
+     * ({@code pdt:ledger:<ref>}) are served, and relayed, only to that space's readers, as the node's bus asks the group's
+     * warrants. Before the audit no test failed when this gate answered {@code FULL} for every peer.
+     */
+    @Test
+    void aStreamThisNodeHoldsNoReplicaOfIsServedOnlyToItsReaders() throws Exception {
+        List<Node> all = fleet();
+        Node f = all.get(0);
+        Node r = all.get(1);
+        Node n = all.get(2);
+        Node w = all.get(3);
+        var bus = f.runtime().gossip();
+        assertThat(bus.servingTo("pdt:ledger:order-7", r.id().peerId())).as("the ledger's reader").isEqualTo(ReconcilableState.Serving.FULL);
+        assertThat(bus.servingTo("pdt:ledger:order-7", n.id().peerId())).as("a member without read").isEqualTo(ReconcilableState.Serving.NONE);
+        assertThat(bus.servingTo("pdt:ledger:order-7", w.id().peerId())).as("a drop box writes, it does not read")
+                .isEqualTo(ReconcilableState.Serving.NONE);
+        assertThat(bus.servingTo("space:vault", r.id().peerId())).as("closed, and the reporter reads only the ledger")
+                .isEqualTo(ReconcilableState.Serving.NONE);
+        assertThat(bus.servingTo("space:vault", f.id().peerId())).as("the founder reads every space").isEqualTo(ReconcilableState.Serving.FULL);
+        assertThat(bus.servingTo("pdt:jobs:job-1", n.id().peerId())).as("a guarded space's ref reaches every member")
+                .isEqualTo(ReconcilableState.Serving.FULL);
+        assertThat(bus.servingTo("membership", n.id().peerId())).as("a stream of no space").isEqualTo(ReconcilableState.Serving.FULL);
+    }
+
     @Test
     void aLegacyGroupIsGatedNowhere() throws Exception {
         PeerNode a = PeerNode.builder(WarrantsFixtures.id("legacy-a")).clock(clock).randomSeed(9).build();

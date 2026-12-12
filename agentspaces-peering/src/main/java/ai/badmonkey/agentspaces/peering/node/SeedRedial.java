@@ -40,6 +40,12 @@ import java.util.Random;
  *       the next at once; at most {@link #DIALS_IN_FLIGHT_MAX} links wait for an answer at once; the first seed to
  *       answer wins, the seeds not yet started are never dialled, and the links still waiting are closed. The seed
  *       whose link was lost last is dialled last, in every round.</li>
+ *   <li><b>The admission.</b> A won round waits for the seed's own introduction, which admits it to the view. A seed
+ *       that answered on its link and has not introduced itself {@link #ADMIT_WAIT_MILLIS} later, with the view still
+ *       empty, is given up: its link is closed (unless a member holds it) and the next round goes at the table's next
+ *       wait, that seed last (2026-12-11). A far end that still holds this node's identity as a member from a
+ *       replaced process takes the introduction as a member's frame and answers it with no introduction; once it drops
+ *       that member, only a new introduction admits this node, and nothing else would send one.</li>
  * </ul>
  *
  * <p>Every time here is on the node's monotonic base ({@code localMillis}), so a sleep or a wall step moves none of
@@ -57,6 +63,12 @@ final class SeedRedial {
     static final long STAGGER_MILLIS = 250;
     /** At most this many seed links wait for an answer at once; with every slot taken, a failure starts the next. */
     static final int DIALS_IN_FLIGHT_MAX = 16;
+    /**
+     * How long a won round waits for the seed to introduce itself (its introduction admits it to the view) before the
+     * seed link is given up and the seeds are dialled again on the table. A seed answers an introduction with its own
+     * at once, so this is many round trips; twice the table's first wait.
+     */
+    static final long ADMIT_WAIT_MILLIS = 2 * TABLE_MILLIS[0];
 
     final Object lock = new Object();
     /** The index of the next wait in {@link #TABLE_MILLIS}. */
@@ -76,6 +88,13 @@ final class SeedRedial {
     /** The seed a round found, and the member that answered on it; null when no round found one yet. */
     String seedKey;
     volatile PeerId seedPeer;
+    /**
+     * When the last round was won while the view was empty, on the local base, or -1: the seed has
+     * {@link #ADMIT_WAIT_MILLIS} from then to introduce itself. Cleared when the view is held.
+     */
+    long wonMillis = -1;
+    /** Whether this stretch with nobody in view already logged a seed given up for not admitting (INFO once). */
+    boolean unadmittedLogged;
     /** The round in progress, or null. */
     Round round;
     /**
@@ -135,6 +154,15 @@ final class SeedRedial {
         long wait = TABLE_MILLIS[position];
         position = (position + 1) % TABLE_MILLIS.length;
         return Math.round(wait * (1 + SPREAD * (2 * random.nextDouble() - 1)));
+    }
+
+    /**
+     * When a won round's seed is given up for not introducing itself, or {@link Long#MAX_VALUE} when no won round
+     * waits on it. Under {@link #lock}.
+     */
+    long admitDeadline() {
+        return wonMillis >= 0 && round == null && seedKey != null && nextRoundMillis == Long.MAX_VALUE
+                ? wonMillis + ADMIT_WAIT_MILLIS : Long.MAX_VALUE;
     }
 
     /** Back to the first wait: a link that held at least 5 s ended, or the node woke. */

@@ -23,6 +23,7 @@ public class ConstraintRefusedException extends RuntimeException {
     private final String unit;
     private final String key;
     private final String kind;
+    private final String reason;
 
     public ConstraintRefusedException(String unit, String key, String reason) {
         this(unit, key, reason, ConstraintGate.Decision.RULE);
@@ -38,6 +39,12 @@ public class ConstraintRefusedException extends RuntimeException {
         this.unit = unit;
         this.key = key;
         this.kind = kind == null || kind.isBlank() ? ConstraintGate.Decision.RULE : kind;
+        this.reason = reason == null ? "" : reason;
+    }
+
+    /** The gate's reason, without the unit and key the message adds. */
+    public String reason() {
+        return reason;
     }
 
     /** Why the gate refused, one of the {@link ConstraintGate.Decision} kinds. */

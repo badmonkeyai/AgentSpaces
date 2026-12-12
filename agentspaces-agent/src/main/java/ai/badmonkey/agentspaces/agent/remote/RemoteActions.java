@@ -65,6 +65,18 @@ public final class RemoteActions {
     public static final String REPLY_TAG = "aspace.reply";
 
     /**
+     * The tag naming the call's step: {@code <run>/<path>/<attempt>} of the caller's run (Spring AI Agent's
+     * {@code FleetAgent}), so a resumed step finds an earlier attempt's answer. A worker carries it onto the answer.
+     */
+    public static final String CORRELATION_TAG = "aspace.correlation";
+
+    /** The tag carrying the SHA-256 of the call's input; a worker carries it onto the answer. */
+    public static final String INPUT_TAG = "aspace.input";
+
+    /** The input tags a worker carries onto its answer, unless the handler set them (SPEC §10.6; SCU-S-10). */
+    public static final java.util.List<String> CARRIED_TAGS = java.util.List.of(REPLY_TAG, CORRELATION_TAG, INPUT_TAG);
+
+    /**
      * The tag naming the calling peer (SPEC §10.6, v0.1.39): a runtime that can cancel work or waits for answers
      * takes them only from that peer or from its own replicas.
      */

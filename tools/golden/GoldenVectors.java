@@ -2836,7 +2836,9 @@ public final class GoldenVectors {
      *   warrants_cases                each record vector, its signer's standing, the judging instant and the verdict; then
      *                                 (D36, 2026-12-10) kind cases, record "kind": a permission text, a schema name, whether
      *                                 the permission's kind covers it, and the kind a refusal names it by ("names", absent
-     *                                 when no kind can)
+     *                                 when no kind can); then (D46, 2026-12-10) replace cases, record "replace": the
+     *                                 standing and roles of the counted grant and of a newer one for the same subject, and
+     *                                 whether the newer one replaces it or is outranked
      */
     private static String warrantsVectors(CborCodec codec, HexFormat hex, PeerIdentity founder, GroupId group) throws Exception {
         assertSameNames(ai.badmonkey.agentspaces.api.warrants.RoleBook.class, RawRoleBook.class);
@@ -3073,6 +3075,42 @@ public final class GoldenVectors {
                 c.put("names", names);
             }
             c.put("why", k[3]);
+            verdicts.add(c);
+        }
+        // D46 (2026-12-10, outrank to replace): whether a newer grant for a subject replaces the counted one, by the
+        // standing of each grant's signer and the roles each names; record "replace", with no vector
+        Object[][] replaces = {
+                {"founder", List.of("officer"), "steward", List.of("member"), "outranked",
+                        "a steward's grant over an officer's: the founder signed it, and it names officer"},
+                {"officer", List.of("worker"), "steward", List.of(), "outranked", "a steward cannot replace a grant an officer signed"},
+                {"steward", List.of("worker"), "steward", List.of(), "replaces", "a steward replaces another steward's grant"},
+                {"steward", List.of("steward"), "steward", List.of("worker"), "replaces", "a steward grants steward, so it may replace one"},
+                {"officer", List.of("steward"), "steward", List.of("member"), "outranked", "a steward cannot demote a steward an officer granted"},
+                {"founder", List.of("worker"), "steward", List.of(), "outranked",
+                        "a steward cannot revoke a deployment's delegation grant the founder signed"},
+                {"steward", List.of("worker"), "officer", List.of("reporter"), "replaces", "an officer replaces a steward's grant"},
+                {"officer", List.of("officer"), "officer", List.of(), "replaces", "an officer replaces another officer's grant"},
+                {"founder", List.of("worker"), "officer", List.of(), "outranked", "an officer cannot replace a grant the founder signed"},
+                {"officer", List.of("officer"), "founder", List.of(), "replaces", "the founder replaces any grant"}};
+        for (Object[] r : replaces) {
+            ai.badmonkey.agentspaces.api.warrants.WarrantRules.Standing older = ai.badmonkey.agentspaces.api.warrants.WarrantRules.Standing
+                    .valueOf(((String) r[0]).toUpperCase(java.util.Locale.ROOT));
+            ai.badmonkey.agentspaces.api.warrants.WarrantRules.Standing newer = ai.badmonkey.agentspaces.api.warrants.WarrantRules.Standing
+                    .valueOf(((String) r[2]).toUpperCase(java.util.Locale.ROOT));
+            @SuppressWarnings("unchecked")
+            List<String> olderRoles = (List<String>) r[1];
+            @SuppressWarnings("unchecked")
+            List<String> newerRoles = (List<String>) r[3];
+            boolean replacesIt = ai.badmonkey.agentspaces.api.warrants.WarrantRules.replaceRefusal(older, olderRoles, newer, newerRoles).isEmpty();
+            require((replacesIt ? "replaces" : "outranked").equals(r[4]), r[5] + " is " + r[4]);
+            Map<String, Object> c = new java.util.LinkedHashMap<>();
+            c.put("record", "replace");
+            c.put("olderSigner", r[0]);
+            c.put("olderRoles", olderRoles);
+            c.put("newerSigner", r[2]);
+            c.put("newerRoles", newerRoles);
+            c.put("verdict", r[4]);
+            c.put("why", r[5]);
             verdicts.add(c);
         }
         for (Map.Entry<String, byte[]> r : records.entrySet()) {

@@ -1152,7 +1152,11 @@ class ReplicatedSpaceClusterTest {
                 ai.badmonkey.agentspaces.api.space.TakeMode.PROVISIONAL).orElseThrow();
         network.heal();
         tickAll(6);
-        TakenEntry<TaskEntry> lost = settled(byB) == ai.badmonkey.agentspaces.api.space.Settlement.LOST ? byB : byC;
+        // wait for both judgements: each take's judge runs on its own thread after its own window, so the winner's
+        // settlement may come first, and a loser completed before its judge ran fails as a lapsed take, not a lost one
+        ai.badmonkey.agentspaces.api.space.Settlement sb = settled(byB);
+        settled(byC);
+        TakenEntry<TaskEntry> lost = sb == ai.badmonkey.agentspaces.api.space.Settlement.LOST ? byB : byC;
         Peer loser = lost == byB ? b : c;
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> loser.space().complete(lost, new BigResult("late"), MINUTES_10))
                 .isInstanceOf(ai.badmonkey.agentspaces.api.error.LeaseExpiredException.class).hasMessageContaining("lost its race");

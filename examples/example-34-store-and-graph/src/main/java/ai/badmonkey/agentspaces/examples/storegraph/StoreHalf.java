@@ -201,7 +201,7 @@ public final class StoreHalf {
             out.append(String.format("  reconcile with store-b: %d have, %d need, repairing %s, %d rounds, %d bytes; %s in %d ms;"
                             + " held sets %s; challenge %s%n", r.have(), r.need(), r.repairing(), r.rounds(), r.bytes(),
                     r.repaired() ? "repaired" : "NOT REPAIRED", r.repairMillis(), r.equalSets() ? "equal" : "DIFFER",
-                    r.challenge().passed() ? "passed" : "FAILED"));
+                    r.challenge().passed() ? "passed" : "FAILED " + r.challenge().reason()));
             return out.toString();
         }
     }

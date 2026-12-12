@@ -243,9 +243,12 @@ class WarrantsSpoilerTcpTest {
         r.fence().holding = true;
         ws4.books().forEach(b -> fleet.write(o, b));
         ws4.grants().forEach(g -> fleet.write(o, g));
-        assertThat(fleet.runUntil(Duration.ofSeconds(30), () -> fleet.get("m").warrants().index()
-                .isOfficer(x.id().agent("app"), now()))).as("before the revocation the thief is an officer at m")
-                .isNotNegative();
+        // every honest member but the held r merges the mint before the repair: a member that meets it only after the
+        // founder's revocation refuses it, holds no grant for the thief, and counts its later writes no-grant, not
+        // standing (the reason the old wait on m alone let through under load)
+        assertThat(fleet.runUntil(Duration.ofSeconds(30), () -> fleet.honest().stream().filter(m -> m != r)
+                .allMatch(m -> m.warrants().index().isOfficer(x.id().agent("app"), now()))))
+                .as("before the revocation the thief is an officer at every honest member but r").isNotNegative();
         x.space("ledger").write(new Entry("during the theft"), DAYS);
         // the founder repairs: revokes the officer, writes book v2 without it, re-issues the steward
         honest.books().subList(1, 2).forEach(b -> fleet.write(f, b));

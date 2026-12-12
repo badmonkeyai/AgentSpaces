@@ -107,6 +107,11 @@ final class StoreFleet implements AutoCloseable {
     final Map<PeerId, CapabilityAdvertisement> ads = new ConcurrentHashMap<>();
     final List<Peer> peers = new ArrayList<>();
     final Set<String> dead = new HashSet<>();
+    /**
+     * The settle window of the content spaces of the peers made after it is set. Zero by default, so a take judges its
+     * race at once; a window makes a racing store judge it only after the window, as a product space does (200 ms).
+     */
+    private volatile Duration contentSettleWindow = Duration.ZERO;
     /** Moves the fleet's time while the test's thread waits on it in a blocking call. */
     private final OutsideWaitDriver driver = OutsideWaitDriver.forCurrentThread(clock, () -> {
         VirtualThreadsIdle.await(SETTLE_BOUND);
@@ -179,6 +184,11 @@ final class StoreFleet implements AutoCloseable {
         }
     }
 
+    /** Sets the settle window of the content spaces of the peers made from now on (see {@link #contentSettleWindow}). */
+    void contentSettleWindow(Duration value) {
+        this.contentSettleWindow = value;
+    }
+
     Peer newPeer(String address, long seed, Spec spec, String... seedAddresses) throws IOException {
         PeerIdentity identity = spec.identity() != null ? spec.identity() : PeerIdentity.generate();
         PeerNode node = PeerNode.builder(identity).clock(clock).randomSeed(seed).build();
@@ -192,7 +202,7 @@ final class StoreFleet implements AutoCloseable {
         BlockExchange blocks = new BlockExchange(runtime, codec, clock, 0, BlockExchange.DEFAULT_MAX_BLOCK_BYTES);
         DiscoveryService discovery = new DiscoveryService(runtime, new AdCache(codec, clock), codec, identity.peerId());
         ReplicatedSpace contentSpace = ReplicatedSpace.builder(runtime, "content", identity, "content")
-                .clock(clock).settleWindow(Duration.ZERO).blocks(blocks).build();
+                .clock(clock).settleWindow(contentSettleWindow).blocks(blocks).build();
         ReplicatedSpace refSpace = ReplicatedSpace.builder(runtime, "refs", identity, "refs")
                 .clock(clock).settleWindow(Duration.ZERO).build();
         NodeStore nodes = spec.nodes() != null ? spec.nodes() : new NodeStore(new MemoryBlockStore(), clock);

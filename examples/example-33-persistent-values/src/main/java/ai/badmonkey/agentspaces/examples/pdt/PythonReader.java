@@ -158,6 +158,28 @@ public final class PythonReader implements AutoCloseable {
     }
 
     /**
+     * Asks the worker for the heads it merges on a deref: those whose trees it has loaded (refs.py {@code heads});
+     * their roots.
+     */
+    public synchronized java.util.Set<String> headRoots() throws IOException {
+        String line = command("heads");
+        if (!line.contains("\"ok\":true")) {
+            throw new IOException("the Python reader failed to list its heads: " + abbreviate(line));
+        }
+        java.util.Set<String> roots = new java.util.HashSet<>();
+        Matcher matcher = ROOT.matcher(line);
+        while (matcher.find()) {
+            roots.add(matcher.group(1));
+        }
+        return roots;
+    }
+
+    /** Asks the worker for its facade's and tree swarm's counters; the raw JSON answer line, for a failure's report. */
+    public synchronized String stats() throws IOException {
+        return command("stats");
+    }
+
+    /**
      * Asks the worker to assoc one key of the map ref it holds (a Python-side swap, PD-Q-INT-03);
      * the root of the value it computed.
      */

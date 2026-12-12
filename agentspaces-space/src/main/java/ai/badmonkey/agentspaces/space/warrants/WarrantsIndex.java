@@ -670,11 +670,16 @@ public final class WarrantsIndex {
         return counted;
     }
 
-    /** Per subject, the newest grant whose signer has standing and whose signer rules hold. */
+    /**
+     * Per subject, the grant that counts: of each signer with standing, its newest grant its rules allow; then, oldest
+     * first, each replaces the one counted before it only when it outranks it (D46, {@link WarrantRules#replaceRefusal}).
+     * A newer grant that does not outrank the counted one is dropped, and the counted one keeps counting. Every replica
+     * folds the same grants in the same order, so they agree.
+     */
     private Map<String, RoleGrant> newestGrants(Map<PeerId, SignerStanding> standing) {
         Map<String, RoleGrant> out = new HashMap<>();
         for (Map.Entry<String, Map<PeerId, List<RoleGrant>>> e : grants.entrySet()) {
-            RoleGrant best = null;
+            List<RoleGrant> candidates = new ArrayList<>(e.getValue().size());
             for (Map.Entry<PeerId, List<RoleGrant>> bySigner : e.getValue().entrySet()) {
                 SignerStanding s = standing.get(bySigner.getKey());
                 if (s == null) {
@@ -684,15 +689,21 @@ public final class WarrantsIndex {
                 for (int i = list.size() - 1; i >= 0; i--) {
                     RoleGrant g = list.get(i);
                     if (WarrantRules.refusal(g, s.standing()).isEmpty()) {
-                        if (best == null || RoleGrant.NEWEST.compare(g, best) > 0) {
-                            best = g;
-                        }
+                        candidates.add(g);
                         break; // the newest from this signer that its rules allow
                     }
                 }
             }
-            if (best != null) {
-                out.put(e.getKey(), best);
+            candidates.sort(RoleGrant.NEWEST);
+            RoleGrant counted = null;
+            for (RoleGrant g : candidates) {
+                if (counted == null || WarrantRules.replaceRefusal(standing.get(counted.issuer()).standing(), counted.roles(),
+                        standing.get(g.issuer()).standing(), g.roles()).isEmpty()) {
+                    counted = g;
+                }
+            }
+            if (counted != null) {
+                out.put(e.getKey(), counted);
             }
         }
         return out;
@@ -1330,6 +1341,11 @@ public final class WarrantsIndex {
             View v = view(nowMillis);
             Standing s = standingOf(v, g.issuer());
             Optional<String> refusal = WarrantRules.refusal(g, s);
+            RoleGrant counted = v.newest().get(g.subject());
+            if (refusal.isEmpty() && counted != null && RoleGrant.NEWEST.compare(g, counted) > 0) {
+                // D46: a newer grant that does not outrank the counted one never counts; it verifies, so no strike
+                refusal = WarrantRules.replaceRefusal(standingOf(v, counted.issuer()), counted.roles(), s, g.roles());
+            }
             return refusal.map(r -> new RecordVerdict(false, reasonOf(r), false, r))
                     .orElseGet(() -> new RecordVerdict(true, null, false, "grant v" + g.version() + " for "
                             + g.subject() + " from a " + s));
@@ -1382,21 +1398,13 @@ public final class WarrantsIndex {
     }
 
     /**
-     * The kind as a refusal names it (D36): the schema name's tail after the last {@code .}, {@code $} or {@code /}
-     * when that tail is a valid kind, else the full name when it is one, else null ({@link Permission#namingKind}).
-     */
-    static String shortKind(String kind) {
-        return Permission.namingKind(kind);
-    }
-
-    /**
      * The permission a refusal says the act needs, as canonical text. It never throws on entry data (D36): a kind no
      * permission can express is left out, and a space or tag no permission can hold is written as it is, since the
      * text only explains a refusal that is counted either way.
      */
     static String neededText(String verb, String space, String kind, String whose, List<String> claimed) {
         List<String> stamp = claimed.isEmpty() ? null : claimed;
-        String named = shortKind(kind);
+        String named = Permission.namingKind(kind); // D36: the kind as a refusal names it, or null
         try {
             return Permission.of(verb, space, named, whose, stamp).text();
         } catch (IllegalArgumentException inexpressible) {

@@ -386,6 +386,20 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
      */
     private final Map<String, Long> refusedForgetAt = new HashMap<>();
     private final java.util.TreeMap<Long, Set<String>> refusedForgetBy = new java.util.TreeMap<>();
+    /**
+     * Claims on entries this replica does not hold yet, under a rule that judges entries (srad/authorization.md D50):
+     * a claim is judged by the entry's real writer, which only the record names, so it waits here, acknowledged like
+     * other late evidence (AZ-J-07), and is judged when the record arrives ({@link #applyPendingClaims}). By entry, at
+     * most {@link #DISPLACED_PER_ENTRY} claims each and {@link #REFUSED_ACK_CAP} entries, eldest first. Under
+     * {@link #lock}.
+     */
+    private final java.util.LinkedHashMap<EntryId, List<SpaceWire.SignedClaim>> pendingClaims =
+            new java.util.LinkedHashMap<>(16, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<EntryId, List<SpaceWire.SignedClaim>> eldest) {
+                    return size() > REFUSED_ACK_CAP;
+                }
+            };
     /** Entries whose claim was refused for a revoked holder, so the completion
      * that would authenticate against that claim is acknowledged, not re-offered. */
     private final Set<EntryId> refusedClaimEntries = java.util.Collections.newSetFromMap(
@@ -4346,6 +4360,9 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
                         dto.agentCertificate()))) {
             return false;
         }
+        // D50: claims that came before this record are judged now, by its writer, before a completion authenticates
+        // against its holder's claim
+        boolean claimsChanged = admission.judgesEntries() && applyPendingClaims(dto.record());
         // A completion is judged against the claim held now, which an earlier claim in the same delta may have set.
         // The check made before the lock named the claim it expected; when that is the claim held, its answer stands,
         // so a delta of completions verifies no signature under the lock (RE-M-08).
@@ -4564,7 +4581,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         if (hadRecord) {
             changed |= applyPending(entryId);
         }
-        return changed;
+        return changed || claimsChanged;
     }
 
     /**
@@ -4937,6 +4954,18 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
      * @return whether the held claim changed: false when the claim was refused, deferred, or already held
      */
     private boolean mergeClaim(EntryId entryId, SpaceWire.SignedClaim claim) {
+        return mergeClaim(entryId, claim, null);
+    }
+
+    /**
+     * Merges one received, verified claim, judged against the record this replica holds or, when it holds none yet,
+     * against {@code arriving}: the verified record of the state that is merging now (D50).
+     *
+     * @param arriving the entry's verified record when it is arriving with this merge, or null
+     * @return whether the held claim changed: false when the claim was refused, deferred, held pending its entry, or
+     *         already held
+     */
+    private boolean mergeClaim(EntryId entryId, SpaceWire.SignedClaim claim, EntryRecord arriving) {
         if (dropsControlId(entryId)) {
             return false; // annex I.6: an id holding a control character never enters the audited set
         }
@@ -4959,8 +4988,26 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         // an AUTHORIZER rule may consult a cache; under a rule whose evidence
         // can be late (CREDENTIAL, AUTHORIZER) the claim is dropped silently and
         // anti-entropy re-offers it once the evidence is here.
+        EntryRecord judgedRecord = null;
+        if (admission.judgesEntries()) {
+            // D50: a take is judged by the entry's real writer, which only its record names. A claim on an entry this
+            // replica does not hold yet is not judged now (an unknown writer would make the owner's own take look
+            // like a take of another's): it waits, acknowledged, and is judged when the record arrives.
+            synchronized (lock) {
+                judgedRecord = crdt.state(entryId).map(EntryState::record).orElse(arriving);
+                if (judgedRecord == null) {
+                    holdPendingClaim(entryId, claim);
+                }
+            }
+            if (judgedRecord == null) {
+                acknowledgeAdmissionRefusal(entryId, "c:" + entryId.value() + "=" + claimHash(claim.claim()),
+                        claim.claim().expiresAtMillis() + SpaceStateCrdt.lapsedKeepMillis(maxLeaseMillis()));
+                return false;
+            }
+        }
         boolean admitted = admission.judgesEntries()
-                ? admission.admitsEntry(claim.claim().holder(), SpaceAdmission.Scope.TAKE, factsOf(entryId), nowMillis())
+                ? admission.admitsEntry(claim.claim().holder(), SpaceAdmission.Scope.TAKE, factsOf(judgedRecord),
+                        nowMillis())
                 : admits(claim.claim().holder(), SpaceAdmission.Scope.TAKE, nowMillis());
         if (!admitted && !admission.strikesOnRefusal()) {
             if (admission.judgesEntries()) {
@@ -4985,7 +5032,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             long observed = current == null ? 0 : current.epoch();
             Lead lead = lead(offered.stamp().physical(), now);
             HlcTimestamp issued = crdt.state(entryId)
-                    .map(state -> state.record().issued()).orElse(null);
+                    .map(state -> state.record().issued()).orElse(arriving == null ? null : arriving.issued());
             if (!admitted) {
                 violation = "claim by unadmitted agent"; // spec §7.5, ALLOWLIST strikes
             } else if (!HybridLogicalClock.isAcceptable(offered.stamp())) {
@@ -5223,6 +5270,74 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             displacedOwn.put(entryId, new Reoffer(lost, localMillis()));
             anyDisplacedOwn = true;
             reofferDue = true;
+        }
+    }
+
+    /** Keeps a claim on an entry this replica does not hold yet, to be judged when its record arrives (D50). */
+    private void holdPendingClaim(EntryId entryId, SpaceWire.SignedClaim claim) {
+        List<SpaceWire.SignedClaim> waiting = pendingClaims.computeIfAbsent(entryId, k -> new ArrayList<>(2));
+        if (waiting.stream().anyMatch(c -> c.claim().equals(claim.claim()))) {
+            return;
+        }
+        if (waiting.size() >= DISPLACED_PER_ENTRY) {
+            waiting.remove(0);
+        }
+        waiting.add(claim);
+        claimsHeldPending.incrementAndGet();
+    }
+
+    /**
+     * Judges the claims that waited for an entry's record, now that the verified record is here (D50): each one's
+     * acknowledgement is dropped and the claim merged, admitted or refused by the entry's real writer. Runs before
+     * the arriving state is checked, since a completed state authenticates against its holder's claim.
+     *
+     * @param record the entry's verified record
+     * @return whether a held claim changed
+     */
+    private boolean applyPendingClaims(EntryRecord record) {
+        EntryId entryId = record.entryId();
+        List<SpaceWire.SignedClaim> waiting;
+        synchronized (lock) {
+            waiting = pendingClaims.remove(entryId);
+            if (waiting == null) {
+                return false;
+            }
+            for (SpaceWire.SignedClaim claim : waiting) {
+                String line = "c:" + entryId.value() + "=" + claimHash(claim.claim());
+                admissionAcks.remove(line);
+                if (refusedAckOrder.remove(line) != null) {
+                    crdt = crdt.withoutAck(entryId, line);
+                    unscheduleRefused(line);
+                    bump();
+                }
+            }
+        }
+        boolean changed = false;
+        for (SpaceWire.SignedClaim claim : waiting) {
+            claimsJudgedLate.incrementAndGet();
+            changed |= mergeClaim(entryId, claim, record);
+        }
+        return changed;
+    }
+
+    /** Claims held pending their entry's record (D50), and those judged once it came. */
+    private final AtomicLong claimsHeldPending = new AtomicLong();
+    private final AtomicLong claimsJudgedLate = new AtomicLong();
+
+    /** How many claims arrived before their entry and waited for its record (D50), for tests and figures. */
+    public long claimsHeldPending() {
+        return claimsHeldPending.get();
+    }
+
+    /** How many waiting claims were judged once their entry's record arrived (D50). */
+    public long claimsJudgedLate() {
+        return claimsJudgedLate.get();
+    }
+
+    /** How many entries have claims waiting for their record now (D50). */
+    public int claimsPending() {
+        synchronized (lock) {
+            return pendingClaims.size();
         }
     }
 
@@ -7319,6 +7434,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
                 replicated.remove(entryId);
                 ownWrites.remove(entryId);
                 pendingStates.remove(entryId);
+                pendingClaims.remove(entryId);
                 generation++;
                 expiredFired.remove(entryId);
                 reappearedEpochs.remove(entryId);

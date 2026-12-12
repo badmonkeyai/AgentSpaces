@@ -56,8 +56,8 @@ import java.util.function.BiConsumer;
  *
  * <p>The order of a join: {@link #prepare} before joining (the capability, its requirement, and the grants of the
  * {@link GrantSource}s in the self-advertisement), then {@link #create} once the group's runtime exists, then the
- * {@code warrants} space built with {@link #admission(String)} and {@link #attach}ed before any other space of the
- * group, whose spaces each take {@link #admission(String)}.
+ * {@code warrants} space built with {@link #admission(String)} and {@link #schemaRegistry()} (D49) and {@link #attach}ed
+ * before any other space of the group, whose spaces each take {@link #admission(String)}.
  *
  * <p>Only a group with a signed founding can be warranted (AZ-M-13): the founder roots standing. The starter refuses a
  * group founded from text; a caller wiring this by hand checks {@link GroupRuntime#founding()} itself.
@@ -212,9 +212,30 @@ public final class GroupWarrants implements AutoCloseable {
         return new WarrantsAdmission(index, spaceName);
     }
 
+    /** The record types of the {@code warrants} space: the role book and the role grant (D49). */
+    public static List<Class<?>> recordTypes() {
+        return List.of(RoleBook.class, RoleGrant.class);
+    }
+
     /**
-     * Attaches the group's {@code warrants} space, built with {@link #admission(String)} of {@code warrants}: every
-     * book and grant it already holds is offered to the index, and the renewer starts (AZ-J-03, J-06).
+     * A schema registry that already knows the {@code warrants} space's record types (D49). Build the space with it
+     * (or name {@link #recordTypes()} as its schema hints): the space joins the gossip bus as it is built, before
+     * {@link #attach}, and a book or grant that arrived in between with its type unknown decoded to nothing and was
+     * judged a forgery, striking its honest signer.
+     *
+     * @return a new registry with {@link RoleBook} and {@link RoleGrant} registered
+     */
+    public static ai.badmonkey.agentspaces.api.spi.SchemaRegistry schemaRegistry() {
+        ai.badmonkey.agentspaces.api.spi.SchemaRegistry schemas =
+                new ai.badmonkey.agentspaces.space.local.SimpleSchemaRegistry();
+        recordTypes().forEach(schemas::register);
+        return schemas;
+    }
+
+    /**
+     * Attaches the group's {@code warrants} space, built with {@link #admission(String)} of {@code warrants} and with
+     * its record types known from the start ({@link #schemaRegistry()}, D49): every book and grant it already holds is
+     * offered to the index, and the renewer starts (AZ-J-03, J-06).
      *
      * @param warrants the space
      * @return this binding

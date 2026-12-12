@@ -451,6 +451,8 @@ public final class Refs implements AutoCloseable {
         final List<Consumer<T>> watchers = new CopyOnWriteArrayList<>();
         final List<Consumer<PConflict>> conflictListeners = new CopyOnWriteArrayList<>();
         volatile Heads lastHeads;
+        /** The last heads a read found loaded, which a read answers while every live version is still loading. */
+        volatile Heads loadedHeads;
         volatile Set<String> liveRoots = Set.of();
         volatile Subscription subscription;
         volatile long subscriptionRenewedMillis;
@@ -960,10 +962,11 @@ public final class Refs implements AutoCloseable {
     // ------------------------------------------------------------ reading
 
     /**
-     * The heads of a name as this reader sees them now.
+     * The heads of a name as this reader sees them now. While every live version is still loading, they are the last
+     * heads a read found loaded (or the latest version this reader holds).
      *
      * @param name the ref name
-     * @return the heads; empty when the name has no handle or no version
+     * @return the heads; empty when the name has no handle or no version, or this reader holds none
      */
     public Heads heads(String name) {
         State<?> state = states.get(name);
@@ -1026,7 +1029,36 @@ public final class Refs implements AutoCloseable {
                 loadable.removeAll(folded);
             }
         }
-        return new Heads(state.name, headsAmong(loadable));
+        List<Heads.Head> heads = headsAmong(loadable);
+        if (!heads.isEmpty()) {
+            Heads found = new Heads(state.name, heads);
+            state.loadedHeads = found;
+            return found;
+        }
+        // While every live version is still loading, the heads are the last ones a read found loaded: a reader whose
+        // fetch of the newer version runs slow (a cold fetch under load, once the writer cancelled the version it held)
+        // answers that version, never the empty value, until a newer one loads (example 33, 2026-12-11; Python and
+        // Ruby first). A reader that never loaded a version still reads the empty value.
+        for (Heads.Head head : live) {
+            if (!state.ignoredEntries.contains(head.entryId())) {
+                return lastLoaded(state);
+            }
+        }
+        return new Heads(state.name, heads);
+    }
+
+    /**
+     * The heads a read answers while every live version is still loading: the last heads a read found loaded when this
+     * reader still holds them all, else the held version with the largest seq this reader knows, as {@link #deref}
+     * answers a linear ref whose head is taken; none when it holds no version.
+     */
+    private Heads lastLoaded(State<?> state) {
+        Heads last = state.loadedHeads;
+        if (last != null && !last.isEmpty() && allHeld(last)) {
+            return last;
+        }
+        Heads.Head latest = latestHeldVersion(state);
+        return new Heads(state.name, latest == null ? List.of() : List.of(latest));
     }
 
     /**

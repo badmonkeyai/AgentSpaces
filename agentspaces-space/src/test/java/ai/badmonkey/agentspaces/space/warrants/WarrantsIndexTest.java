@@ -309,20 +309,36 @@ class WarrantsIndexTest {
         assertThat(index.grant(subject(f.officer), NOW).orElseThrow().version()).isEqualTo(10);
     }
 
+    /**
+     * Two officers revoking each other fail closed. Since D46 an officer cannot replace a grant the founder signed, so
+     * the loop needs officers that a third officer granted: then each revocation outranks the grant it replaces.
+     */
     @Test
     void twoOfficersRevokingEachOtherFailClosed() {
         WarrantsIndex index = f.index();
         PeerIdentity a = WarrantsFixtures.id("officer-a");
         PeerIdentity b = WarrantsFixtures.id("officer-b");
-        index.offer(f.book(f.founder, 1, T0, "guarded", List.of(subject(a), subject(b)), Map.of(), Map.of()), NOW);
-        index.offer(f.grant(f.founder, subject(a), List.of("officer"), 1, T0, WEEK), NOW);
-        index.offer(f.grant(f.founder, subject(b), List.of("officer"), 1, T0, WEEK), NOW);
+        index.offer(f.book(f.founder, 1, T0, "guarded", List.of(subject(f.officer), subject(a), subject(b)), Map.of(), Map.of()), NOW);
+        index.offer(f.grant(f.founder, subject(f.officer), List.of("officer"), 1, T0, WEEK), NOW);
+        index.offer(f.grant(f.officer, subject(a), List.of("officer"), 1, T0, WEEK), NOW);
+        index.offer(f.grant(f.officer, subject(b), List.of("officer"), 1, T0, WEEK), NOW);
         index.offer(f.grant(a, subject(b), List.of(), 2, T0.plusSeconds(1), WEEK), NOW);
         index.offer(f.grant(b, subject(a), List.of(), 2, T0.plusSeconds(1), WEEK), NOW);
         assertThat(index.contested(NOW)).isTrue();
         assertThat(index.standing(a.peerId(), NOW)).isEqualTo(Standing.NONE);
         assertThat(index.standing(b.peerId(), NOW)).isEqualTo(Standing.NONE);
         assertThat(index.isOfficer(agent(f.founder), NOW)).isTrue();
+
+        // D46: officers the founder granted cannot revoke each other at all, so they never contest
+        WarrantsIndex founded = f.index();
+        founded.offer(f.book(f.founder, 1, T0, "guarded", List.of(subject(a), subject(b)), Map.of(), Map.of()), NOW);
+        founded.offer(f.grant(f.founder, subject(a), List.of("officer"), 1, T0, WEEK), NOW);
+        founded.offer(f.grant(f.founder, subject(b), List.of("officer"), 1, T0, WEEK), NOW);
+        founded.offer(f.grant(a, subject(b), List.of(), 2, T0.plusSeconds(1), WEEK), NOW);
+        founded.offer(f.grant(b, subject(a), List.of(), 2, T0.plusSeconds(1), WEEK), NOW);
+        assertThat(founded.contested(NOW)).isFalse();
+        assertThat(founded.standing(a.peerId(), NOW)).isEqualTo(Standing.OFFICER);
+        assertThat(founded.standing(b.peerId(), NOW)).isEqualTo(Standing.OFFICER);
     }
 
     /**
@@ -388,5 +404,59 @@ class WarrantsIndexTest {
         assertThat(heard[0]).as("a known record moves nothing").isEqualTo(1);
         index.offer(f.grant(f.founder, subject(f.officer), List.of("officer"), 1, T0, WEEK), NOW);
         assertThat(heard[0]).isEqualTo(2);
+    }
+
+    /**
+     * D46, outrank to replace (authorization audit 2026-12-10, AZ6-01). Before D46 a steward's newer grant for an
+     * officer's subject, naming {@code member}, became the subject's newest: the officer lost {@code officer}, its standing,
+     * and by D15 every book and grant it signed. Now a newer grant replaces the counted one only when its signer stands at
+     * least as high as the counted grant's signer and may grant every role either names. PREVENTED: the steward's grants
+     * over the officer, over a grant the founder signed and over a grant naming {@code officer} never count, and the record
+     * judge refuses them as {@code outranked} without a strike. Allowed: a steward over another steward's grant, an
+     * officer over a steward's, and the founder over anything.
+     */
+    @Test
+    void aStewardCannotDemoteAnOfficerOrReplaceAHigherSignersGrant() {
+        WarrantsIndex index = standard();
+        index.offer(f.book(f.officer, 2, T0.plusSeconds(5), "guarded", List.of(subject(f.officer)), WarrantsFixtures.roles(),
+                WarrantsFixtures.spaces()), NOW);
+        index.offer(f.grant(f.officer, subject(f.worker), List.of("worker"), 1, T0.plusSeconds(5), WEEK), NOW);
+        index.offer(f.grant(f.founder, subject(f.member), List.of("worker"), 1, T0.plusSeconds(5), WEEK), NOW);
+        assertThat(index.bookVersion(NOW)).isEqualTo(2);
+
+        // the steward's newer grants: over the officer, over a grant the officer signed, over the founder's
+        RoleGrant demote = f.grant(f.steward, subject(f.officer), List.of("member"), 2, T0.plusSeconds(10), WEEK);
+        RoleGrant overWorker = f.grant(f.steward, subject(f.worker), List.of(), 2, T0.plusSeconds(10), WEEK);
+        RoleGrant overFounders = f.grant(f.steward, subject(f.member), List.of(), 2, T0.plusSeconds(10), WEEK);
+        for (RoleGrant g : List.of(demote, overWorker, overFounders)) {
+            WarrantsIndex.RecordVerdict v = index.judgeRecord(g, agent(f.steward), NOW);
+            assertThat(v.counts()).as(g.subject() + " refused at the record judge").isFalse();
+            assertThat(v.reason()).isEqualTo("outranked");
+            assertThat(v.strikes()).as("it verifies: no strike").isFalse();
+            index.offer(g, NOW); // as a hint would carry it: the index drops it all the same
+        }
+        assertThat(index.officers(NOW)).as("PREVENTED: the officer keeps officer").contains(subject(f.officer));
+        assertThat(index.standing(f.officer.peerId(), NOW)).isEqualTo(Standing.OFFICER);
+        assertThat(index.bookVersion(NOW)).as("and its book keeps counting").isEqualTo(2);
+        assertThat(index.grant(subject(f.worker), NOW).orElseThrow().roles()).as("the officer's grant counts").containsExactly("worker");
+        assertThat(index.grant(subject(f.member), NOW).orElseThrow().issuer()).as("the founder's grant counts").isEqualTo(f.founder.peerId());
+
+        // a steward over another steward's grant: equal standing, every role one a steward grants
+        index.offer(f.grant(f.steward, subject(f.thief), List.of("steward"), 1, T0.plusSeconds(11), WEEK), NOW);
+        PeerIdentity third = WarrantsFixtures.id("third-steward");
+        index.offer(f.grant(f.thief, subject(third), List.of("worker"), 1, T0.plusSeconds(12), WEEK), NOW);
+        index.offer(f.grant(f.steward, subject(third), List.of(), 2, T0.plusSeconds(13), WEEK), NOW);
+        assertThat(index.grant(subject(third), NOW).orElseThrow().roles()).as("a steward revokes another steward's grant").isEmpty();
+        // an officer over a steward's grant, and the founder over the officer's
+        index.offer(f.grant(f.officer, subject(third), List.of("reporter"), 3, T0.plusSeconds(14), WEEK), NOW);
+        assertThat(index.grant(subject(third), NOW).orElseThrow().roles()).containsExactly("reporter");
+        index.offer(f.grant(f.founder, subject(f.worker), List.of(), 3, T0.plusSeconds(15), WEEK), NOW);
+        assertThat(index.grant(subject(f.worker), NOW).orElseThrow().roles()).as("the founder revokes the officer's grant").isEmpty();
+
+        // the rule itself
+        assertThat(WarrantRules.replaceRefusal(Standing.FOUNDER, List.of("officer"), Standing.STEWARD, List.of("member"))).isPresent();
+        assertThat(WarrantRules.replaceRefusal(Standing.STEWARD, List.of("officer"), Standing.STEWARD, List.of())).as("a role it may not grant")
+                .isPresent();
+        assertThat(WarrantRules.replaceRefusal(Standing.OFFICER, List.of("officer"), Standing.OFFICER, List.of())).isEmpty();
     }
 }

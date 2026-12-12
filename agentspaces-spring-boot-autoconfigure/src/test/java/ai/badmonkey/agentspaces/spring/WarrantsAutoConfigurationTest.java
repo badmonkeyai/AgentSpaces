@@ -199,6 +199,16 @@ class WarrantsAutoConfigurationTest {
                 ai.badmonkey.agentspaces.api.space.Lease.of(Duration.ofMinutes(1))))
                 .as("an observer writes nothing that counts")
                 .hasMessageContaining("write jobs/Job#v1 own");
+
+        // the seam from the starter to the index (authorization audit 2026-12-10): the group's authorizer, as wired, answers
+        // privileged questions from the book, not from membership, so a cut WarrantsAuthorizer fails here, not only in a unit test
+        ai.badmonkey.agentspaces.api.spi.Authorizer wired = f.authorizers().forGroup("fleet");
+        assertThat(wired.permits(founder.agent("app"), ai.badmonkey.agentspaces.api.spi.Authorizer.Operation.SPACE_READ, "ledger")).as("the founder reads the closed ledger").isTrue();
+        assertThat(wired.permits(joinerId.agent("app"), ai.badmonkey.agentspaces.api.spi.Authorizer.Operation.SPACE_READ, "ledger"))
+                .as("an observer member does not read the closed ledger").isFalse();
+        assertThat(wired.permits(joinerId.agent("app"), ai.badmonkey.agentspaces.api.spi.Authorizer.Operation.SPACE_WRITE, "jobs")).as("nor write jobs").isFalse();
+        assertThat(wired.permits(joinerId.peerId(), ai.badmonkey.agentspaces.api.spi.Authorizer.Operation.KEY_HOLDER, "ledger"))
+                .as("nor hold the closed ledger's key").isFalse();
     }
 
     @Test

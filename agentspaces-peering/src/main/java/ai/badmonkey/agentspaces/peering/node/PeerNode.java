@@ -704,6 +704,20 @@ public final class PeerNode implements AutoCloseable {
     private final AtomicLong wakePings = new AtomicLong();
     private final AtomicLong linksSilent = new AtomicLong();
     private final AtomicLong introductionsUnanswered = new AtomicLong();
+    /** Seed links given up because the seed answered and never introduced itself while the view stayed empty. */
+    private final AtomicLong seedsUnadmitted = new AtomicLong();
+    /**
+     * Endpoint keys ({@link SeedRedial#key}) whose dial reached this node itself: the channel attested this node's own
+     * identity. A member that advertises a loopback address (the console's {@code 127.0.0.1:7700} seen from a pod that
+     * listens on 7700 too, 2026-12-11) names this node's own listener here, so it is never dialled again.
+     */
+    private final Set<String> selfEndpoints = ConcurrentHashMap.newKeySet();
+    /** Dials refused because the channel attested this node itself. */
+    private final AtomicLong selfDials = new AtomicLong();
+    /** Links dialled for a member that proved another peer was at the address, never the member's channel. */
+    private final AtomicLong misdials = new AtomicLong();
+    /** Endpoint keys whose misdial was logged, so each is logged once. */
+    private final Set<String> misdialLogged = ConcurrentHashMap.newKeySet();
     /** The node-wide participant of the dead-link rule and the unanswered introductions. */
     private DueWork.Registration linkWatch;
     /** When a probe's digests last started a targeted pull from a peer, so a persistent mismatch pulls once per period. */
@@ -3806,6 +3820,8 @@ public final class PeerNode implements AutoCloseable {
             if (!empty && st.linkSinceMillis < 0) {
                 st.linkSinceMillis = mono; // linked: somebody is in view
                 st.closedBeforeAdmissionLogged = false;
+                st.unadmittedLogged = false;
+                st.wonMillis = -1; // admitted: no won round waits on its seed any more
             } else if (empty && st.linkSinceMillis >= 0) {
                 // The link ended. One that held at least the table's first wait resets the table and redials at once;
                 // a shorter one waits the next step, so a seed that admits and drops this node at once climbs the
@@ -3836,6 +3852,10 @@ public final class PeerNode implements AutoCloseable {
                         + " admitting this node; the seeds are dialled again in " + wait + " ms");
                 st.seedPeer = null;
                 st.seedKey = null;
+                st.wonMillis = -1;
+            }
+            if (empty && mono >= st.admitDeadline() && hasSeedsToDial(runtime.id())) {
+                giveUpUnadmittedSeed(runtime, st, mono);
             }
             boolean seedsChanged = st.seedsChanged;
             st.seedsChanged = false;
@@ -3856,8 +3876,49 @@ public final class PeerNode implements AutoCloseable {
             if (round != null) {
                 return lastStartWaits(round) ? round.lastStartMillis + SeedRedial.STAGGER_MILLIS : Long.MAX_VALUE;
             }
-            return runtime.membership().allMembers().isEmpty() ? st.nextRoundMillis : Long.MAX_VALUE;
+            return runtime.membership().allMembers().isEmpty() ? Math.min(st.nextRoundMillis, st.admitDeadline())
+                    : Long.MAX_VALUE;
         }
+    }
+
+    /**
+     * A won round's seed answered on its link and, {@link SeedRedial#ADMIT_WAIT_MILLIS} on, has not introduced itself:
+     * the view is still empty (2026-12-11, the replaced card host on k3d). The far end still held this node's identity
+     * as a member, left by the process this one replaced, so it took the introduction as that member's frame (its
+     * {@code CHANNEL_HELLO} on the new link won the round) and sent no introduction back; when it dropped that member
+     * for silence, only a new introduction could admit this node, and none was coming: the won round scheduled nothing,
+     * and the dead-link rule's PING, answered by the far end as a non-member's, kept the link alive. Five minutes
+     * isolated, until the platform's liveness check restarted the process.
+     *
+     * <p>The link is closed, unless a member holds it (then the next round dials a link of its own beside it), and the
+     * next round goes at the table's next wait with this seed last: a fresh link and a fresh introduction, as a new
+     * process would make, on the table's back-off. A view that holds anybody is never judged here, so no link of a
+     * member is ever touched. Under the redial's lock.
+     */
+    private void giveUpUnadmittedSeed(GroupRuntime runtime, SeedRedial st, long mono) {
+        String key = st.seedKey;
+        PeerId seed = st.seedPeer;
+        TransportConnection link = introLinks.get(key);
+        boolean closed = false;
+        if (link != null && holderOf(link) == null && introLinks.remove(key, link)) {
+            dialedLinks.remove(link);
+            link.close();
+            closed = true;
+        }
+        seedsUnadmitted.incrementAndGet();
+        long wait = st.nextWait(random);
+        st.nextRoundMillis = mono + wait;
+        st.lostSeed = key;
+        st.seedPeer = null;
+        st.seedKey = null;
+        st.wonMillis = -1;
+        System.Logger.Level level = st.unadmittedLogged ? System.Logger.Level.DEBUG : System.Logger.Level.INFO;
+        st.unadmittedLogged = true;
+        boolean linkClosed = closed;
+        LOG.log(level, () -> "group " + runtime.id().value() + ": seed " + key + " answered"
+                + (seed == null ? "" : " as " + seed.display()) + " and has not introduced itself in "
+                + SeedRedial.ADMIT_WAIT_MILLIS + " ms with nobody in view; "
+                + (linkClosed ? "the link is closed and " : "") + "the seeds are dialled again in " + wait + " ms");
     }
 
     /** Starts a round of seed dials in list order, the seed lost last at the end. Under the redial's lock. */
@@ -4033,6 +4094,7 @@ public final class PeerNode implements AutoCloseable {
         st.seedKey = key;
         st.seedPeer = peer;
         st.round = null;
+        st.wonMillis = localMillis(); // the seed's introduction is due within SeedRedial.ADMIT_WAIT_MILLIS
         // Nothing is due while the won link stands: the seed's admission holds the view, and a link that closes before
         // it puts the next round on the table (runSeeds). A wait left over from an earlier round would start another at
         // once while the view is still empty, a dial loop against a seed that answers and never admits.
@@ -4141,6 +4203,9 @@ public final class PeerNode implements AutoCloseable {
             return null; // a signalled endpoint names no address to introduce ourselves at
         }
         String key = SeedRedial.key(seed);
+        if (selfEndpoints.contains(key)) {
+            return null; // this node's own listener, by an address it does not advertise (a loopback)
+        }
         TransportConnection previous = introLinks.get(key);
         if (previous != null && !connections.containsValue(previous) && introLinks.remove(key, previous)) {
             previous.close();
@@ -4154,32 +4219,46 @@ public final class PeerNode implements AutoCloseable {
                 connection.close(); // a dial off the loop that connected after the node closed (§9.4)
                 return null;
             }
-            // Before the reader starts: an answer can arrive the moment the link is attached.
-            dialedLinks.put(connection, new DialedLink(groupId, key, localMillis(), seedRound, null));
-            introLinks.put(key, connection);
-            if (!attach(connection)) {
-                return null; // cut for its chain
-            }
-            if (loop.closed()) {
-                // close() ran between the check above and the attach, after it closed every attached link: the
-                // closed flag is set before that, so this second look cannot miss it (the cross-client check of
-                // 2026-11-23).
-                attached.remove(connection);
-                dialedLinks.remove(connection);
-                introLinks.remove(key, connection);
-                connection.close();
+            if (reachedSelf(key, connection)) {
                 return null;
             }
-            maybeAnnounceChannel(groupId, connection, null); // the seed's identity is not known yet
-            sendOn(connection, groupId, null, Envelope.Kind.RUMOR, selfAdRumor(groupId));
-            DueWork.Registration watch = linkWatch;
-            if (watch != null) {
-                watch.wake();
-            }
-            return connection;
+            return introduceOnDialed(groupId, key, connection, seedRound);
         } catch (IOException e) {
             return null; // seed unreachable; others may work, and gossip is redundant
         }
+    }
+
+    /**
+     * Introduces this node on a link it just dialed to an endpoint, as to a seed: watched as an introduction link
+     * (the unanswered-introduction rule closes it when nobody answers), attached, and the introduction sent unaddressed.
+     *
+     * @return the link, or null when it was cut for its chain or the node closed meanwhile
+     */
+    private TransportConnection introduceOnDialed(GroupId groupId, String key, TransportConnection connection,
+                                                  boolean seedRound) throws IOException {
+        // Before the reader starts: an answer can arrive the moment the link is attached.
+        dialedLinks.put(connection, new DialedLink(groupId, key, localMillis(), seedRound, null));
+        introLinks.put(key, connection);
+        if (!attach(connection)) {
+            return null; // cut for its chain
+        }
+        if (loop.closed()) {
+            // close() ran between the check above and the attach, after it closed every attached link: the
+            // closed flag is set before that, so this second look cannot miss it (the cross-client check of
+            // 2026-11-23).
+            attached.remove(connection);
+            dialedLinks.remove(connection);
+            introLinks.remove(key, connection);
+            connection.close();
+            return null;
+        }
+        maybeAnnounceChannel(groupId, connection, null); // the seed's identity is not known yet
+        sendOn(connection, groupId, null, Envelope.Kind.RUMOR, selfAdRumor(groupId));
+        DueWork.Registration watch = linkWatch;
+        if (watch != null) {
+            watch.wake();
+        }
+        return connection;
     }
 
     /**
@@ -4957,9 +5036,11 @@ public final class PeerNode implements AutoCloseable {
      * @param resumes          wakes, per group: forward wall steps longer than the 30 s keepalive bound, and late wakes
      *                         (a timer wake more than 30 s late with no wall step) whose absence no wall step covered
      * @param introductionsUnanswered introduction links closed because nobody answered on them
+     * @param seedsUnadmitted  won seed links given up because the seed answered on them and, with nobody in view, never
+     *                         introduced itself ({@link SeedRedial#ADMIT_WAIT_MILLIS}); the seeds are dialled again
      */
     public record SeedLinkStats(long seedDials, long lateSeedChannels, long seedPings, long wakePings, long linksSilent,
-                                long resumes, long introductionsUnanswered) {
+                                long resumes, long introductionsUnanswered, long seedsUnadmitted) {
     }
 
     /**
@@ -4973,7 +5054,7 @@ public final class PeerNode implements AutoCloseable {
             adopted += runtime.membership().wakePingsAdopted();
         }
         return new SeedLinkStats(seedDials.get(), lateSeedChannels.get(), seedPings.get(), wakePings.get() + adopted,
-                linksSilent.get(), resumeRejoins.get(), introductionsUnanswered.get());
+                linksSilent.get(), resumeRejoins.get(), introductionsUnanswered.get(), seedsUnadmitted.get());
     }
 
     /** The links this node dialed and holds open now; package-private, for tests. */
@@ -5405,7 +5486,7 @@ public final class PeerNode implements AutoCloseable {
             if (round != null) {
                 return lastStartWaits(round) ? round.lastStartMillis + SeedRedial.STAGGER_MILLIS : Long.MAX_VALUE;
             }
-            return st.linkSinceMillis < 0 ? st.nextRoundMillis : Long.MAX_VALUE;
+            return st.linkSinceMillis < 0 ? Math.min(st.nextRoundMillis, st.admitDeadline()) : Long.MAX_VALUE;
         }
     }
 
@@ -5892,6 +5973,13 @@ public final class PeerNode implements AutoCloseable {
      * not an application's write, and no other member's frames. A run a host drives by hand ({@link NodeLoop#tick()})
      * and a node whose loop never started dial on the caller's thread, as before.
      *
+     * <p>A frame waits behind a dial only while no link to the member is held. Once one is (the member dialled in
+     * while this node's dial ran), it goes out on that link at once, ahead of the frames still waiting: a dial to an
+     * address that does not answer runs out its whole connect timeout (5 s for TCP and TLS), and every frame held
+     * behind it meanwhile went unanswered on a live link. On k3d (2026-12-11) the console's dial to a pod address its
+     * host cannot reach held its probes and answers to a newly admitted pod that long, and the pair dropped each other
+     * as silent after every admission, three or four times, before it held (ReplacedProcessLinkTest).
+     *
      * @param undelivered run when a frame handed to a dial is finally not delivered (its dial and every relay failed),
      *                    on the dial's thread; null for none. A frame sent at once reports it by the result instead.
      * @return whether the frame went out, or waits behind a dial
@@ -5900,7 +5988,7 @@ public final class PeerNode implements AutoCloseable {
         if (!sendsDialOffThread()) {
             return sendLinked(groupId, to, kind, body, true);
         }
-        if (!behindDialFor(to)) {
+        if (!behindDialFor(to) || connections.containsKey(to)) {
             Boolean sent = sendLinked(groupId, to, kind, body, false);
             if (sent != null) {
                 return sent;
@@ -7338,13 +7426,22 @@ public final class PeerNode implements AutoCloseable {
         if (refusesLogical(envelope)) {
             return;
         }
-        runtime.gossip().onBootstrapRumor(envelope.from(), rumor);
+        Introduction introduction = connection == null ? null : new Introduction(envelope.from(), connection);
+        Introduction outer = introducing.get(); // a frame delivered inside an answer's send, on a synchronous fabric
+        introducing.set(introduction);
+        try {
+            runtime.gossip().onBootstrapRumor(envelope.from(), rumor);
+        } finally {
+            introducing.set(outer);
+        }
         if (runtime.membership().member(envelope.from()).isPresent()) {
             // Admitted by its own introduction: adopt the side effects a member
             // frame gets, so replies flow over the connection it dialed in on,
             // and forward the now-verified introduction so the rest of the
             // group learns the newcomer (the pre-gate flow forwarded it too —
-            // but only after admission does it deserve fan-out).
+            // but only after admission does it deserve fan-out). The admission
+            // itself took the link as the sender's channel, before the sender
+            // entered the view (admitAdvertisement).
             hlc.update(envelope.stamp());
             if (connection != null) {
                 if (connections.putIfAbsent(envelope.from(), connection) == null) {
@@ -7370,6 +7467,16 @@ public final class PeerNode implements AutoCloseable {
             runtime.gossip().publish(rumor.streamId(), rumor.itemId(), rumor.payload());
         }
     }
+
+    /**
+     * An introduction a non-member sent on a link, while its admission runs on the thread that read it: the admission
+     * takes the link as the newcomer's channel before the newcomer enters the view ({@link #admitAdvertisement}).
+     */
+    private record Introduction(PeerId from, TransportConnection connection) {
+    }
+
+    /** The introduction the current thread is admitting, if any (null on every other path). */
+    private final ThreadLocal<Introduction> introducing = new ThreadLocal<>();
 
     /**
      * Issues (or refuses to issue) a revocation for a group: builds the
@@ -7728,42 +7835,63 @@ public final class PeerNode implements AutoCloseable {
             return; // an attested connection keeps the bare form of §5.6
         }
         Session session = sessions.computeIfAbsent(connection, c -> new Session());
+        HelloOut out;
         synchronized (session) {
             long now = localMillis();
             if (session.key != null || session.answered
                     || (session.helloSent && now - session.helloSentAtMillis < SESSION_HELLO_RETRY_MILLIS)) {
                 return;
             }
-            sendSessionHello(session, groupId, connection, peer, null);
+            out = markSessionHello(session, groupId, peer, null);
         }
+        transmitSessionHello(session, connection, out);
     }
 
     /** How long an unanswered opening hello stands before the next trigger may repeat it. */
     private static final long SESSION_HELLO_RETRY_MILLIS = 5_000;
 
-    /** Sends this node's half (opening when {@code echo} is null, answering otherwise), fully signed. */
-    private void sendSessionHello(Session session, GroupId groupId, TransportConnection connection,
-                                  PeerId peer, byte[] echo) {
+    /** A hello marked as sent under its session's lock, and what the marks replaced, to go out after the lock. */
+    private record HelloOut(byte[] frame, boolean wasSent, boolean wasAnswered, long wasAt) {
+    }
+
+    /**
+     * Marks this node's half (opening when {@code echo} is null, answering otherwise) as sent and encodes it, fully
+     * signed; under the session's lock. Marked before the send: a synchronous fabric delivers the peer's reaction,
+     * which can trigger this node again, before send() returns.
+     */
+    private HelloOut markSessionHello(Session session, GroupId groupId, PeerId peer, byte[] echo) {
         Bodies.SessionHello hello = new Bodies.SessionHello(
                 ai.badmonkey.agentspaces.common.crypto.X25519.rawPublicKey(session.ephemeral.getPublic()),
                 session.nonce, peer, echo);
-        // Marked before the send: a synchronous fabric delivers the peer's reaction, which can
-        // trigger this node again, before send() returns.
-        boolean wasSent = session.helloSent;
-        boolean wasAnswered = session.answered;
-        long wasAt = session.helloSentAtMillis;
+        HelloOut out = new HelloOut(encodeFrame(groupId, peer, Envelope.Kind.SESSION_HELLO, hello),
+                session.helloSent, session.answered, session.helloSentAtMillis);
         session.helloSent = true;
         session.helloSentAtMillis = localMillis();
         session.answered = echo != null;
+        return out;
+    }
+
+    /**
+     * Sends a marked hello, never under the session's lock (2026-12-11): on a synchronous fabric the send runs the
+     * peer's handlers, which take the peer's session lock, and two links' halves opened at once on two threads, each
+     * sending under its own lock, waited on each other for good (a PDT fleet's test hung 55 minutes). A hello that did
+     * not leave has its marks put back, so the next trigger repeats it.
+     *
+     * @return whether it left
+     */
+    private boolean transmitSessionHello(Session session, TransportConnection connection, HelloOut out) {
         try {
-            byte[] frame = encodeFrame(groupId, peer, Envelope.Kind.SESSION_HELLO, hello);
-            connection.send(frame);
+            connection.send(out.frame());
             signedFramesSent.incrementAndGet();
-            countSent(Envelope.Kind.SESSION_HELLO, frame.length);
+            countSent(Envelope.Kind.SESSION_HELLO, out.frame().length);
+            return true;
         } catch (IOException e) {
-            session.helloSent = wasSent; // the next trigger repeats it
-            session.answered = wasAnswered;
-            session.helloSentAtMillis = wasAt;
+            synchronized (session) {
+                session.helloSent = out.wasSent();
+                session.answered = out.wasAnswered();
+                session.helloSentAtMillis = out.wasAt();
+            }
+            return false;
         }
     }
 
@@ -7800,6 +7928,7 @@ public final class PeerNode implements AutoCloseable {
             return;
         }
         Session session = sessions.computeIfAbsent(connection, c -> new Session());
+        HelloOut answer = null;
         synchronized (session) {
             if (session.key != null || (session.remote != null && !session.remote.equals(envelope.from()))) {
                 return; // one session per connection, with one peer
@@ -7822,7 +7951,11 @@ public final class PeerNode implements AutoCloseable {
             session.key = deriveSessionKey(session);
             session.confirmed = !opening;
             if (opening) {
-                sendSessionHello(session, envelope.group(), connection, envelope.from(), hello.nonce());
+                answer = markSessionHello(session, envelope.group(), envelope.from(), hello.nonce());
+            }
+        }
+        if (answer != null && !transmitSessionHello(session, connection, answer)) {
+            synchronized (session) {
                 if (!session.answered) {
                     session.key = null; // the answer did not leave: the opener will open again
                     session.remote = null;
@@ -8146,17 +8279,89 @@ public final class PeerNode implements AutoCloseable {
     }
 
     /**
+     * Whether a link this node just dialed reached this node itself: its channel attests this node's own identity
+     * (2026-12-11, the replaced card host on k3d). The console advertised {@code tls://127.0.0.1:7700}; a pod that
+     * listens on 7700 too dialled it whenever it had no link to the console, and cached the link to itself as the
+     * console's channel, so its probes, answers and introductions to the console all went to itself: both ends dropped
+     * each other as silent every few seconds, for minutes. The link is closed before anything uses it, and the endpoint
+     * is never dialled again. An unattested link is not judged here.
+     */
+    private boolean reachedSelf(String key, TransportConnection connection) {
+        if (!connection.attestedPeer().filter(peerId()::equals).isPresent()) {
+            return false;
+        }
+        connection.close();
+        selfDials.incrementAndGet();
+        if (selfEndpoints.add(key)) {
+            LOG.log(System.Logger.Level.INFO, () -> "endpoint " + key + " reached this node itself (its channel attests"
+                    + " this node); it is a member's address that names this node's own listener here, such as a"
+                    + " loopback address, and is not dialled again");
+        }
+        return true;
+    }
+
+    /** Whom the link held as a peer's channel attests, if any; package-private, for tests. */
+    Optional<PeerId> channelAttests(PeerId peer) {
+        TransportConnection connection = connections.get(peer);
+        return connection == null ? Optional.empty() : connection.attestedPeer();
+    }
+
+    /** Dials refused because the channel attested this node itself; package-private, for tests. */
+    long selfDials() {
+        return selfDials.get();
+    }
+
+    /** Links dialled for a member that proved another peer was there; package-private, for tests. */
+    long misdials() {
+        return misdials.get();
+    }
+
+    /**
+     * A link dialled to reach a member proved, by its channel's attestation, that another peer is at the address
+     * (2026-12-11). It is never the member's channel.
+     */
+    private void misdialed(String key, PeerId member, PeerId found) {
+        misdials.incrementAndGet();
+        if (misdialLogged.add(key)) {
+            LOG.log(System.Logger.Level.INFO, () -> "endpoint " + key + " of " + member.display() + " reached "
+                    + found.display() + ", another peer; the link is not " + member.display() + "'s channel");
+        }
+    }
+
+    /**
      * Dials one advertised endpoint of a member, attaches the connection, and introduces this
      * node on it; the connection another thread raced in first wins and the new one closes.
      */
     private TransportConnection dialEndpoint(GroupId groupId, PeerId to, Transport transport,
                                              PeerAdvertisement.Endpoint endpoint) throws IOException {
+        String key = SeedRedial.key(endpoint);
+        if (selfEndpoints.contains(key)) {
+            throw new IOException(key + " is this node's own listener, not " + to.display());
+        }
         TransportConnection dialed = transport.dial(endpoint.address(), to);
         if (loop.closed()) {
             dialed.close(); // a send's dial off the sender's thread that connected after the node closed (§9.4)
             throw new IOException("the node closed while the dial to " + to.display() + " ran");
         }
-        // Watched from before the reader starts (a close removes it, a cut or a lost race included).
+        if (reachedSelf(key, dialed)) {
+            throw new IOException(key + " reached this node itself, not " + to.display());
+        }
+        Optional<PeerId> attestedAs = dialed.attestedPeer();
+        if (attestedAs.isPresent() && !attestedAs.get().equals(to)) {
+            // The channel proves another peer is at the address (a reused pod address, or a loopback that reaches
+            // another peer in the same pod): never the member's channel, where everything sent the member would go to
+            // that peer and be dropped there. It stays an introduction link, so that peer still learns this node.
+            misdialed(key, to, attestedAs.get());
+            TransportConnection previous = introLinks.get(key);
+            if (previous != null && !connections.containsValue(previous) && introLinks.remove(key, previous)) {
+                previous.close();
+            }
+            introduceOnDialed(groupId, key, dialed, false);
+            throw new IOException(key + " is " + attestedAs.get().display() + "'s, not " + to.display() + "'s");
+        }
+        // Watched from before the reader starts (a close removes it, a cut or a lost race included). An unattested
+        // link proves nobody here: the peer at the other end drops the frames addressed to the member and answers
+        // none of them, so such a link stays the member's channel until the member is dropped as silent, as before.
         dialedLinks.put(dialed, new DialedLink(groupId, SeedRedial.key(endpoint), localMillis(), false, to));
         connectionSchemes.put(dialed, transport.scheme());
         if (!attach(dialed)) {
@@ -8416,7 +8621,24 @@ public final class PeerNode implements AutoCloseable {
             appCardVersion.incrementAndGet();
             hintMoved = true;
         }
+        // A newcomer admitted by its own introduction: the link the introduction came on is its channel before it
+        // enters the view. Once it is in the view other threads send it frames (the loop's newcomer round, a space's
+        // write), and one that found no link dialled the newcomer's advertised address: on k3d (2026-12-11) the
+        // console's dial to a pod address its host cannot reach hung for the connect timeout with every frame for the
+        // pod behind it, and a pod's dial to the console's loopback reached the pod itself (ReplacedProcessLinkTest).
+        Introduction introduction = admission ? introducing.get() : null;
+        if (introduction != null && !introduction.from().equals(ad.issuer())) {
+            introduction = null; // a third party's card in the introduction: no link of its own here
+        }
+        boolean linked = introduction != null && connections.putIfAbsent(ad.issuer(), introduction.connection()) == null;
         runtime.membership().onPeerAdvertisement(ad);
+        if (linked) {
+            if (runtime.membership().member(ad.issuer()).isPresent()) {
+                linksChanged(); // a link opened (EL-L-03); the introduction's handler answers on it
+            } else {
+                connections.remove(ad.issuer(), introduction.connection()); // not admitted after all: no channel held
+            }
+        }
         lastEndpoints.put(ad.issuer(), List.copyOf(ad.endpoints()));
         long issuedMillis = ad.issued().toEpochMilli();
         Long previousIssue = lastAdIssued.get(ad.issuer());

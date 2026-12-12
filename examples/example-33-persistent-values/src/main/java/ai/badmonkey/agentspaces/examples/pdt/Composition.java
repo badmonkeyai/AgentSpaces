@@ -51,6 +51,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -273,8 +274,6 @@ public final class Composition {
     private final Fleet fleet;
     private final Sizes sizes;
     private final Path work;
-    /** How long a root check waits for the Python reader to reach the Java readers' root (HLC round four, 2026-11-08). */
-    private static final Duration PYTHON_CONVERGE = Duration.ofSeconds(30);
 
     private final PythonReader python;
     private final PrintStream out;
@@ -338,6 +337,15 @@ public final class Composition {
         String root0 = rootOf(curator.facts());
         update("1 facts one key", "facts", root0, () -> curator.facts().swap(m -> m.assoc(key(1234), "changed")).root(),
                 Peer::facts, true, true, null);
+        if (python != null && python.running()) {
+            // the Python reader joined after v0, so its first deref fetches the whole map cold, in 10 s attempts with a
+            // doubling backoff between them (refs.py); it catches up here, before the rounds, as the Java readers did
+            // in "1 facts v0", rather than inside the first round's root check
+            String caughtUp = pythonRoot(headRoots(curator.facts()), derefRoot(curator.facts()));
+            if (caughtUp == null || !caughtUp.equals(derefRoot(curator.facts()))) {
+                pythonNote = "did not catch up with facts before the rounds: " + caughtUp;
+            }
+        }
 
         // step 2: the analysts revise facts concurrently; every reader derefs the same root after each round
         List<Peer> readers = fleet.analysts();
@@ -366,7 +374,8 @@ public final class Composition {
             for (Peer reader : readers) {
                 require(derefRoot(reader.facts()).equals(javaRoot), label + ": " + reader.name() + " derefs " + javaRoot);
             }
-            rootChecks.add(new RootCheck("after round " + round, heads.size(), javaRoot, pythonRoot(javaRoot)));
+            rootChecks.add(new RootCheck("after round " + round, heads.size(), javaRoot,
+                    pythonRoot(headRoots(readers.get(0).facts()), javaRoot)));
             long valueBytes = bytesUnder(curator.store(), latestRoot(curator.facts()));
             long delta = bytesOfNewNodes(curator, heads, previousHeads);
             Meter meter = meterFetch(latestRoot(curator.facts()), previousHeads);
@@ -383,7 +392,8 @@ public final class Composition {
         }
         factsRoots.put(curator.name(), derefRoot(curator.facts()));
         String foldRoot = derefRoot(curator.facts());
-        rootChecks.add(new RootCheck("after the fold", headRoots(curator.facts()).size(), foldRoot, pythonRoot(foldRoot)));
+        rootChecks.add(new RootCheck("after the fold", headRoots(curator.facts()).size(), foldRoot,
+                pythonRoot(headRoots(curator.facts()), foldRoot)));
         if (python != null) {
             python.close();
         }
@@ -800,19 +810,61 @@ public final class Composition {
     }
 
     /**
-     * The Python reader's root once it equals the Java readers' root, or its last answer after
-     * {@link #PYTHON_CONVERGE}: the Java readers wait in {@link #awaitConverged}, and the Python reader
-     * now waits as they do (HLC round four, 2026-11-08). One sample read a root two seconds behind
-     * the Java readers in one run of five, and two or three samples later it equalled theirs.
+     * The Python reader's root, read once it has caught up with the Java readers: its root equals theirs, or it
+     * holds the same heads as they do, so the root it computes from them is the cross-language comparison
+     * (PD-Q-INT-01). The Java readers wait on the same condition in {@link #awaitConverged}, within
+     * {@link PersistentValuesFleet#LOAD_TIMEOUT}; the Python reader waits as long. Its deref merges only the heads
+     * it has loaded, and under load a head can take more than one 10 s fetch and a doubling backoff to load
+     * (refs.py {@code _settle_fetches}): the 30 s window this used to give it was shorter than that, and a reader
+     * that was only late read as a mismatch. Under a load of about 150 on ten cores the cold fetch of the 2 MiB map
+     * took the Python reader 125 s (2026-12-10). The wait polls the reader's heads, which drive its fetches, and
+     * derefs (which pulls the ref space and dumps the whole value) when they match and every tenth poll. Past the
+     * wait the last answer is returned, so a reader that never catches up still fails the check, and its heads are
+     * printed.
      */
-    private String pythonRoot(String javaRoot) throws InterruptedException {
+    private String pythonRoot(Set<String> javaHeads, String javaRoot) throws InterruptedException {
+        long started = System.nanoTime();
+        long deadline = started + LOAD_TIMEOUT.toNanos();
         String root = pythonRoot();
-        long deadline = System.nanoTime() + PYTHON_CONVERGE.toNanos();
-        while (root != null && !root.equals(javaRoot) && System.nanoTime() < deadline) {
-            Thread.sleep(200);
-            root = pythonRoot();
+        Set<String> heads = Set.of();
+        for (int poll = 1; root != null && !root.equals(javaRoot) && System.nanoTime() < deadline; poll++) {
+            heads = pythonHeads();
+            if (javaHeads.equals(heads)) {
+                root = pythonRoot(); // the heads it derefs are the Java readers' heads: this root is the comparison
+                break;
+            }
+            if (poll % 10 == 0) {
+                root = pythonRoot();
+            } else {
+                Thread.sleep(200);
+            }
+        }
+        long waited = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        if (root != null && !root.equals(javaRoot)) {
+            out.printf("python root %s after %d ms differs from java %s: python heads %s, java heads %s%n", root, waited,
+                    javaRoot, heads, javaHeads);
+            try {
+                String stats = python.stats();
+                out.printf("python stats: %s%n", stats.length() > 2000 ? stats.substring(0, 2000) + "..." : stats);
+            } catch (Exception e) {
+                out.printf("python stats failed: %s%n", e.getMessage());
+            }
+        } else if (root != null) {
+            out.printf("python root equal to java after %d ms%n", waited);
         }
         return root;
+    }
+
+    private Set<String> pythonHeads() {
+        if (python == null || !python.running()) {
+            return Set.of();
+        }
+        try {
+            return python.headRoots();
+        } catch (Exception e) {
+            pythonNote = "heads failed: " + e.getMessage();
+            return Set.of();
+        }
     }
 
     private String pythonRoot() {

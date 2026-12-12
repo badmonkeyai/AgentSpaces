@@ -100,8 +100,8 @@ class WarrantsVectorsTest {
         JsonNode book = null;
         List<String> verdicts = new ArrayList<>();
         for (JsonNode c : golden.get("warrants_cases")) {
-            if ("kind".equals(c.get("record").asText())) {
-                continue; // D36 kind cases: everyKindCaseCoversAndNamesAsItSays
+            if ("kind".equals(c.get("record").asText()) || "replace".equals(c.get("record").asText())) {
+                continue; // D36 kind cases and D46 replace cases have their own tests
             }
             String name = c.get("vector").asText();
             byte[] wire = bytes(golden, name);
@@ -173,6 +173,34 @@ class WarrantsVectorsTest {
         }
         assertThat(kinds).isEqualTo(12);
         assertThat(verdicts).contains("covered", "not-covered");
+    }
+
+    /**
+     * D46 (2026-12-10, outrank to replace): each replace case says whether a newer grant for a subject replaces the
+     * counted one, by the standing of each grant's signer and the roles each names.
+     */
+    @Test
+    void everyReplaceCaseReplacesOrIsOutrankedAsItSays() throws IOException {
+        int replaces = 0;
+        List<String> verdicts = new ArrayList<>();
+        for (JsonNode c : golden().get("warrants_cases")) {
+            if (!"replace".equals(c.get("record").asText())) {
+                continue;
+            }
+            replaces++;
+            List<String> olderRoles = new ArrayList<>();
+            c.get("olderRoles").forEach(r -> olderRoles.add(r.asText()));
+            List<String> newerRoles = new ArrayList<>();
+            c.get("newerRoles").forEach(r -> newerRoles.add(r.asText()));
+            String got = WarrantRules.replaceRefusal(
+                    WarrantRules.Standing.valueOf(c.get("olderSigner").asText().toUpperCase(java.util.Locale.ROOT)), olderRoles,
+                    WarrantRules.Standing.valueOf(c.get("newerSigner").asText().toUpperCase(java.util.Locale.ROOT)), newerRoles)
+                    .isEmpty() ? "replaces" : "outranked";
+            assertThat(got).as(c.get("why").asText()).isEqualTo(c.get("verdict").asText());
+            verdicts.add(got);
+        }
+        assertThat(replaces).isEqualTo(10);
+        assertThat(verdicts).contains("replaces", "outranked");
     }
 
     @Test

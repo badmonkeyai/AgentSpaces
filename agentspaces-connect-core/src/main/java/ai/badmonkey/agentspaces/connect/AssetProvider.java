@@ -59,6 +59,23 @@ public interface AssetProvider {
     QueryResult query(String asset, Map<String, String> parameters);
 
     /**
+     * Answers one query with typed items (srad/a2ui-remix.md §6.3.4, RMX-T-02), for an asker whose
+     * {@code DataQuery} names {@code items} in {@code accepts}. The {@link ConnectorRuntime} calls it
+     * only for such an asker, and writes text rows from {@link #query} for every other. A provider
+     * that answers typed returns the schema its items follow, the items, and the page; the default
+     * returns {@code null}, and the runtime then answers with today's text rows from {@link #query}.
+     * A provider that answers typed lists {@code items} in its cards' {@code results} access key
+     * ({@link DataQueryEntries#RESULTS}), so askers know to ask for them.
+     *
+     * @param asset      the asset name from the card
+     * @param parameters the query parameters, under the card's declared parameter convention
+     * @return the typed answer, or {@code null} to answer with text rows
+     */
+    default ItemsResult queryItems(String asset, Map<String, String> parameters) {
+        return null;
+    }
+
+    /**
      * Runs one operation the asset's card allowlists in {@code invoke-ops}
      * (srad/agentspaces-js.md JS-C-03, appendix F). The {@link ConnectorRuntime}
      * refuses an operation the card does not list before this is called, and
@@ -125,10 +142,16 @@ public interface AssetProvider {
      *               {@code refused-scope}, {@code target-error},
      *               {@code timeout}); {@code null} on success
      */
-    record InvokeResult(boolean ok, Map<String, String> result, String error) {
+    record InvokeResult(boolean ok, Map<String, String> result, String error,
+                        DataQueryEntries.SchemaRef schema, DataQueryEntries.Item item) {
 
         public InvokeResult {
             result = Map.copyOf(java.util.Objects.requireNonNull(result, "result"));
+        }
+
+        /** A result with no written item, the form before typed results. */
+        public InvokeResult(boolean ok, Map<String, String> result, String error) {
+            this(ok, result, error, null, null);
         }
 
         /** Returns a successful result. */
@@ -136,9 +159,56 @@ public interface AssetProvider {
             return new InvokeResult(true, result, null);
         }
 
+        /**
+         * Returns a successful result carrying the record as written (srad/a2ui-remix.md RMX-T-03),
+         * such as a create or an update with its new revision.
+         */
+        public static InvokeResult written(Map<String, String> result, DataQueryEntries.SchemaRef schema,
+                                           DataQueryEntries.Item item) {
+            return new InvokeResult(true, result, null, schema, item);
+        }
+
         /** Returns a failed result naming the rule that refused the operation. */
         public static InvokeResult failed(String error, String rule, String detail) {
             return new InvokeResult(false, Map.of("rule", rule, "detail", detail), error);
+        }
+    }
+
+    /**
+     * One typed query's answer (srad/a2ui-remix.md §6.3.4).
+     *
+     * @param schema    the data card the items follow
+     * @param items     the items
+     * @param page      the keyset paging, or {@code null} when the provider pages nothing
+     * @param asOf      the source time the answer reflects, or {@code null} when unknown
+     * @param error     an error message when the query could not be answered, else {@code null}
+     * @param errorCode the error's code ({@code unknown-parameter}, {@code invalid-filter},
+     *                  {@code invalid}, {@code too-large}, ...), empty when none
+     */
+    record ItemsResult(DataQueryEntries.SchemaRef schema, List<DataQueryEntries.Item> items,
+                       DataQueryEntries.Page page, Instant asOf, String error, String errorCode) {
+
+        public ItemsResult {
+            java.util.Objects.requireNonNull(schema, "schema");
+            items = items == null ? List.of() : List.copyOf(items);
+            errorCode = errorCode == null ? "" : errorCode;
+        }
+
+        /** Returns a successful answer. */
+        public static ItemsResult of(DataQueryEntries.SchemaRef schema, List<DataQueryEntries.Item> items,
+                                     DataQueryEntries.Page page, Instant asOf) {
+            return new ItemsResult(schema, items, page, asOf, null, "");
+        }
+
+        /** Returns a failed answer with its code. */
+        public static ItemsResult failed(DataQueryEntries.SchemaRef schema, String errorCode, String error) {
+            return new ItemsResult(schema, List.of(), null, null, error, errorCode);
+        }
+
+        /** The items as text rows, for a provider whose {@link AssetProvider#query} answers from the same read. */
+        public QueryResult toRows() {
+            return error != null ? QueryResult.failed(error)
+                    : QueryResult.of(items.stream().filter(item -> !item.deleted()).map(DataQueryEntries.Item::row).toList());
         }
     }
 

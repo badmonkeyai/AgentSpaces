@@ -106,6 +106,7 @@ public final class ConnectorRuntime implements AutoCloseable {
     private final AdvertisementSigner signer = new AdvertisementSigner();
     private final Map<String, Duration> freshnessByAsset = new java.util.concurrent.ConcurrentHashMap<>();
     private final AtomicInteger executed = new AtomicInteger();
+    private final AtomicInteger typedAnswers = new AtomicInteger();
     private final AtomicInteger servedFromSpace = new AtomicInteger();
     private final AtomicInteger materialized = new AtomicInteger();
     private final AtomicInteger invoked = new AtomicInteger();
@@ -455,6 +456,11 @@ public final class ConnectorRuntime implements AutoCloseable {
         return executed.get();
     }
 
+    /** Queries answered with typed items (srad/a2ui-remix.md RMX-T-02), a subset of {@link #executed()}. */
+    public int typedAnswers() {
+        return typedAnswers.get();
+    }
+
     /** How many queries a live space result answered with no source execution. */
     public int servedFromSpace() {
         return servedFromSpace.get();
@@ -555,7 +561,7 @@ public final class ConnectorRuntime implements AutoCloseable {
         // canonical hash for the dedupe check and the stored result, so a
         // client-chosen hash can neither transplant a result nor pre-poison the
         // hash honest askers will compute.
-        String hash = DataQueryEntries.canonicalHash(query.asset(), query.parameters());
+        String hash = DataQueryEntries.canonicalHash(query);
         if (!hash.equals(query.queryHash())) {
             LOG.log(System.Logger.Level.WARNING,
                     "dropping query with forged hash for asset " + query.asset());
@@ -576,12 +582,9 @@ public final class ConnectorRuntime implements AutoCloseable {
                 dataSpace.complete(taken);
                 return;
             }
-            AssetProvider.QueryResult result = provider.query(
-                    query.asset(), query.parameters());
+            DataResult answer = negotiate(query, hash);
             executed.incrementAndGet();
-            EntryHandle handle = dataSpace.complete(taken, new DataResult(hash, query.asset(),
-                    result.rows(), result.error(), connectorName),
-                    Lease.of(freshness));
+            EntryHandle handle = dataSpace.complete(taken, answer, Lease.of(freshness));
             track(query.asset(), handle, freshness);
         } catch (RuntimeException e) {
             LOG.log(System.Logger.Level.WARNING,
@@ -597,6 +600,25 @@ public final class ConnectorRuntime implements AutoCloseable {
     }
 
     /**
+     * srad/a2ui-remix.md §6.3.4 (RMX-T-02): typed items when the asker accepts them and the provider
+     * answers typed, text rows otherwise. Rows are written only for an asker that accepts no other
+     * form, so a typed answer carries none; an asker that accepts items from a provider that answers
+     * only text gets the rows under its own hash.
+     */
+    private DataResult negotiate(DataQuery query, String hash) {
+        if (query.acceptsItems()) {
+            AssetProvider.ItemsResult typed = provider.queryItems(query.asset(), query.parameters());
+            if (typed != null) {
+                typedAnswers.incrementAndGet();
+                return new DataResult(hash, query.asset(), java.util.List.of(), typed.error(), connectorName,
+                        typed.schema(), typed.items(), typed.page(), typed.asOf(), typed.errorCode());
+            }
+        }
+        AssetProvider.QueryResult result = provider.query(query.asset(), query.parameters());
+        return new DataResult(hash, query.asset(), result.rows(), result.error(), connectorName);
+    }
+
+    /**
      * Spec §6.1a, the materializing style: one source change becomes one typed
      * entry whose lease is the asset's freshness window, so retention is the
      * lease and a connector that stops pushing leaves nothing stale behind.
@@ -608,7 +630,7 @@ public final class ConnectorRuntime implements AutoCloseable {
         Duration freshness = freshnessByAsset.getOrDefault(change.asset(), defaultFreshness);
         try {
             changeSpace.write(new AssetChange(change.asset(), change.key(), change.row(),
-                    connectorName), Lease.of(freshness));
+                    connectorName, change.schema(), change.item(), change.op()), Lease.of(freshness));
             materialized.incrementAndGet();
         } catch (RuntimeException e) {
             LOG.log(System.Logger.Level.WARNING,

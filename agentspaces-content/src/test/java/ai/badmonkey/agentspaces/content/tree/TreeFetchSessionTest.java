@@ -68,6 +68,115 @@ class TreeFetchSessionTest {
     }
 
     @Test
+    void aSilentSubtreeHolderDoesNotHoldTheEndgameUntilTheRequestTimeout() {
+        NodeFixtures.Tree tree = v1();
+        SimTreeFabric fabric = new SimTreeFabric();
+        SimTreeFabric.Holder silent = fabric.holder("zSilent").holds(tree);
+        silent.silent = true; // its holding and membership can outlive its process
+        fabric.holder("zLive").holds(tree);
+        MemoryTreeStore mine = new MemoryTreeStore();
+        mine.putVerified(tree.root(), tree.nodes().get(tree.root()));
+        TreeFetchSession session = start(fabric, mine, tree.root(), List.of(), FetchOptions.defaults().prefer(silent.id));
+
+        fabric.tick(TreeFetchSession.ENDGAME_LATE_MILLIS);
+        assertThat(session.complete()).as("no hedge before the lateness threshold").isFalse();
+        fabric.tick(1);
+        assertThat(session.complete()).as(session.trace().toString()).isTrue();
+        assertThat(mine.complete(tree.root())).isTrue();
+        assertThat(fabric.strikes).isEmpty();
+        assertThat(session.trace()).anyMatch(line -> line.contains("endgame: subtree"));
+    }
+
+    @Test
+    void aSilentRootHolderCanBeHedgedToAnotherHolder() {
+        NodeFixtures.Tree tree = v1();
+        SimTreeFabric fabric = new SimTreeFabric();
+        SimTreeFabric.Holder silent = fabric.holder("zSilent").holds(tree);
+        silent.silent = true;
+        fabric.holder("zLive").holds(tree);
+        TreeFetchSession session = start(fabric, new MemoryTreeStore(), tree.root(), List.of(),
+                FetchOptions.defaults().prefer(silent.id));
+
+        assertThat(fabric.runUntilDone(12, TICK)).as(session.trace().toString()).isTrue();
+        assertThat(session.complete()).isTrue();
+        assertThat(fabric.now).isLessThan(1_000_000 + SourceRanking.MIN_TIMEOUT_MILLIS);
+    }
+
+    @Test
+    void anEndgameHedgeIsNotRepeatedOnEveryTickAndTheOriginalAnswerStillCounts() {
+        NodeFixtures.Tree tree = v1();
+        SimTreeFabric fabric = new SimTreeFabric();
+        SimTreeFabric.Holder original = fabric.holder("zOriginal").holds(tree);
+        SimTreeFabric.Holder other = fabric.holder("zOther").holds(tree);
+        original.silent = true;
+        other.silent = true;
+        TreeFetchSession session = start(fabric, new MemoryTreeStore(), tree.root(), List.of(),
+                FetchOptions.defaults().prefer(original.id));
+        fabric.tick(TreeFetchSession.ENDGAME_LATE_MILLIS + 1);
+        for (int i = 0; i < 8; i++) {
+            fabric.tick(TICK);
+        }
+        assertThat(fabric.sentBySession).hasSize(2);
+        assertThat(session.complete()).isFalse();
+
+        original.silent = false;
+        original.server.serve(fabric.self, (Messages.NodeWant) original.received.get(0));
+        fabric.pump();
+        other.silent = false;
+        assertThat(fabric.runUntilDone(16, TICK)).as(session.trace().toString()).isTrue();
+        assertThat(session.complete()).isTrue();
+        assertThat(fabric.strikes).isEmpty();
+    }
+
+    @Test
+    void stalledSubtreeHedgesRemainBoundedWhenBothHoldersAreSilent() {
+        NodeFixtures.Tree tree = v1();
+        SimTreeFabric fabric = new SimTreeFabric();
+        fabric.holder("zOne").holds(tree).silent = true;
+        fabric.holder("zTwo").holds(tree).silent = true;
+        MemoryTreeStore mine = new MemoryTreeStore();
+        mine.putVerified(tree.root(), tree.nodes().get(tree.root()));
+        TreeFetchSession session = start(fabric, mine, tree.root(), List.of(), FetchOptions.defaults());
+        fabric.tick(TreeFetchSession.ENDGAME_LATE_MILLIS + 1);
+        int afterHedge = fabric.sentBySession.size();
+        for (int i = 0; i < 8; i++) {
+            fabric.tick(TICK);
+        }
+        assertThat(session.complete()).isFalse();
+        assertThat(fabric.sentBySession).hasSize(afterHedge);
+        var counts = fabric.sentBySession.stream().filter(Messages.TreeWant.class::isInstance)
+                .map(Messages.TreeWant.class::cast)
+                .collect(java.util.stream.Collectors.groupingBy(Messages.TreeWant::root, java.util.stream.Collectors.counting()));
+        assertThat(counts.values()).allMatch(n -> n <= 2);
+    }
+
+    @Test
+    void aPartiallyDeliveredWalkUsesMissingNodeContinuationRatherThanASecondWalk() {
+        NodeFixtures.Tree tree = v1();
+        SimTreeFabric fabric = new SimTreeFabric();
+        SimTreeFabric.Holder partial = fabric.holder("zPartial").holds(tree);
+        fabric.holder("zLive").holds(tree);
+        partial.tamper = m -> {
+            if (m instanceof Messages.TreeEnd) {
+                return null;
+            }
+            if (m instanceof Messages.Nodes nodes && !partial.askedByNodeWant(nodes.req()) && !nodes.nodes().isEmpty()) {
+                return Messages.Nodes.plain(nodes.req(), List.of(nodes.nodes().get(0)), List.of());
+            }
+            return m;
+        };
+        MemoryTreeStore mine = new MemoryTreeStore();
+        mine.putVerified(tree.root(), tree.nodes().get(tree.root()));
+        TreeFetchSession session = start(fabric, mine, tree.root(), List.of(), FetchOptions.defaults().prefer(partial.id));
+        fabric.tick(TreeFetchSession.ENDGAME_LATE_MILLIS + 1);
+        assertThat(session.complete()).isFalse();
+        assertThat(session.trace()).noneMatch(line -> line.contains("endgame: subtree"));
+        assertThat(fabric.runUntilDone(100, TICK)).as(session.trace().toString()).isTrue();
+        assertThat(session.complete()).isTrue();
+        assertThat(fabric.strikes).isEmpty();
+    }
+
+    @Test
     void aForeignFrontierCidStrikesTheHolderAndStoresNoForeignNode() {
         NodeFixtures.Tree v1 = v1();
         NodeFixtures.Tree f = foreign();

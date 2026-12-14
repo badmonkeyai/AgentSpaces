@@ -232,6 +232,13 @@ public final class PeerNode implements AutoCloseable {
     public static final String APPCARD_HINT = "wire.appcard";
     /** The AppCard level this build reads and, by default, advertises. */
     public static final int APPCARD_LEVEL = 2;
+    /**
+     * The hint a keeper advertises ({@code space.keeper=1}; srad/durable-spaces.md section 3.4): a member that holds
+     * every space it hosts durably, so it is the one member sure to hold what others wrote while they were away. A
+     * node that admits several members at once reconciles with a keeper first. Informative: a keeper cannot extend a
+     * lease or change an entry, which its writer signed.
+     */
+    public static final String KEEPER_HINT = "space.keeper";
     /** The AppCard level each member's advertisement states, for members above level 1. */
     private final Map<PeerId, Integer> appCardLevels = new ConcurrentHashMap<>();
     /** Moves whenever {@link #appCardLevels} changes a level (EL-T-07). */
@@ -2455,6 +2462,35 @@ public final class PeerNode implements AutoCloseable {
     public void credentialHint(String key, String value) {
         nodeHints.put(Objects.requireNonNull(key, "key"), Objects.requireNonNull(value, "value"));
         selfAdChanged();
+    }
+
+    /**
+     * Sets or removes one of this node's own resource hints, carried in every group's next signed
+     * self-advertisement: the general form of {@link #credentialHint} for hints that are not credentials, such as
+     * {@link #KEEPER_HINT}. A per-group hint of the same key takes precedence for that group.
+     *
+     * @param key   the hint key
+     * @param value the value, or null to remove the hint
+     */
+    public void resourceHint(String key, String value) {
+        Objects.requireNonNull(key, "key");
+        if (value == null) {
+            nodeHints.remove(key);
+        } else {
+            nodeHints.put(key, value);
+        }
+        selfAdChanged();
+    }
+
+    /**
+     * Whether a member's newest admitted advertisement says it is a keeper ({@link #KEEPER_HINT}).
+     *
+     * @param member the member
+     * @return true when it advertises {@code space.keeper=1}
+     */
+    public boolean isKeeper(PeerId member) {
+        Map<String, String> hints = lastHints.get(Objects.requireNonNull(member, "member"));
+        return hints != null && "1".equals(hints.get(KEEPER_HINT));
     }
 
     /**
@@ -5401,7 +5437,10 @@ public final class PeerNode implements AutoCloseable {
             return DueWork.NEVER;
         }
         PeerId periodicPartner = gp.periodicPartnerRun == now ? gp.periodicPartner : null;
-        for (PeerId member : admitted) {
+        // a keeper first (srad/durable-spaces.md DS-08): it is the member sure to hold what the others wrote
+        List<PeerId> order = new ArrayList<>(admitted);
+        order.sort(java.util.Comparator.comparing((PeerId member) -> !isKeeper(member)));
+        for (PeerId member : order) {
             boolean present = runtime.membership().member(member).isPresent();
             if (!member.equals(periodicPartner) && present) {
                 runtime.gossip().antiEntropyWith(member);

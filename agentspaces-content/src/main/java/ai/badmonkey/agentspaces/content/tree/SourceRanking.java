@@ -33,7 +33,11 @@ import java.util.Set;
  * trips, the drop for {@link #SOURCE_DROP_MILLIS} after {@link #TIMEOUTS_BEFORE_DROP}
  * consecutive timeouts, the back-off after a {@code REJECT} for policy or budget
  * ({@link #SOURCE_DROP_MILLIS} times two to the power of the strikes so far, capped
- * at {@link #MAX_BACKOFF_EXPONENT}), and the throughput accounting. These were the
+ * at {@link #MAX_BACKOFF_EXPONENT}), and the throughput accounting. A piece fetch adds three
+ * rules of its own here (srad/authorization.md §10.27.2): it times a request out from the
+ * source's last delivery rather than from the send ({@link Source#delivered}), it never drops a
+ * root's only source but shrinks its window to one ({@link Source#timedOut(long, boolean)}), and it
+ * caps a source's requested bytes by the rate it delivers at ({@link Source#inFlightCapBytes}). These were the
  * rules of {@code FetchSession} (srad/large-networks-bulk-data.md LB-S-04, LB-S-05,
  * LB-R-10) and {@code FetchSession} now reads them from here; the §6.9 drift guard
  * is that no second ranking exists in the module.
@@ -58,6 +62,20 @@ public final class SourceRanking {
     public static final int MAX_BACKOFF_EXPONENT = 4;
     /** Unopenable answers (the wrong key, a short range) that drop a source for the rest of a fetch. */
     public static final int UNOPENABLE_BEFORE_DROP = 3;
+    /**
+     * The in-flight cap's span: a source is asked for no more bytes than it delivers in this long at its
+     * measured rate, so an answer queued behind the others waits about this long, well inside
+     * {@link #MIN_TIMEOUT_MILLIS}.
+     */
+    public static final long TARGET_QUEUE_MILLIS = 4_000;
+    /** The in-flight cap's floor, however slow the source. */
+    public static final long MIN_IN_FLIGHT_BYTES = 256 * 1024;
+    /** The in-flight cap's ceiling, however fast the source; the window bounds it too. */
+    public static final long MAX_IN_FLIGHT_BYTES = 64L * 1024 * 1024;
+    /** The busy time one delivery-rate sample spans at least. */
+    public static final long RATE_SAMPLE_MILLIS = 1_000;
+    /** "Never delivered": far enough in the past that {@code now - NEVER} cannot overflow. */
+    public static final long NEVER = Long.MIN_VALUE / 4;
 
     /**
      * The per-source state both fetch kinds keep. Fields are plain so a session
@@ -90,6 +108,27 @@ public final class SourceRanking {
         public long fillSamples;
         /** The sum of the fill samples. */
         public double fillSum;
+        /** When the source last delivered an answer; {@link #NEVER} before the first. */
+        public long lastDeliveryMillis = NEVER;
+        /**
+         * Delivered bytes per millisecond while requests were in flight: the best recent sample, decaying by
+         * one eighth per sample (a windowed maximum, so a source that delivers in bursts is credited with its
+         * burst rate); -1 before the first sample.
+         */
+        public double deliveryRate = -1;
+        /** The start of the busy span not yet sampled; -1 while nothing is in flight. */
+        private long busySinceMillis = -1;
+        /** Busy milliseconds in the sample being gathered. */
+        private long sampleBusyMillis;
+        /** Bytes delivered in the sample being gathered. */
+        private long sampleBytes;
+        /**
+         * The longest recent silence the source came back from: the time from its last delivery, or
+         * the send of the request answered if later, to the answer. It decays by one eighth of the
+         * time between deliveries, and the timeout allowance is at least twice it, so a holder that
+         * goes quiet under load for a while and then delivers is not timed out the next time.
+         */
+        public long longestGapMillis;
 
         /**
          * A source.
@@ -110,9 +149,19 @@ public final class SourceRanking {
             return srttMillis <= 0 ? bytesReceived : bytesReceived * 1000 / Math.max(1, srttMillis);
         }
 
-        /** The timeout a request to this source gets: the larger of the floor and eight smoothed round trips. */
+        /**
+         * The timeout a request to this source gets: the largest of the floor, eight smoothed round
+         * trips, and twice the longest recent silence the source came back from ({@link #longestGapMillis});
+         * the floor alone while the source is {@link #stalled()}, so a kept source that has gone quiet is
+         * asked again (one range at a time) every {@link #MIN_TIMEOUT_MILLIS} and is back in use soon after
+         * it answers.
+         */
         public long timeoutAllowanceMillis() {
-            return Math.max(MIN_TIMEOUT_MILLIS, srttMillis < 0 ? MIN_TIMEOUT_MILLIS : RTT_MULTIPLE_FOR_TIMEOUT * srttMillis);
+            if (stalled()) {
+                return MIN_TIMEOUT_MILLIS;
+            }
+            long rtt = Math.max(MIN_TIMEOUT_MILLIS, srttMillis < 0 ? MIN_TIMEOUT_MILLIS : RTT_MULTIPLE_FOR_TIMEOUT * srttMillis);
+            return Math.max(rtt, 2 * longestGapMillis);
         }
 
         /** Whether a request sent at {@code sentAtMillis} has timed out at {@code nowMillis}. */
@@ -171,16 +220,98 @@ public final class SourceRanking {
          * @return true when this timeout dropped the source
          */
         public boolean timedOut(long nowMillis) {
+            return timedOut(nowMillis, false);
+        }
+
+        /**
+         * A request timed out, as {@link #timedOut(long)}, except that a source the fetch cannot do
+         * without is never dropped (srad/authorization.md §10.27.2): after
+         * {@link #TIMEOUTS_BEFORE_DROP} in a row its window shrinks to one and it stays
+         * {@link #stalled()} until it delivers again. Dropping a root's only source for
+         * {@link #SOURCE_DROP_MILLIS} only stops the fetch.
+         *
+         * @param nowMillis  the time
+         * @param soleSource whether no other usable source holds what this one is asked for
+         * @return true when this timeout dropped the source
+         */
+        public boolean timedOut(long nowMillis, boolean soleSource) {
             inFlight = Math.max(0, inFlight - 1);
             window = Math.max(1, window / 2);
             successes = 0;
             consecutiveTimeouts++;
             if (consecutiveTimeouts >= TIMEOUTS_BEFORE_DROP) {
+                if (soleSource) {
+                    window = 1;
+                    return false;
+                }
                 droppedUntilMillis = nowMillis + SOURCE_DROP_MILLIS;
                 consecutiveTimeouts = 0;
                 return true;
             }
             return false;
+        }
+
+        /** Whether the source timed out {@link #TIMEOUTS_BEFORE_DROP} times in a row and was kept as the sole source. */
+        public boolean stalled() {
+            return consecutiveTimeouts >= TIMEOUTS_BEFORE_DROP;
+        }
+
+        /**
+         * A request is about to be sent: a source with nothing in flight starts a busy span, the
+         * time {@link #delivered} measures the rate over. Call before {@code inFlight} grows.
+         *
+         * @param nowMillis the time
+         */
+        public void requesting(long nowMillis) {
+            if (inFlight == 0 || busySinceMillis < 0) {
+                busySinceMillis = nowMillis;
+            }
+        }
+
+        /**
+         * An answer was delivered (call after {@link #answered}): the source's last delivery moves
+         * to now, which is what a request's timeout runs from (an answer queued behind others is
+         * not lost while the source keeps delivering), and the bytes and the busy time since the
+         * last delivery fold into the rate sample. A sample spans at least
+         * {@link #RATE_SAMPLE_MILLIS} of busy time; the rate is the larger of the sample and seven
+         * eighths of the rate before.
+         *
+         * @param nowMillis         the time
+         * @param bytes             the payload bytes delivered
+         * @param silentSinceMillis the later of the previous delivery and the answered request's send:
+         *                          the source's silence before this answer began then
+         */
+        public void delivered(long nowMillis, long bytes, long silentSinceMillis) {
+            long decay = lastDeliveryMillis == NEVER ? 0 : Math.max(0, nowMillis - lastDeliveryMillis) / 8;
+            longestGapMillis = Math.max(Math.max(0, nowMillis - silentSinceMillis), longestGapMillis - decay);
+            lastDeliveryMillis = nowMillis;
+            if (busySinceMillis >= 0) {
+                sampleBusyMillis += Math.max(0, nowMillis - busySinceMillis);
+            }
+            sampleBytes += bytes;
+            busySinceMillis = inFlight > 0 ? nowMillis : -1;
+            if (sampleBusyMillis >= RATE_SAMPLE_MILLIS) {
+                double sample = (double) sampleBytes / sampleBusyMillis;
+                deliveryRate = Math.max(sample, deliveryRate * 0.875);
+                sampleBusyMillis = 0;
+                sampleBytes = 0;
+            }
+        }
+
+        /**
+         * The bytes this source may have requested and not yet delivered: its measured rate times
+         * {@link #TARGET_QUEUE_MILLIS}, within {@link #MIN_IN_FLIGHT_BYTES} and
+         * {@link #MAX_IN_FLIGHT_BYTES}; the ceiling before the rate is known. The rate is measured
+         * while requests are in flight, so on a fast path the cap stays above what is in flight
+         * and only the window binds; on a narrow one it keeps the queue behind the link near
+         * {@link #TARGET_QUEUE_MILLIS}.
+         */
+        public long inFlightCapBytes() {
+            if (deliveryRate < 0) {
+                return MAX_IN_FLIGHT_BYTES;
+            }
+            long cap = (long) (deliveryRate * TARGET_QUEUE_MILLIS);
+            return Math.max(MIN_IN_FLIGHT_BYTES, Math.min(MAX_IN_FLIGHT_BYTES, cap));
         }
 
         /**

@@ -217,6 +217,103 @@ class ReplicatedSpaceClusterTest {
         assertThat(space.readAll(Template.of(TaskEntry.class), 10)).hasSize(1);
     }
 
+    /** A member that keeps its spaces: an exported state, imported by a fresh replica, brings back entries and claims. */
+    @Test
+    void anExportedStateImportedByAFreshReplicaBringsBackEntriesAndClaims() throws Exception {
+        Peer a = newPeer("a", 1);
+        AgentIdentity taker = a.node().identity().subordinate("taker", clock.instant(), Duration.ofHours(1));
+        a.space().write(new TaskEntry("job", 1), MINUTES_30);
+        a.space().write(new TaskEntry("other", 2), MINUTES_30);
+        TakenEntry<TaskEntry> taken = a.space().as(taker).take(Template.of(TaskEntry.class), MINUTES_10,
+                Duration.ofSeconds(1)).orElseThrow();
+        byte[] state = a.space().exportState();
+        assertThat(state).isNotEmpty();
+
+        Peer fresh = newPeer("fresh", 3); // in the group, but alone: nothing reaches it but the import
+        assertThat(fresh.space().readAll(Template.of(TaskEntry.class), 10)).isEmpty();
+        assertThat(fresh.space().importState(state)).isTrue();
+        assertThat(fresh.space().readAll(Template.of(TaskEntry.class), 10)).hasSize(1);
+        assertThat(fresh.space().claimedEntries(Template.of(TaskEntry.class), 10)).singleElement()
+                .satisfies(c -> assertThat(c.entry().entryId()).isEqualTo(taken.entryId()));
+        assertThat(fresh.space().importState(state)).as("importing the same state again changes nothing").isFalse();
+        assertThat(fresh.space().importState(new byte[0])).isFalse();
+    }
+
+    /** An exported state whose bytes were changed: the changed entry is refused, the others are kept. */
+    @Test
+    void aChangedEntryInAnImportedStateIsRefusedAndTheOthersKept() throws Exception {
+        Peer a = newPeer("a", 1);
+        a.space().write(new TaskEntry("alpha-original", 1), MINUTES_30);
+        a.space().write(new TaskEntry("bravo", 2), MINUTES_30);
+        byte[] state = a.space().exportState();
+        byte[] from = "alpha-original".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] to = "alpha-tampered".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        int at = indexOf(state, from);
+        assertThat(at).as("the value travels in the state's bytes").isGreaterThanOrEqualTo(0);
+        System.arraycopy(to, 0, state, at, to.length);
+
+        Peer fresh = newPeer("fresh", 3);
+        fresh.space().importState(state);
+        assertThat(fresh.space().readAll(Template.of(TaskEntry.class), 10)).extracting(TaskEntry::topic)
+                .containsExactly("bravo");
+    }
+
+    /** An entry whose lease ended while its state sat on disk does not come back. */
+    @Test
+    void anEntryWhoseLeaseEndedBeforeTheImportIsNotAvailable() throws Exception {
+        Peer a = newPeer("a", 1);
+        a.space().write(new TaskEntry("short", 1), MINUTES_10);
+        a.space().write(new TaskEntry("long", 2), MINUTES_30);
+        byte[] state = a.space().exportState();
+        clock.advance(Duration.ofMinutes(11));
+        Peer fresh = newPeer("fresh", 3);
+        fresh.space().importState(state);
+        assertThat(fresh.space().readAll(Template.of(TaskEntry.class), 10)).extracting(TaskEntry::topic)
+                .containsExactly("long");
+    }
+
+    private static int indexOf(byte[] haystack, byte[] needle) {
+        outer:
+        for (int i = 0; i + needle.length <= haystack.length; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if (haystack[i + j] != needle[j]) {
+                    continue outer;
+                }
+            }
+            return i;
+        }
+        return -1;
+    }
+
+    /** A claimed entry leaves readAll but is listed with its claim, on the taker's replica and on another member's. */
+    @Test
+    void aClaimedEntryIsListedWithItsClaimOnEveryReplica() throws Exception {
+        Peer a = newPeer("a", 1);
+        Peer b = newPeer("b", 2, "a");
+        tickAll(4);
+        AgentIdentity taker = a.node().identity().subordinate("taker", clock.instant(), Duration.ofHours(1));
+        b.space().write(new TaskEntry("job", 1), MINUTES_30);
+        b.space().write(new TaskEntry("other", 2), MINUTES_30);
+        tickAll(4);
+
+        TakenEntry<TaskEntry> taken = a.space().as(taker).take(Template.of(TaskEntry.class), MINUTES_10,
+                Duration.ofSeconds(1)).orElseThrow();
+        tickAll(2);
+        for (Peer replica : List.of(a, b)) {
+            assertThat(replica.space().claimedEntries(Template.of(TaskEntry.class), 10)).singleElement().satisfies(c -> {
+                assertThat(c.entry().entryId()).isEqualTo(taken.entryId());
+                assertThat(c.claim().holder()).isEqualTo(taker.id());
+            });
+            assertThat(replica.space().readAll(Template.of(TaskEntry.class), 10)).hasSize(1);
+        }
+
+        clock.advance(Duration.ofMinutes(11)); // past the take's lease: the entry is available again
+        for (Peer replica : List.of(a, b)) {
+            assertThat(replica.space().claimedEntries(Template.of(TaskEntry.class), 10)).isEmpty();
+            assertThat(replica.space().readAll(Template.of(TaskEntry.class), 10)).hasSize(2);
+        }
+    }
+
     /** QA4 A4-7 phase 3: a take through a view names the view's agent as holder, and its sibling cannot complete it. */
     @Test
     void aViewTakesAndCompletesAsItsOwnAgent() throws Exception {

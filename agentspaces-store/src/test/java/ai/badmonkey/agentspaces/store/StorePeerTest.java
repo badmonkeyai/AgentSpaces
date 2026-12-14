@@ -109,7 +109,8 @@ class StorePeerTest {
         StoreFleet.Peer reader = fleet.newPeer("reader", 5, StoreFleet.Spec.member(), "site-b");
         fleet.settle(8);
         TreeFetch fetch = reader.content().fetchTree(root, List.of(), FetchOptions.defaults());
-        assertThat(fleet.runUntil("store.fetch.after-restart", Duration.ofSeconds(60), fetch::complete)).as(fetch.trace().toString()).isTrue();
+        assertThat(fleet.runUntil("store.fetch.after-restart", Duration.ofSeconds(60), fetch::complete,
+                () -> fetch.trace().toString())).as(fetch.trace().toString()).isTrue();
         assertThat(fetch.progress().bytesBySource().entrySet().stream().filter(e -> e.getValue() > 0)
                 .map(java.util.Map.Entry::getKey).toList()).as("every byte came from the stores")
                 .isNotEmpty().allMatch(id -> id.equals(a2.id()) || id.equals(b.id()));
@@ -152,7 +153,8 @@ class StorePeerTest {
         // the fleet's zero window this order needs the loser's take thread to be slower than the links' release, which
         // a loaded host makes now and then (3 of 20 runs beside 8 busy threads); the wait used to require both stores
         // to count the pin and so failed at its ceiling though the winner held it. Here the window makes the order.
-        fleet.contentSettleWindow(Duration.ofSeconds(30));
+        // Also hosts the connector's 30 s takes: their lease must outlast this deliberately long window.
+        fleet.contentSettleWindow(Duration.ofSeconds(20));
         StoreFleet.Spec racer = StoreFleet.Spec.store(StorePolicy.of(1L << 30)).storeBuilder(sb -> sb.takeLease(Duration.ofDays(1)));
         StoreFleet.Peer a = fleet.newPeer("race-a", 22, racer);
         StoreFleet.Peer b = fleet.newPeer("race-b", 23, racer, "race-a");

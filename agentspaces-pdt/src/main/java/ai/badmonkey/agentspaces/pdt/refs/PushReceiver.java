@@ -121,6 +121,13 @@ public final class PushReceiver {
     }
 
     private final NodeStore store;
+    private volatile Runnable changed = () -> { };
+    private volatile Runnable completed = () -> { };
+
+    void onChange(Runnable action) { changed = Objects.requireNonNull(action); }
+
+    void onComplete(Runnable action) { completed = Objects.requireNonNull(action); }
+
     private final Content content;
     private final InstantSource clock;
     private final PushPublisher.Config config;
@@ -209,6 +216,7 @@ public final class PushReceiver {
         }
         PushBundle bundle = read.get();
         long now = clock.millis();
+        boolean becameComplete;
         synchronized (s) {
             s.tokens = Math.min(config.maxBytes(), s.tokens + (now - s.refilledMillis) * (config.bytesPerSecond() / 1000.0));
             s.refilledMillis = now;
@@ -257,7 +265,10 @@ public final class PushReceiver {
             if (!found.isEmpty()) {
                 walk(a, found);
             }
+            becameComplete = a.complete;
         }
+        if (becameComplete) completed.run();
+        changed.run(); // assembly creation, completion and cleanup deadlines become visible before the wake
     }
 
     /**
@@ -400,6 +411,17 @@ public final class PushReceiver {
      * @param now    the clock
      * @return {@link Wait#WAIT} within the grace of an announced push, {@link Wait#LATE} past it, else {@link Wait#NONE}
      */
+    /** Exact fallback boundary; cleanup expiry is a separate deadline. */
+    long readyAt(String stream, String root, long now) {
+        Stream s = streams.get(stream);
+        if (s == null) return now;
+        synchronized (s) {
+            Assembly a = s.assemblies.get(root);
+            return a == null || a.anchoredMillis < 0 || a.complete ? now
+                    : Math.max(now, a.anchoredMillis + a.graceMillis);
+        }
+    }
+
     Wait check(String stream, String root, long now) {
         Stream s = streams.get(stream);
         if (s == null) {

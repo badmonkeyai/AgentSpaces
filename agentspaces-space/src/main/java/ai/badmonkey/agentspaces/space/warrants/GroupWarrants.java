@@ -95,13 +95,32 @@ public final class GroupWarrants implements AutoCloseable {
         this.identity = identity;
         this.clock = clock;
         GroupAdvertisement ad = runtime.advertisement();
-        this.index = new WarrantsIndex(runtime.id(), ad.issuer(), peer -> runtime.revocations().revoked(peer));
+        this.index = new WarrantsIndex(runtime.id(), ad.issuer(), peer -> runtime.revocations().revoked(peer),
+                this::inView, this::delegationRevoked);
         this.sourced = List.copyOf(sourced);
         long now = clock.millis();
         index.offerHint(this.sourced, now);
         this.indexListener = index.onChange(this::republish);
         // D29c: a stream of a closed space this node holds no replica of is relayed only to that space's readers
         runtime.gossip().streamGate(this::servingTo);
+    }
+
+    /** Whether a peer is this node or in the group's view now: its proved delegations stay (D64). */
+    private boolean inView(PeerId peer) {
+        return peer.equals(identity.peerId()) || runtime.membership().member(peer).isPresent();
+    }
+
+    /** Whether the group revoked the delegation a {@code delegation:<hash>} subject names (D64: never kept). */
+    private boolean delegationRevoked(String subject) {
+        if (subject == null || !subject.startsWith(WarrantRules.DELEGATION_PREFIX)) {
+            return false;
+        }
+        try {
+            return runtime.credentialRevocations().joinCredentialRevoked(
+                    HexFormat.of().parseHex(subject.substring(WarrantRules.DELEGATION_PREFIX.length())));
+        } catch (IllegalArgumentException notHex) {
+            return false;
+        }
     }
 
     /**
@@ -417,9 +436,10 @@ public final class GroupWarrants implements AutoCloseable {
 
     // ---------------------------------------------------------------- the renewer (AZ-J-06, D8)
 
-    /** One look of the renewer; returns its next due instant on the space clock. */
+    /** One look of the renewer, which also runs the proved delegations' clean-up (D64); returns its next due instant. */
     long renewTick(long nowMillis) {
         try {
+            index.sweepDelegations(nowMillis);
             renewDue(nowMillis);
         } catch (RuntimeException e) {
             LOG.log(System.Logger.Level.WARNING, "warrants renewer of " + runtime.id().value() + " failed", e);

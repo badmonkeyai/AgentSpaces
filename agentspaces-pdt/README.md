@@ -54,10 +54,28 @@ shows.
 ```java
 Pdt pdt = Pdt.builder(space).store(store).retain(64, Duration.ofHours(1)).build();
 Content content = Content.builder(pipes, runtime, contentSpace, self).treeStore(pdt.treeStore()).build();
+content.joinLoop(runtime);
+content.start();
 pdt.attach(content).start();
+pdt.joinLoop(runtime);
 Ref<PMap<String, Fact>> facts = pdt.ref("facts", PMap.class, Codec.of(String.class), Codec.of(Fact.class));
 facts.swap(m -> m.assoc(fact.id(), fact));
 ```
+
+Normal work runs from change/completion signals and actual lease, push-grace and retry deadlines.
+Unfinished fetches and chain batches do not request periodic scans. The collector yields after each
+visit budget, sleeps when clean, and wakes on node/pin/history changes or retention aging;
+`collectEvery` limits how often a new cycle starts. Mutate nodes through `NodeStore` so it can signal
+changes; direct backend writers call `signalChange()` after mutation. Ref swaps protect their unpublished
+nodes from collection until publication or failure. Collection yields to an active mutation and resumes
+on its close signal. Direct `tick()` and deprecated periodic adapters remain available for compatibility.
+
+The ref test fleet uses this production wiring by default. `-Dpdt.legacyTicks=true` selects the old
+adapters for comparison. `ConcurrentHeadsTest` records event-path settle values separately, logs
+seeded outcomes, median/worst and observation resolution, and can trace engine transitions with
+`-Dpdt.trace=true`. First agreement is measured separately from the onset of a stable common root:
+all peers may agree while that common root still changes. Zero stable-settle time means the final
+stable root already held at the observation boundary.
 
 Spring Boot: `agentspaces.pdt.enabled=true` (default `false`, needs `agentspaces.content.enabled=true`)
 builds one facade per group. Other keys under `agentspaces.pdt.`, with defaults: `space` `pdt`;

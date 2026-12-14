@@ -52,10 +52,12 @@ import java.util.concurrent.locks.ReentrantLock;
  * in flight. A {@code TREE_END} adds what the holder did not send, and the store's
  * own view of the subtree, to the frontier, so a holder without the haves, a
  * budget stop, or a walk cap all continue the same way (PD-X-06). In the endgame
- * (no unasked work left, no subtree walk in flight, and a batch late by more than
+ * (no unasked work left, and a request without progress for more than
  * {@link #ENDGAME_LATE_MILLIS} or twice its source's smoothed round trip) the late
- * batches are duplicated to the other sources once and nothing is cancelled, since
- * a batch is small. The fetch is complete when {@link TreeStore#complete} says so.
+ * requests are duplicated to another source once and nothing is cancelled. This includes
+ * an unanswered subtree walk: a departed holder's advertisement can outlive it, and must not block
+ * a live holder until the full request timeout. Walks keep the same bounded budget.
+ * The fetch is complete when {@link TreeStore#complete} says so.
  *
  * <p>Verification (PD-X-04). A {@code NODES} is accepted only for a request this
  * session sent to that peer. A node of a {@code NODE_WANT} answer must hash to a
@@ -226,6 +228,7 @@ public final class TreeFetchSession implements TreeFetch {
         long lastActivityMillis;
         int matched;
         boolean duplicated;
+        boolean progressed;
 
         Request(int req, Source source, int kind, List<String> cids, String subtree, int generation, long now) {
             this.req = req;
@@ -603,6 +606,7 @@ public final class TreeFetchSession implements TreeFetch {
                 source.lack(missing, now);
             }
             if (outstanding.containsKey(request.req)) {
+                request.progressed |= bytes > 0;
                 if (last) {
                     outstanding.remove(request.req);
                     askedNodes.removeAll(request.cids);
@@ -1118,6 +1122,7 @@ public final class TreeFetchSession implements TreeFetch {
             } else {
                 lastSourceSeenAtMillis = now;
             }
+            endgame(usable, now);
             return;
         }
         if (root != null && !treePlanned) {
@@ -1191,7 +1196,7 @@ public final class TreeFetchSession implements TreeFetch {
             return;
         }
         lastSourceSeenAtMillis = now;
-        if (candidates.isEmpty() && pendingSubtrees.isEmpty() && inFlightSubtrees.isEmpty()) {
+        if (candidates.isEmpty() && pendingSubtrees.isEmpty()) {
             endgame(usable, now);
         }
     }
@@ -1243,15 +1248,14 @@ public final class TreeFetchSession implements TreeFetch {
     }
 
     /**
-     * Duplicates a late outstanding batch to another source once; nothing is
-     * cancelled. Runs only when no unasked work is left and no subtree walk is in
-     * flight, and a batch is late when it has been out longer than
+     * Duplicates a late outstanding request to another source once; nothing is
+     * cancelled. Runs only when no unasked work is left. A request is late when it has made no progress longer than
      * {@link #ENDGAME_LATE_MILLIS} or twice its source's smoothed round trip, so a
      * fetch that is merely busy does not pay for its frontier twice (PD-X-05).
      */
     private void endgame(List<Source> usable, long now) {
         for (Request r : List.copyOf(outstanding.values())) {
-            if (r.kind != Messages.NODE_WANT || r.duplicated) {
+            if (r.duplicated) {
                 continue;
             }
             long late = Math.max(ENDGAME_LATE_MILLIS, 2 * Math.max(0, r.source.srttMillis));
@@ -1261,6 +1265,17 @@ public final class TreeFetchSession implements TreeFetch {
             for (Source s : usable) {
                 if (s == r.source || s.inFlight >= s.window) {
                     continue;
+                }
+                if (r.kind == Messages.TREE_WANT) {
+                    // PD-X-06: a partially delivered walk continues with missing-node batches after timeout,
+                    // never another walk that resends its prefix. Hedge only a walk that sent no node bytes.
+                    if (r.progressed || store.complete(r.subtree) || s.lacks(r.subtree, now)) {
+                        continue;
+                    }
+                    r.duplicated = true;
+                    note("endgame: subtree " + r.req + " duplicated to " + s.id.display());
+                    send(s, Messages.TREE_WANT, null, r.subtree, now).duplicated = true;
+                    break;
                 }
                 List<String> batch = new ArrayList<>();
                 for (String cid : r.cids) {

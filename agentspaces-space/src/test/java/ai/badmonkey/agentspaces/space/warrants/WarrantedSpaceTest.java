@@ -687,6 +687,36 @@ class WarrantedSpaceTest {
         }
     }
 
+    /**
+     * A take judges only the entries its template matches (task 305ec769, found by the mock FIT of 2026-12-12: a
+     * warranted app feed taking one shared file logged "warrants refused take ... take shared/SharedFile any needs role
+     * officer" for every other member's file in the space, which it never asked for). In the guarded {@code jobs} space
+     * a member takes its own job by a template that names it, beside another member's job it may not take: the take
+     * lands and the replica records no refusal. A template that also matches the other member's job is still refused
+     * that one and counts it.
+     */
+    @Test
+    void aTakeJudgesOnlyTheEntriesItsTemplateMatches() throws Exception {
+        Node f = node("f", 1, founderId);
+        Node o = node("o", 2, WarrantsFixtures.id("match-owner"), "f");
+        Node m = node("m", 3, WarrantsFixtures.id("match-other"), "f");
+        writeBook(f);
+        assertThat(tickUntil(60, () -> List.of(o, m).stream().allMatch(n -> n.warrants().book().isPresent()))).isNotNegative();
+        m.space("jobs").write(new TaskEntry("m's job", 1), HOUR);
+        o.space("jobs").write(new TaskEntry("o's job", 2), HOUR);
+        assertThat(tickUntil(30, () -> o.space("jobs").readAll(Template.of(TaskEntry.class), 10).size() == 2)).isNotNegative();
+
+        Optional<TakenEntry<TaskEntry>> own = o.space("jobs").take(
+                Template.of(TaskEntry.class).where("topic", ai.badmonkey.agentspaces.api.space.Matchers.eq("o's job")), HOUR, Duration.ZERO);
+        assertThat(own).as("guarded: the member takes its own job").isPresent();
+        assertThat(takesRefused(o)).as("the other member's job, which the template does not match, is not judged").isZero();
+        o.space("jobs").complete(own.get());
+
+        assertThat(o.space("jobs").take(Template.of(TaskEntry.class), HOUR, Duration.ZERO))
+                .as("a template that matches only the other member's job now").isEmpty();
+        assertThat(takesRefused(o)).as("a matching entry it may not take is refused and counted").isPositive();
+    }
+
     /** Partitions exactly the given pairs ({@code a|b}), healing every other. */
     private void cut(List<String> pairs) {
         network.heal();

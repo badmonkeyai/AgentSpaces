@@ -15,6 +15,7 @@
  */
 package ai.badmonkey.agentspaces.connect;
 
+import ai.badmonkey.agentspaces.api.ad.AssetCard;
 import ai.badmonkey.agentspaces.api.space.Lease;
 import ai.badmonkey.agentspaces.api.space.Space;
 import ai.badmonkey.agentspaces.api.space.SpaceEvent;
@@ -27,6 +28,7 @@ import ai.badmonkey.agentspaces.connect.DataQueryEntries.DataQuery;
 import ai.badmonkey.agentspaces.connect.DataQueryEntries.DataResult;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -60,6 +62,29 @@ public final class DataQueryClient {
         /** A result that needs no confirmation: written by a guarded take, or read before provisional takes. */
         public Fetched(DataResult result, boolean fromCache) {
             this(result, fromCache, CompletableFuture.completedFuture(Confirmation.CONFIRMED));
+        }
+
+        /**
+         * The result's items (srad/a2ui-remix.md §6.3.4): the typed items when the provider answered
+         * typed, else one item per text row, with an empty key and the row's text as its value, so a
+         * reader of a mixed fleet reads both alike. Tombstones are kept; filter on
+         * {@link DataQueryEntries.Item#deleted()}.
+         */
+        public java.util.List<DataQueryEntries.Item> items() {
+            if (result.typed() || result.rows() == null) {
+                return result.items();
+            }
+            return result.rows().stream()
+                    .map(row -> DataQueryEntries.Item.of("", new java.util.LinkedHashMap<String, Object>(row)))
+                    .toList();
+        }
+
+        /**
+         * Each live item's value as a Java type, such as a record whose components name the fields
+         * ({@link DataQueryEntries.Item#as(Class)}); tombstones are left out.
+         */
+        public <T> java.util.List<T> as(Class<T> type) {
+            return items().stream().filter(item -> !item.deleted()).map(item -> item.as(type)).toList();
         }
     }
 
@@ -176,12 +201,62 @@ public final class DataQueryClient {
      */
     public Optional<Fetched> fetch(String asset, Map<String, String> parameters,
                                    Duration timeout) {
+        return fetch(asset, parameters, List.of(), null, timeout);
+    }
+
+    /**
+     * Fetches one asset query asking for typed items (srad/a2ui-remix.md §6.3.4, RMX-T-09): the query
+     * names {@code items} in {@code accepts}, so a provider that answers typed returns items under a
+     * hash of their own. Use it for an asset whose card lists {@code items} in its {@code results}
+     * key; {@link #items(AssetCard, Map, Duration)} checks the card for you, and a provider that
+     * predates typed results drops a query whose hash covers {@code accepts}.
+     *
+     * @param asset      the asset name from its card
+     * @param parameters the query parameters
+     * @param timeout    how long to wait for a connector when the cache misses
+     * @return the answer, or empty when no connector answered in time
+     */
+    public Optional<Fetched> items(String asset, Map<String, String> parameters, Duration timeout) {
+        return fetch(asset, parameters, List.of(DataQueryEntries.ITEMS), null, timeout);
+    }
+
+    /**
+     * Fetches one asset query through its card (srad/a2ui-remix.md RMX-Q-REL-07, RMX-Q-SEC-09): asks
+     * for typed items when the card lists {@code items} in its {@code results} key, and text rows
+     * otherwise, so a provider that predates typed results still answers; and accepts a result only
+     * from the card's issuer, on top of this client's own trust rule. Read the answer with
+     * {@link Fetched#items()} or {@link Fetched#as(Class)}, which read both forms.
+     *
+     * @param card       the asset's card
+     * @param parameters the query parameters
+     * @param timeout    how long to wait for a connector when the cache misses
+     * @return the answer, or empty when no connector answered in time
+     */
+    public Optional<Fetched> items(AssetCard card, Map<String, String> parameters, Duration timeout) {
+        Objects.requireNonNull(card, "card");
+        List<String> accepts = answersItems(card) ? List.of(DataQueryEntries.ITEMS) : List.of();
+        return fetch(card.asset(), parameters, accepts, card.issuer(), timeout);
+    }
+
+    /** Whether a card's {@code results} key lists typed items. */
+    public static boolean answersItems(AssetCard card) {
+        String listed = card.access().get(DataQueryEntries.RESULTS);
+        if (listed == null || listed.isBlank()) {
+            return false;
+        }
+        return java.util.Arrays.stream(listed.split(",")).map(String::trim).anyMatch(DataQueryEntries.ITEMS::equals);
+    }
+
+    private Optional<Fetched> fetch(String asset, Map<String, String> parameters, List<String> accepts,
+                                    PeerId issuer, Duration timeout) {
         Objects.requireNonNull(asset, "asset");
         Objects.requireNonNull(parameters, "parameters");
-        String hash = DataQueryEntries.canonicalHash(asset, parameters);
+        String hash = DataQueryEntries.canonicalHash(asset, parameters, accepts);
         Template<DataResult> results =
                 Template.of(DataResult.class).where("queryHash", eq(hash));
-        Optional<Space.Entry<DataResult>> live = readTrustedEntry(results);
+        BiPredicate<AgentId, DataResult> from = issuer == null
+                ? this::trusted : (by, result) -> by.peer().equals(issuer) && trusted(by, result);
+        Optional<Space.Entry<DataResult>> live = readTrustedEntry(results, from);
         if (live.isPresent()) {
             cacheHits.incrementAndGet();
             return Optional.of(new Fetched(live.get().value(), true, confirmationOf(live.get(), results)));
@@ -191,17 +266,17 @@ public final class DataQueryClient {
         CompletableFuture<Space.Entry<DataResult>> answer = new CompletableFuture<>();
         try (Subscription sub = dataSpace.notify(results, event -> {
             if (event.kind() == SpaceEvent.Kind.WRITTEN
-                    && trusted(event.issuer(), event.entry())) {
-                readTrustedEntry(results).ifPresent(answer::complete);   // the entry with its id and tags
+                    && from.test(event.issuer(), event.entry())) {
+                readTrustedEntry(results, from).ifPresent(answer::complete);   // the entry with its id and tags
             }
         }, Lease.of(timeout.plus(Duration.ofMinutes(1))))) {
             queriesSent.incrementAndGet();
-            dataSpace.write(new DataQuery(hash, asset, Map.copyOf(parameters), requester),
+            dataSpace.write(new DataQuery(hash, asset, Map.copyOf(parameters), requester, accepts),
                     Lease.of(Duration.ofMinutes(1)));
             // The result may have landed between the cache check and the
             // subscription; re-check once now that we are subscribed.
-            readTrustedEntry(results).ifPresent(answer::complete);
-            Space.Entry<DataResult> got = await(answer, results, timeout);
+            readTrustedEntry(results, from).ifPresent(answer::complete);
+            Space.Entry<DataResult> got = await(answer, results, from, timeout);
             return Optional.of(new Fetched(got.value(), false, confirmationOf(got, results)));
         } catch (TimeoutException e) {
             return Optional.empty();
@@ -224,7 +299,7 @@ public final class DataQueryClient {
      * block through the {@code BlockExchange} and completes the answer.
      */
     private Space.Entry<DataResult> await(CompletableFuture<Space.Entry<DataResult>> answer,
-                             Template<DataResult> results, Duration timeout)
+                             Template<DataResult> results, BiPredicate<AgentId, DataResult> from, Duration timeout)
             throws InterruptedException, TimeoutException,
             java.util.concurrent.ExecutionException {
         long deadline = System.nanoTime() + timeout.toNanos();
@@ -237,21 +312,22 @@ public final class DataQueryClient {
                 return answer.get(Math.min(remaining, READ_THROUGH_INTERVAL.toNanos()),
                         TimeUnit.NANOSECONDS);
             } catch (TimeoutException slice) {
-                readTrustedEntry(results).ifPresent(answer::complete);
+                readTrustedEntry(results, from).ifPresent(answer::complete);
             }
         }
     }
 
-    private Optional<Space.Entry<DataResult>> readTrustedEntry(Template<DataResult> template) {
+    private Optional<Space.Entry<DataResult>> readTrustedEntry(Template<DataResult> template,
+                                                               BiPredicate<AgentId, DataResult> from) {
         try {
             return dataSpace.readAllEntries(template, 16).stream()
-                    .filter(r -> trusted(r.issuer(), r.value()))
+                    .filter(r -> from.test(r.issuer(), r.value()))
                     .findFirst();
         } catch (UnsupportedOperationException noEntries) {
             // a space that offers no entry view (a wrapper of the older API): its results carry no tags, so none is
             // provisional to this client, and each is confirmed at once
             return dataSpace.readAllIssued(template, 16).stream()
-                    .filter(r -> trusted(r.issuer(), r.entry()))
+                    .filter(r -> from.test(r.issuer(), r.entry()))
                     .findFirst()
                     .map(r -> (Space.Entry<DataResult>) new Plain(r.entry(), r.issuer(), r.attestation()));
         }

@@ -1017,6 +1017,7 @@ public final class GossipBus {
                 (stream, peer) -> servingStates.contains(stream)
                         && servingTo(stream, peer) == ReconcilableState.Serving.COLLECT,
                 (peer, stream) -> withhold("audit", peer, stream));
+        this.audit.onMismatch(this::askAgain);
     }
 
     /**
@@ -1528,17 +1529,19 @@ public final class GossipBus {
     /**
      * When the bus's own participant is next due, on the bus's clock (srad/agentspaces-event-loop.md EL-L-01,
      * EL-T-15): the earliest ask for an announced item, the end of a spent graft window, and the next HAVE round
-     * while the tree is young or settling and announcements are queued. {@link Long#MAX_VALUE} when nothing is.
+     * while the tree is young or settling and announcements are queued, and the next partner to ask again after a
+     * fingerprint mismatch (AS-013). {@link Long#MAX_VALUE} when nothing is.
      * Read by the node's loop after each run of {@link #tick(long)}, on the same thread.
      *
      * @param nowMillis the bus's clock now
      * @return the next due time in the clock's milliseconds, or {@link Long#MAX_VALUE}
      */
     public long nextDueMillis(long nowMillis) {
+        long again = askAgainDueMillis(nowMillis);
         if (lazyCapable == null) {
-            return Long.MAX_VALUE;
+            return again;
         }
-        long next = Long.MAX_VALUE;
+        long next = again;
         boolean overdue = false;
         synchronized (missing) {
             for (Missing entry : missing.values()) {
@@ -1610,6 +1613,104 @@ public final class GossipBus {
             return;
         }
         digestTo(Objects.requireNonNull(partner, "partner"));
+    }
+
+    // ---- asking again after a fingerprint mismatch (AS-013, 2026-12-12)
+
+    /**
+     * Partners whose audit answers did not hash to what their parents gave, with the streams whose descent that cut
+     * short: the partner's set moved between two exchanges (a write landed mid-exchange). Each is asked again on the
+     * bus's next tick, by an opening that carries only those streams, rather than left to a periodic round, which may
+     * be stretched to 32 base periods and goes to a random member. A newcomer that missed a console's configuration
+     * this way heard it only from its own periodic read a minute later (the full FIT of 2026-12-12). Bounded by
+     * {@link #ASK_AGAIN_PARTNERS_MAX}; guarded by itself.
+     */
+    private final Map<PeerId, java.util.Set<String>> askAgain = new LinkedHashMap<>();
+    /** When each partner was last asked again, so a set that keeps moving is asked at most once per base period. */
+    private final Map<PeerId, Long> askedAgainAt = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<PeerId, Long> eldest) {
+            return size() > ASK_AGAIN_PARTNERS_MAX;
+        }
+    };
+    /** Partners waiting to be asked again at most; past it a mismatch waits for the periodic round, as before. */
+    static final int ASK_AGAIN_PARTNERS_MAX = 64;
+    private final java.util.concurrent.atomic.AtomicLong mismatchRounds = new java.util.concurrent.atomic.AtomicLong();
+
+    /** Notes a stream to ask a partner again after a fingerprint mismatch, and wakes the bus's participant. */
+    private void askAgain(PeerId partner, String streamId) {
+        synchronized (askAgain) {
+            java.util.Set<String> streams = askAgain.get(partner);
+            if (streams == null) {
+                if (askAgain.size() >= ASK_AGAIN_PARTNERS_MAX) {
+                    return;
+                }
+                streams = new java.util.TreeSet<>();
+                askAgain.put(partner, streams);
+            }
+            streams.add(streamId);
+        }
+        hooks.gossipDue();
+    }
+
+    /** When the earliest partner waiting to be asked again is due, or {@link Long#MAX_VALUE}. */
+    private long askAgainDueMillis(long nowMillis) {
+        long period = antiEntropyPeriod.get();
+        long next = Long.MAX_VALUE;
+        synchronized (askAgain) {
+            for (PeerId partner : askAgain.keySet()) {
+                Long last = askedAgainAt.get(partner);
+                long due = last == null || nowMillis < last ? nowMillis : last + period;
+                next = Math.min(next, due);
+            }
+        }
+        return next;
+    }
+
+    /**
+     * Asks again each partner whose mismatch is due: at once the first time, then at most once per base period while
+     * its set keeps moving, so a busy partner costs one opening per period, the rate of an active group's rounds. A
+     * partner that left the view is dropped; the periodic round reaches whoever holds the stream.
+     */
+    private void askAgainDue(long nowMillis) {
+        Map<PeerId, java.util.Set<String>> due = new LinkedHashMap<>();
+        long period = antiEntropyPeriod.get();
+        synchronized (askAgain) {
+            if (askAgain.isEmpty()) {
+                return;
+            }
+            java.util.Iterator<Map.Entry<PeerId, java.util.Set<String>>> it = askAgain.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<PeerId, java.util.Set<String>> e = it.next();
+                Long last = askedAgainAt.get(e.getKey());
+                if (last == null || nowMillis < last || nowMillis - last >= period) {
+                    due.put(e.getKey(), e.getValue());
+                    askedAgainAt.put(e.getKey(), nowMillis);
+                    it.remove();
+                }
+            }
+        }
+        if (due.isEmpty()) {
+            return;
+        }
+        java.util.Set<PeerId> view = new java.util.HashSet<>(sampler.members());
+        for (Map.Entry<PeerId, java.util.Set<String>> e : due.entrySet()) {
+            if (view.contains(e.getKey()) && !states.isEmpty()) {
+                mismatchRounds.incrementAndGet();
+                digestTo(e.getKey(), e.getValue());
+            }
+        }
+    }
+
+    /**
+     * Rounds this bus opened again with a partner whose audit answers did not hash to what their parents gave
+     * (AS-013, 2026-12-12): the partner's set moved mid-exchange, and the same partner is asked again on the next
+     * tick instead of a later, perhaps stretched, periodic round.
+     *
+     * @return the count
+     */
+    public long mismatchRounds() {
+        return mismatchRounds.get();
     }
 
     private final java.util.concurrent.atomic.AtomicLong rounds = new java.util.concurrent.atomic.AtomicLong();
@@ -2214,6 +2315,15 @@ public final class GossipBus {
     }
 
     private void digestTo(PeerId partner) {
+        digestTo(partner, null);
+    }
+
+    /**
+     * Opens a round with a partner over every registered stream, or over {@code only} those streams when it is not
+     * null (a round asked again after a fingerprint mismatch). An opening that leaves streams out is one the wire
+     * already carries: a stream not served to the partner is left out of every opening (D29).
+     */
+    private void digestTo(PeerId partner, java.util.Set<String> only) {
         rounds.incrementAndGet();
         continuations.remove(partner);
         expectPull(partner);
@@ -2226,6 +2336,9 @@ public final class GossipBus {
             // carries the hash of an empty text digest, which the partner's pending own entries differ from.
             Map<String, byte[]> hashes = new HashMap<>();
             for (Map.Entry<String, ReconcilableState> e : states.entrySet()) {
+                if (only != null && !only.contains(e.getKey())) {
+                    continue;
+                }
                 ReconcilableState.Serving serving = servingStates.contains(e.getKey())
                         ? e.getValue().servingTo(partner) : ReconcilableState.Serving.FULL;
                 if (serving == ReconcilableState.Serving.FULL) {
@@ -2245,7 +2358,7 @@ public final class GossipBus {
             sender.sendDigest(partner, new Bodies.Digest(null, hashes, null));
             return;
         }
-        Map<String, byte[]> digests = fullDigests(partner, states.keySet());
+        Map<String, byte[]> digests = fullDigests(partner, only == null ? states.keySet() : only);
         if (digests.isEmpty()) {
             return;
         }
@@ -3231,10 +3344,13 @@ public final class GossipBus {
      * the lazy members what this node forwarded since the last tick, so a member cut off from
      * the tree is grafted back within the spread wait. An idle group announces nothing. The
      * waits read {@code nowMillis}, so the catch-up ticks after a stall shorten none of them.
+     * First, with or without lazy push, it opens a round again with each partner whose audit
+     * answers did not hash to what their parents gave and is due (AS-013, 2026-12-12).
      *
      * @param nowMillis the node's clock
      */
     public void tick(long nowMillis) {
+        askAgainDue(nowMillis); // a partner whose set moved mid-exchange is asked again now (AS-013, 2026-12-12)
         java.util.function.Predicate<PeerId> capable = lazyCapable;
         if (capable == null) {
             return;

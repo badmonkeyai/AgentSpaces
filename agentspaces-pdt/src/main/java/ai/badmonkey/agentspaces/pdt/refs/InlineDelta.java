@@ -181,12 +181,16 @@ final class InlineDelta {
                 @Override
                 public boolean put(String cid, byte[] bytes, long nowMillis) {
                     captured.put(cid, bytes);
-                    return backend.put(cid, bytes, nowMillis);
+                    boolean added = backend.put(cid, bytes, nowMillis);
+                    if (added) real.signalChange();
+                    return added;
                 }
 
                 @Override
                 public long remove(String cid) {
-                    return backend.remove(cid);
+                    long removed = backend.remove(cid);
+                    if (removed >= 0) real.signalChange();
+                    return removed;
                 }
 
                 @Override

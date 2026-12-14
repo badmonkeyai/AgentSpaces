@@ -139,7 +139,7 @@ class PaceTest {
         assertThat(view.probeIntervalMillis()).isEqualTo(base);
         assertThatThrownBy(() -> view.probeInterval(Duration.ofMillis(50))).isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("probe-interval");
-        assertThat(view.probeStretch()).isEqualTo(GroupMembership.MAX_QUIET_STRETCH);
+        assertThat(view.probeStretch()).isEqualTo(GroupMembership.DEFAULT_QUIET_STRETCH);
         view.probeStretch(0);
         assertThat(view.probeStretch()).isZero();
         assertThatThrownBy(() -> view.probeStretch(GroupMembership.MAX_QUIET_STRETCH + 1))

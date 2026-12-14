@@ -384,7 +384,7 @@ public final class GroupMembership implements PeerSampler {
                 PROBE_INTERVAL_FLOOR_MILLIS, PROBE_INTERVAL_CEILING_MILLIS, config.probeInterval().toMillis(),
                 this::nowMillis, this::probeHoldMillis);
         this.probeStretchPace = new ai.badmonkey.agentspaces.peering.gossip.Pace("probe-stretch", 0,
-                MAX_QUIET_STRETCH, MAX_QUIET_STRETCH, this::nowMillis, this::probeHoldMillis);
+                MAX_QUIET_STRETCH, DEFAULT_QUIET_STRETCH, this::nowMillis, this::probeHoldMillis);
     }
 
     /** The least probe interval a setter may ask for. */
@@ -418,7 +418,8 @@ public final class GroupMembership implements PeerSampler {
 
     /**
      * Sets how many doublings a quiet group's probe interval may stretch by (RE-F-03); a runtime setter. Zero never
-     * stretches; the ceiling is {@link #MAX_QUIET_STRETCH}, so a member's keepalive reasoning holds at every setting.
+     * stretches; the default is {@link #DEFAULT_QUIET_STRETCH} and the ceiling is {@link #MAX_QUIET_STRETCH}, so a
+     * member's keepalive reasoning holds at every setting.
      *
      * @param doublings from 0 to {@link #MAX_QUIET_STRETCH}
      * @throws IllegalArgumentException outside those bounds
@@ -610,6 +611,12 @@ public final class GroupMembership implements PeerSampler {
     public static final int MAX_QUIET_STRETCH = 4;
     /** The stretch every quiet group may reach whatever its size: four times the base, as before item 3. */
     public static final int LEGACY_QUIET_STRETCH = 2;
+    /**
+     * Default quiet stretch (owner decision 2026-12-13): four times the 1 s base, so a quiet pair is probed within
+     * 4 s and an unanswered direct probe is judged 2 s later. The former maximum remains an explicit runtime option
+     * for deployments preferring fewer idle probes. TTL rules, response timeouts and the keepalive bound are unchanged.
+     */
+    public static final int DEFAULT_QUIET_STRETCH = LEGACY_QUIET_STRETCH;
 
     /**
      * The longest probe interval a quiet group may stretch to with {@code others} members besides this node (idle-loop
@@ -842,7 +849,7 @@ public final class GroupMembership implements PeerSampler {
     /**
      * One membership tick. While the fleet is quiet (no gossip activity reported by the caller
      * since the last tick, no member admitted) the probe interval doubles at each probe up to
-     * {@link #MAX_QUIET_STRETCH} doublings, and snaps back to the base on the first active
+     * the configured ceiling ({@link #DEFAULT_QUIET_STRETCH} doublings by default), and snaps back to the base on the first active
      * tick, so an idle fleet probes at a quarter of the rate and a busy one as before. Probe
      * timeouts are judged on every tick regardless.
      *

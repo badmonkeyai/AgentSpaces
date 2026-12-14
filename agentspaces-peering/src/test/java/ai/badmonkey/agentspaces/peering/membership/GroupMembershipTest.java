@@ -235,28 +235,42 @@ class GroupMembershipTest {
         assertThat(membership.allMembers()).isEmpty();
     }
 
-    /**
-     * v0.1.17: on a quiet fleet the probe interval doubles at each probe, up to sixteen times the
-     * base where the member TTL allows (idle-loop item 3), and the first active tick snaps it back. Every ping is answered here, so nothing
-     * is ever suspected; only the cadence is under test.
-     */
+    /** Owner-approved default changes the quiet rate, preserving the safety settings. */
+    @Test
+    void theDefaultQuietProfileBoundsDetectionWithoutChangingTtlOrTimeout() {
+        GroupMembership.Config defaults = GroupMembership.Config.defaults();
+        GroupMembership membership = membership(defaults);
+        assertThat(membership.probeStretch()).isEqualTo(GroupMembership.DEFAULT_QUIET_STRETCH).isEqualTo(2);
+        for (int others : List.of(1, 2, 3, 9)) {
+            assertThat(membership.maxQuietIntervalMillis(others)).isEqualTo(4_000L);
+        }
+        assertThat(defaults.memberTtl()).isEqualTo(Duration.ofSeconds(45));
+        assertThat(defaults.pingTimeout()).isEqualTo(Duration.ofSeconds(2));
+        assertThat(defaults.keepaliveTtl()).isEqualTo(Duration.ofSeconds(30));
+        assertThat(defaults.cycleFactor()).isEqualTo(1.5);
+    }
+
     /** Idle-loop item 3: past four times the base, the stretch keeps every member heard twice inside the TTL. */
     @Test
     void theQuietStretchIsBoundedByTheMemberTtlAndNeverBelowFourTimes() {
         GroupMembership membership = membership(
                 new GroupMembership.Config(Duration.ofSeconds(30), Duration.ofSeconds(2), 2, Duration.ofSeconds(1)));
+        membership.probeStretch(GroupMembership.MAX_QUIET_STRETCH); // explicit low-traffic profile
         assertThat(membership.maxQuietIntervalMillis(1)).as("a pair: 30 s TTL over two").isEqualTo(15_000L);
         assertThat(membership.maxQuietIntervalMillis(3)).as("four members").isEqualTo(5_000L);
         assertThat(membership.maxQuietIntervalMillis(9)).as("ten members keep the four-times stretch")
                 .isEqualTo(4_000L);
         membership.probeStretch(GroupMembership.LEGACY_QUIET_STRETCH);
-        assertThat(membership.maxQuietIntervalMillis(1)).as("a lowered ceiling holds").isEqualTo(4_000L);
+        assertThat(membership.maxQuietIntervalMillis(1)).as("a raise is held for one base interval").isEqualTo(15_000L);
+        clock.advance(Duration.ofSeconds(1));
+        assertThat(membership.maxQuietIntervalMillis(1)).as("the lower ceiling then applies").isEqualTo(4_000L);
     }
 
     @Test
     void theProbeIntervalStretchesWhileQuietAndSnapsBackOnActivity() {
         GroupMembership membership = membership(
                 new GroupMembership.Config(Duration.ofMinutes(5), Duration.ofSeconds(1), 2, Duration.ofSeconds(1)));
+        membership.probeStretch(GroupMembership.MAX_QUIET_STRETCH); // explicit low-traffic profile
         admit(membership);
         admit(membership);
         RecordingProber prober = new RecordingProber(membership, PeerIdentity.generate().peerId());
@@ -340,12 +354,12 @@ class GroupMembershipTest {
         assertThat(thirty.memberTtlMillis()).as("ten members at 30 s").isEqualTo(54_000L);
         GroupMembership ten = membership(new GroupMembership.Config(Duration.ofSeconds(10), Duration.ofSeconds(2), 2));
         admitMany(ten, 1);
-        assertThat(ten.memberTtlMillis()).as("a pair at 10 s: 5 s quiet interval, 7.5 s").isEqualTo(10_000L);
+        assertThat(ten.memberTtlMillis()).as("a pair at 10 s: 4 s quiet interval, 6 s cycle margin").isEqualTo(10_000L);
         admitMany(ten, 8);
         assertThat(ten.memberTtlMillis()).as("ten members at 10 s").isEqualTo(54_000L);
         GroupMembership five = membership(new GroupMembership.Config(Duration.ofMinutes(5), Duration.ofSeconds(2), 2));
         admitMany(five, 9);
-        assertThat(five.memberTtlMillis()).as("ten members at 5 min: 144 s cycle, 216 s").isEqualTo(300_000L);
+        assertThat(five.memberTtlMillis()).as("ten members at 5 min: the configured floor exceeds the cycle margin").isEqualTo(300_000L);
     }
 
     /** EL-E-06: under the defaults this node's own keepalive reads the 30 s bound, exactly as before. */
@@ -355,6 +369,7 @@ class GroupMembershipTest {
         assertThat(GroupMembership.Config.defaults().memberTtl()).isEqualTo(GroupMembership.MEMBER_TTL_FLOOR)
                 .isEqualTo(Duration.ofSeconds(45));
         assertThat(GroupMembership.Config.defaults().keepaliveTtl()).isEqualTo(Duration.ofSeconds(30));
+        membership.probeStretch(GroupMembership.MAX_QUIET_STRETCH); // the optional wider cap still reads 30 s
         assertThat(membership.maxQuietIntervalMillis(1)).isEqualTo(15_000L);
         assertThat(membership.maxQuietIntervalMillis(3)).isEqualTo(5_000L);
         assertThat(membership.maxQuietIntervalMillis(9)).isEqualTo(4_000L);

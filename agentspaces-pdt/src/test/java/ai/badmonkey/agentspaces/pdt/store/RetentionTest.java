@@ -142,6 +142,26 @@ class RetentionTest {
     }
 
     @Test
+    void expiryDeadlineHonoursTheCountFloorAndSignalsMetadataChanges() throws Exception {
+        AtomicLong now = new AtomicLong(0);
+        Retention retention = new Retention(1, Duration.ofSeconds(10), clockAt(now));
+        java.util.concurrent.atomic.AtomicInteger signals = new java.util.concurrent.atomic.AtomicInteger();
+        AutoCloseable listener = retention.onChange(signals::incrementAndGet);
+        retention.recordVersion("r", root("a"), 0);
+        assertThat(retention.nextExpiryMillis()).as("count floor never expires").isEqualTo(Long.MAX_VALUE);
+        retention.recordVersion("r", root("b"), 500);
+        assertThat(retention.nextExpiryMillis()).isEqualTo(10_000);
+        now.set(10_000);
+        assertThat(retention.retainedRoots()).containsExactly(root("b"));
+        assertThat(retention.nextExpiryMillis()).isEqualTo(Long.MAX_VALUE);
+        retention.forget("r");
+        assertThat(signals.get()).isEqualTo(3);
+        listener.close();
+        retention.recordVersion("r", root("c"), now.get());
+        assertThat(signals.get()).isEqualTo(3);
+    }
+
+    @Test
     void refusesBadLimits() {
         assertThatThrownBy(() -> new Retention(0, Duration.ZERO, InstantSource.system())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new Retention(1, Duration.ofSeconds(-1), InstantSource.system())).isInstanceOf(IllegalArgumentException.class);

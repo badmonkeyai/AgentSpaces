@@ -50,6 +50,14 @@ import java.util.concurrent.locks.ReentrantLock;
  * synchronous fabric (the test network delivers inline) nests cleanly. The source
  * rules (order, window, timeout, strikes, back-off) live in {@link SourceRanking},
  * which the tree fetch shares (srad/agentspaces-pdt.md PD-X-05).
+ *
+ * <p>Answers queue behind each other at a holder and on its link, so a request is not
+ * timed out from when it was sent (srad/authorization.md §10.27.2): it times out when
+ * its source has delivered nothing for the timeout allowance since the request was sent,
+ * or when an answer to a request sent after it arrived and the allowance has passed since
+ * (a want the holder lost). A source the fetch cannot do without is never dropped for
+ * timeouts; its window shrinks to one instead. And a source is asked for no more bytes
+ * than it delivers in {@link SourceRanking#TARGET_QUEUE_MILLIS} at its measured rate.
  */
 final class FetchSession implements Fetch {
 
@@ -68,6 +76,8 @@ final class FetchSession implements Fetch {
     static final long SOURCE_DROP_MILLIS = SourceRanking.SOURCE_DROP_MILLIS;
     static final long HOLDINGS_REREAD_MILLIS = 5_000;
     static final int TRACE_CAPACITY = 256;
+    /** Timed-out requests remembered so their late answers still count (§10.27.2). */
+    static final int LATE_ANSWERS_KEPT = 1024;
 
     /** What the session needs from the capability. */
     interface Fabric {
@@ -109,6 +119,8 @@ final class FetchSession implements Fetch {
          * window's ranges plus one piece (LB-Q-PRF-06).
          */
         final Map<Integer, Assignment> assignments = new LinkedHashMap<>();
+        /** Bytes requested from this source and not yet answered, timed out, rejected or cancelled. */
+        long inFlightBytes;
 
         Source(PeerId id, BitSet have) {
             super(id);
@@ -140,7 +152,49 @@ final class FetchSession implements Fetch {
         }
     }
 
-    private record Outstanding(Source source, int index, int offset, int length, long sentAtMillis) {
+    /** A range asked for: its source, place and send time, its order among the sends, and when a later one overtook it. */
+    private static final class Outstanding {
+        final Source source;
+        final int index;
+        final int offset;
+        final int length;
+        final long sentAtMillis;
+        final long sequence;
+        /** When an answer to a request sent after this one, to the same source, arrived; {@link #NEVER} until then. */
+        long passedAtMillis = NEVER;
+
+        Outstanding(Source source, int index, int offset, int length, long sentAtMillis, long sequence) {
+            this.source = source;
+            this.index = index;
+            this.offset = offset;
+            this.length = length;
+            this.sentAtMillis = sentAtMillis;
+            this.sequence = sequence;
+        }
+
+        Source source() {
+            return source;
+        }
+
+        int index() {
+            return index;
+        }
+
+        int offset() {
+            return offset;
+        }
+
+        int length() {
+            return length;
+        }
+
+        /** Whether this request has waited past its source's allowance: the source idle since, or overtaken since. */
+        boolean overdue(long nowMillis) {
+            if (source.timedOut(Math.max(sentAtMillis, source.lastDeliveryMillis), nowMillis)) {
+                return true;
+            }
+            return passedAtMillis != NEVER && source.timedOut(passedAtMillis, nowMillis);
+        }
     }
 
     private final String root;
@@ -163,6 +217,19 @@ final class FetchSession implements Fetch {
     private byte[] table;
     private BitSet verified = new BitSet();
     private long bytesReceived;
+    /** Requests that timed out in this fetch. */
+    private long timeouts;
+    /** The order requests were sent in. */
+    private long sends;
+    /** Answers that arrived after their request timed out, and were kept. */
+    private long lateAnswers;
+    /** Requests that timed out, kept so a late answer still counts; bounded, oldest out first. */
+    private final Map<Integer, Outstanding> timedOutRequests = new LinkedHashMap<>() {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Integer, Outstanding> eldest) {
+            return size() > LATE_ANSWERS_KEPT;
+        }
+    };
     /** Written without the lock: a space listener sets it inline from another peer's write (see holdingsChanged). */
     private volatile boolean holdingsDirty = true;
     private long holdingsReadAtMillis = NEVER;
@@ -296,6 +363,7 @@ final class FetchSession implements Fetch {
                 fabric.send(e.getValue().source().id, new Messages.Cancel(root, e.getValue().index(), e.getKey()));
             }
             outstanding.clear();
+            timedOutRequests.clear();
             note("cancelled");
             done.completeExceptionally(new java.util.concurrent.CancellationException("fetch cancelled"));
         } finally {
@@ -481,6 +549,26 @@ final class FetchSession implements Fetch {
         return bytesReceived;
     }
 
+    /** Requests that timed out in this fetch so far. */
+    long timeouts() {
+        lock.lock();
+        try {
+            return timeouts;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Answers kept although their request had timed out. */
+    long lateAnswers() {
+        lock.lock();
+        try {
+            return lateAnswers;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     // ------------------------------------------------------------ messages
 
     void onPiece(PeerId from, Messages.Piece piece) {
@@ -489,13 +577,36 @@ final class FetchSession implements Fetch {
             if (done.isDone() || manifest == null) {
                 return;
             }
-            Outstanding out = outstanding.remove(piece.req());
+            Outstanding out = outstanding.get(piece.req());
+            boolean late = out == null;
+            if (late) {
+                out = timedOutRequests.get(piece.req()); // an answer that was only slow (§10.27.2)
+            }
             if (out == null || !out.source().id.equals(from) || out.index() != piece.index()
                     || out.offset() != piece.offset()) {
-                return; // unsolicited or mismatched (LB-X-02)
+                return; // unsolicited or mismatched (LB-X-02); a mismatch leaves the request in flight
             }
             Source source = out.source();
-            source.answered(fabric.nowMillis() - out.sentAtMillis(), piece.bytes().length);
+            long now = fabric.nowMillis();
+            long silentSince = Math.max(source.lastDeliveryMillis, out.sentAtMillis);
+            if (late) {
+                // the request timed out and its range went back on the retry queue; the answer is
+                // still good, so it counts, and the source's round trip learns how long it took
+                timedOutRequests.remove(piece.req());
+                lateAnswers++;
+                source.progressed(now - out.sentAtMillis, piece.bytes().length);
+                Outstanding answered = out;
+                source.retry.removeIf(r -> r[0] == answered.index && r[1] == answered.offset && r[2] == answered.length);
+            } else {
+                untrack(piece.req());
+                source.answered(now - out.sentAtMillis, piece.bytes().length);
+                for (Outstanding earlier : outstanding.values()) {
+                    if (earlier.source == source && earlier.sequence < out.sequence && earlier.passedAtMillis == NEVER) {
+                        earlier.passedAtMillis = now; // overtaken: from now on it is timed from here
+                    }
+                }
+            }
+            source.delivered(now, piece.bytes().length, silentSince);
             Assignment a = source.assignments.get(piece.index());
             if (a == null || verified.get(piece.index())) {
                 // a cancelled or completed piece; nothing to keep
@@ -542,7 +653,7 @@ final class FetchSession implements Fetch {
                 }
             }
             if (req != null) {
-                Outstanding out = outstanding.remove(req);
+                Outstanding out = untrack(req);
                 source.inFlight = Math.max(0, source.inFlight - 1);
                 source.retry.addFirst(new int[]{out.index(), out.offset(), out.length()});
             }
@@ -595,31 +706,82 @@ final class FetchSession implements Fetch {
         sources.values().removeIf(s -> !seen.contains(s.id) && s.inFlight == 0 && s.assignments.isEmpty());
     }
 
+    /**
+     * Times out the requests whose source went quiet (srad/authorization.md §10.27.2): a request
+     * is overdue when its source delivered nothing for the allowance since it was sent, or when a
+     * later request to the source was answered and the allowance has passed since. A source that
+     * keeps delivering is never timed out however long its queue. After
+     * {@link #TIMEOUTS_BEFORE_DROP} in a row a source is dropped for {@link #SOURCE_DROP_MILLIS},
+     * unless it is the only usable source of a piece this fetch lacks: then it stays, asked one
+     * range at a time, and the fetch reports waiting until it delivers again.
+     */
     private void timeOutRanges(long now) {
         List<Integer> expired = new ArrayList<>();
         for (Map.Entry<Integer, Outstanding> e : outstanding.entrySet()) {
-            Outstanding out = e.getValue();
-            if (out.source().timedOut(out.sentAtMillis(), now)) {
+            if (e.getValue().overdue(now)) {
                 expired.add(e.getKey());
             }
         }
         for (Integer req : expired) {
-            Outstanding out = outstanding.remove(req);
+            Outstanding out = untrack(req);
+            if (out == null) {
+                continue;
+            }
             Source source = out.source();
-            boolean dropped = source.timedOut(now);
+            timeouts++;
+            timedOutRequests.put(req, out);
+            boolean sole = soleSource(source, now);
+            boolean dropped = source.timedOut(now, sole);
             source.rangeLength = Math.max(RANGE_UNIT, source.rangeLength / 2);
             source.retry.addFirst(new int[]{out.index(), out.offset(), out.length()});
             if (dropped) {
                 note("source " + source.id.display() + " timed out " + TIMEOUTS_BEFORE_DROP + " times; dropped for 60 s");
                 releaseAll(source);
                 holdingsDirty = true;
+            } else if (sole && source.consecutiveTimeouts == TIMEOUTS_BEFORE_DROP) {
+                note("source " + source.id.display() + " timed out " + TIMEOUTS_BEFORE_DROP
+                        + " times; kept, as no other source holds what it was asked for; one range at a time");
             }
         }
     }
 
+    /** Whether some piece this fetch lacks and the source holds is held by no other source that is not dropped. */
+    private boolean soleSource(Source source, long now) {
+        if (source.have == null) {
+            return false;
+        }
+        BitSet only = (BitSet) source.have.clone();
+        only.andNot(verified);
+        for (Source other : sources.values()) {
+            if (only.isEmpty()) {
+                return false;
+            }
+            if (other != source && !other.dropped(now) && other.have != null) {
+                only.andNot(other.have);
+            }
+        }
+        return !only.isEmpty();
+    }
+
+    /** Puts a request in flight. */
+    private void track(int req, Outstanding out) {
+        outstanding.put(req, out);
+        out.source.inFlightBytes += out.length;
+    }
+
+    /** Takes a request out of flight; null when it was not in flight. */
+    private Outstanding untrack(Integer req) {
+        Outstanding out = outstanding.remove(req);
+        if (out != null) {
+            out.source.inFlightBytes = Math.max(0, out.source.inFlightBytes - out.length);
+        }
+        return out;
+    }
+
     private void grow(Source source) {
         source.grow(maxWindow);
-        if (source.successes % SUCCESSES_PER_RANGE_DOUBLING == 0 && source.rangeLength < manifest.pieceSize()) {
+        if (source.successes % SUCCESSES_PER_RANGE_DOUBLING == 0 && source.rangeLength < manifest.pieceSize()
+                && source.rangeLength * 2L <= source.inFlightCapBytes()) {
             source.rangeLength = Math.min(manifest.pieceSize(), source.rangeLength * 2);
         }
     }
@@ -655,12 +817,17 @@ final class FetchSession implements Fetch {
             if (source.dropped(now)) {
                 continue;
             }
-            anyUsable = true;
+            if (!source.stalled()) {
+                anyUsable = true; // a kept source that has stopped answering is no reason to say the fetch moves
+            }
             // One window's worth of requests per source per pass: a fabric that
             // delivers inline (the test network) would otherwise let the first
             // source satisfy every want before the next source is asked at all.
+            // A source is asked for no more bytes than it delivers in TARGET_QUEUE_MILLIS (§10.27.2).
             int granted = 0;
-            while (source.inFlight < source.window && granted < source.window) {
+            long cap = source.inFlightCapBytes();
+            while (source.inFlight < source.window && granted < source.window
+                    && (source.inFlight < 2 || source.inFlightBytes < cap)) { // two in flight keep the link busy
                 if (!fabric.mayRequest(source.rangeLength)) {
                     if (!downloadBudgetNoted) {
                         downloadBudgetNoted = true;
@@ -674,7 +841,8 @@ final class FetchSession implements Fetch {
                     break;
                 }
                 int req = fabric.nextRequestId();
-                outstanding.put(req, new Outstanding(source, range[0], range[1], range[2], now));
+                source.requesting(now);
+                track(req, new Outstanding(source, range[0], range[1], range[2], now, ++sends));
                 source.inFlight++;
                 granted++;
                 fabric.send(source.id, new Messages.PieceWant(root, range[0], range[1], range[2], req));
@@ -856,7 +1024,7 @@ final class FetchSession implements Fetch {
             }
         }
         for (Integer req : reqs) {
-            outstanding.remove(req);
+            untrack(req);
             other.inFlight = Math.max(0, other.inFlight - 1);
             fabric.send(other.id, new Messages.Cancel(root, index, req));
         }
@@ -866,6 +1034,7 @@ final class FetchSession implements Fetch {
         note("complete: " + verified.cardinality() + " pieces, " + bytesReceived + " bytes in "
                 + (fabric.nowMillis() - startedAtMillis) + " ms");
         outstanding.clear();
+        timedOutRequests.clear();
         done.complete(null);
         fabric.onComplete(this);
     }

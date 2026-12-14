@@ -43,13 +43,34 @@ public interface MaterializingAssetProvider extends AssetProvider {
      *              document id, a message offset); free-form
      * @param row   the changed record, normalized to the shape the card
      *              declares; column name to value
+     * @param schema the data card the item follows, or {@code null} for a text-only change
+     * @param item   the changed record as a typed item, a tombstone for a delete, or
+     *               {@code null} for a text-only change (srad/a2ui-remix.md RMX-T-03)
+     * @param op     {@code upsert} or {@code delete}; empty for a text-only change
      */
-    record Change(String asset, String key, Map<String, String> row) {
+    record Change(String asset, String key, Map<String, String> row,
+                  DataQueryEntries.SchemaRef schema, DataQueryEntries.Item item, String op) {
 
         public Change {
             Objects.requireNonNull(asset, "asset");
             Objects.requireNonNull(key, "key");
             row = Map.copyOf(Objects.requireNonNull(row, "row"));
+            op = op == null ? "" : op;
+        }
+
+        /** A text-only change, the form before typed results. */
+        public Change(String asset, String key, Map<String, String> row) {
+            this(asset, key, row, null, null, "");
+        }
+
+        /**
+         * A typed change: the item, with its text row derived under the value rules so subscribers
+         * that read only text still see it. A tombstone item makes a {@code delete}.
+         */
+        public static Change typed(String asset, DataQueryEntries.SchemaRef schema, DataQueryEntries.Item item) {
+            Objects.requireNonNull(item, "item");
+            return new Change(asset, item.key(), item.row(), schema, item,
+                    item.deleted() ? DataQueryEntries.DELETE : DataQueryEntries.UPSERT);
         }
     }
 

@@ -74,6 +74,9 @@ import java.util.function.Consumer;
  */
 class RefFleet {
 
+    /** Production scheduling by default; the old adapter remains an explicit comparison experiment. */
+    final boolean eventLoop = !Boolean.getBoolean("pdt.legacyTicks");
+
     static final Codec<String> STR = Codec.of(String.class);
     static final Duration DEADLINE = Duration.ofSeconds(30);
     static final String REF_SPACE = "refs";
@@ -210,14 +213,18 @@ class RefFleet {
         ads.put(identity.peerId(), content.describe(groupId));
         java.util.concurrent.atomic.AtomicLong pdtTickNanos = new java.util.concurrent.atomic.AtomicLong();
         java.util.concurrent.atomic.AtomicLong contentTickNanos = new java.util.concurrent.atomic.AtomicLong();
-        runtime.onTick(() -> {
+        if (eventLoop) {
+            content.joinLoop(runtime);
+        } else runtime.onTick(() -> {
             long t = System.nanoTime();
             content.tick();
             contentTickNanos.addAndGet(System.nanoTime() - t);
         });
         content.start();
         pdt.attach(content).start();
-        runtime.onTick(() -> {
+        if (eventLoop) {
+            pdt.joinLoop(runtime);
+        } else runtime.onTick(() -> {
             long t = System.nanoTime();
             pdt.tick();
             pdtTickNanos.addAndGet(System.nanoTime() - t);

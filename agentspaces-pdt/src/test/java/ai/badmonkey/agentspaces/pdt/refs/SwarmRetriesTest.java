@@ -84,6 +84,154 @@ class SwarmRetriesTest {
         return held;
     }
 
+    @Test
+    void aFetchAlreadyCompleteWhenRegisteredStillWakesAndSettles() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(fleet.eventLoop);
+        RefFleet.Peer peer = fleet.newPeer("w", 520);
+        Ref<PMap<String, String>> ref = peer.pdt().mapRef(NAME, RefFleet.STR, RefFleet.STR);
+        String root = ref.swap(m -> m.assoc("a", "one")).root();
+        fleet.settle(1);
+        Heads.Head head = ref.heads().heads().get(0);
+        java.lang.reflect.Field states = Refs.class.getDeclaredField("states");
+        states.setAccessible(true);
+        Object state = ((Map<?, ?>) states.get(peer.pdt().refs())).get(NAME);
+        java.lang.reflect.Method start = java.util.Arrays.stream(Refs.class.getDeclaredMethods())
+                .filter(m -> m.getName().equals("startFetch") && m.getParameterCount() == 5).findFirst().orElseThrow();
+        start.setAccessible(true);
+        java.util.concurrent.atomic.AtomicInteger wakes = new java.util.concurrent.atomic.AtomicInteger();
+        AutoCloseable listening = peer.pdt().refs().onLocalChange(wakes::incrementAndGet);
+        start.invoke(peer.pdt().refs(), state, head, List.of(), false, List.of(peer.id()));
+        assertThat(wakes.get()).as("terminal callback fires even when completion preceded registration").isGreaterThanOrEqualTo(2);
+        listening.close();
+        fleet.clock.advance(Duration.ofMillis(10));
+        fleet.settleHandlers();
+        assertThat(pending(peer)).doesNotContainKey(root);
+        assertThat(peer.node().loopStats().backstopFoundBy()).isEmpty();
+    }
+
+    @Test
+    void fetchCompletionWakesTheEngineBeforeTheOldPollAndWithoutARead() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(fleet.eventLoop);
+        RefFleet.Peer writer = fleet.newPeer("w", 500);
+        java.util.concurrent.atomic.AtomicInteger walks = new java.util.concurrent.atomic.AtomicInteger();
+        NodeStore counting = new NodeStore(new ai.badmonkey.agentspaces.peering.blocks.MemoryBlockStore(), fleet.clock) {
+            @Override public boolean complete(String root) {
+                walks.incrementAndGet();
+                return super.complete(root);
+            }
+        };
+        RefFleet.Peer follower = fleet.newPeer("f", 501, RefFleet.Spec.defaults().store(counting), "w");
+        fleet.settle(10);
+        Ref<PMap<String, String>> onF = follower.pdt().mapRef(NAME, RefFleet.STR, RefFleet.STR);
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        onF.watch(v -> delivered.add(v.root()));
+        AutoCloseable filter = holdTreeReplies();
+        PMap<String, String> v = writer.pdt().mapRef(NAME, RefFleet.STR, RefFleet.STR).swap(m -> grow(m, 150_000, 91));
+        assertThat(fleet.runUntil(Duration.ofSeconds(3), () -> pending(follower).containsKey(v.root()))).isTrue();
+        long ticks = follower.pdt().dueTicks();
+        fleet.clock.advance(Duration.ofMillis(600));
+        fleet.settleHandlers();
+        assertThat(follower.pdt().dueTicks()).as("no in-flight scan").isEqualTo(ticks);
+        walks.set(0);
+        counting.put(new byte[]{9, 8, 7}, Cids.RAW); // a store wake, not completion of the pending tree
+        fleet.clock.advance(Duration.ofMillis(10));
+        fleet.settleHandlers();
+        assertThat(walks.get()).as("store writes do not trigger partial-tree completeness walks").isZero();
+        filter.close();
+        assertThat(fleet.network.releaseGate("tree-replies", SimNetwork.Order.FIFO, 0)).isNotEmpty();
+        fleet.settleHandlers();
+        fleet.clock.advance(Duration.ofMillis(10));
+        fleet.settleHandlers();
+        assertThat(delivered).as("completed tree delivered without deref or a 250 ms wait").contains(v.root());
+        assertThat(pending(follower)).doesNotContainKey(v.root());
+        assertThat(follower.node().loopStats().backstopFoundBy()).isEmpty();
+    }
+
+    @Test
+    void cancellationWakesOnceAndSchedulesAnActualRetryWhileStaleAndClosedCompletionsAreIgnored() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(fleet.eventLoop);
+        RefFleet.Peer writer = fleet.newPeer("w", 510);
+        RefFleet.Peer follower = fleet.newPeer("f", 511, "w");
+        fleet.settle(10);
+        follower.pdt().mapRef(NAME, RefFleet.STR, RefFleet.STR);
+        AutoCloseable filter = holdTreeReplies();
+        Ref<PMap<String, String>> onW = writer.pdt().mapRef(NAME, RefFleet.STR, RefFleet.STR);
+        for (int mode = 0; mode < 3; mode++) {
+            int round = mode;
+            PMap<String, String> v = onW.swap(m -> grow(m, 150_000, 92 + round));
+            assertThat(fleet.runUntil(Duration.ofSeconds(3), () -> pending(follower).containsKey(v.root()))).isTrue();
+            Map<String, Object> pending = pending(follower);
+            Object job = pending.get(v.root());
+            java.lang.reflect.Field field = job.getClass().getDeclaredField("fetch");
+            field.setAccessible(true);
+            TreeFetch fetch = (TreeFetch) field.get(job);
+            java.util.concurrent.atomic.AtomicInteger wakes = new java.util.concurrent.atomic.AtomicInteger();
+            AutoCloseable listening = follower.pdt().refs().onLocalChange(wakes::incrementAndGet);
+            if (mode == 1) pending.remove(v.root()); // a replaced or already-settled job
+            if (mode == 2) follower.pdt().refs().close();
+            fetch.cancel();
+            fetch.cancel();
+            assertThat(wakes.get()).as("one live terminal wake, no stale or closed wake").isEqualTo(mode == 0 ? 1 : 0);
+            listening.close();
+            if (mode == 0) {
+                fleet.clock.advance(Duration.ofMillis(10));
+                fleet.settleHandlers();
+                assertThat(pending).doesNotContainKey(v.root());
+                long retryIn = follower.pdt().refs().nextDueMillis() - fleet.clock.millis();
+                assertThat(retryIn).as("failed job waits for its backoff, with no overdue spin").isBetween(900L, 1500L);
+            }
+        }
+        filter.close();
+    }
+
+    private AutoCloseable holdTreeReplies() {
+        return fleet.network.filter("w", "f", frame -> frame.header().map(h -> h.carriesKind("PIPE_DATA")).orElse(false)
+                ? ai.badmonkey.agentspaces.test.LinkFilter.Verdict.hold("tree-replies")
+                : ai.badmonkey.agentspaces.test.LinkFilter.Verdict.pass());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> pending(RefFleet.Peer peer) {
+        try {
+            java.lang.reflect.Field states = Refs.class.getDeclaredField("states");
+            states.setAccessible(true);
+            Object state = ((Map<?, ?>) states.get(peer.pdt().refs())).get(NAME);
+            java.lang.reflect.Field pending = state.getClass().getDeclaredField("pending");
+            pending.setAccessible(true);
+            return (Map<String, Object>) pending.get(state);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
+    void anUnfinishedFetchSleepsAndALatePushSettlesItWithoutAReaderOrPoll() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(fleet.eventLoop);
+        RefFleet.Peer writer = fleet.newPeer("w", 490, pushing());
+        RefFleet.Peer follower = fleet.newPeer("f", 491, pushing(), "w");
+        fleet.settle(10);
+        Ref<PMap<String, String>> onF = follower.pdt().mapRef(NAME, RefFleet.STR, RefFleet.STR);
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        onF.watch(v -> delivered.add(v.root()));
+        List<Runnable> bundles = holdBundles(follower);
+        PMap<String, String> v = writer.pdt().mapRef(NAME, RefFleet.STR, RefFleet.STR).swap(m -> grow(m, 150_000, 90));
+        assertThat(bundles).isNotEmpty();
+        fleet.network.hold("w", "f");
+        assertThat(fleet.runUntil(Duration.ofSeconds(8), () -> follower.pdt().refs().pushStats().fallbacks() == 1)).isTrue();
+        long ticks = follower.pdt().dueTicks();
+        fleet.clock.advance(Duration.ofMillis(600));
+        fleet.settleHandlers();
+        assertThat(follower.pdt().dueTicks()).as("unfinished fetch does not scan at 250 ms").isEqualTo(ticks);
+        assertThat(delivered).doesNotContain(v.root());
+        bundles.forEach(Runnable::run);
+        fleet.clock.advance(Duration.ofMillis(10));
+        fleet.settleHandlers();
+        assertThat(delivered).as("push completion wakes settlement before the next old poll; no deref")
+                .contains(v.root());
+        assertThat(follower.node().loopStats().backstopFoundBy()).isEmpty();
+        fleet.network.release("w", "f", SimNetwork.Order.FIFO, 0);
+    }
+
     /**
      * P4: a bundle whose eager copy runs late, here 2.5 s, past the old fixed grace of 2 s, still completes its root
      * from the push: the grace is sized from the bus's repair window and the announced bundles.

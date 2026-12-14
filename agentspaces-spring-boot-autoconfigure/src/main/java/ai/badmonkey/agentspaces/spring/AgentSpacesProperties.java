@@ -1766,6 +1766,19 @@ public class AgentSpacesProperties {
          * proves its {@code delegation:} subject. Empty: the founder's delegations alone.
          */
         private List<String> delegationKeys = new ArrayList<>();
+        /**
+         * The most peers whose proved delegations this group's warrants keep (srad/authorization.md D64): past it the
+         * least recently proven peer that left the view loses its proof first. A peer in the view keeps its proof.
+         */
+        private int maxProvedPeers = ai.badmonkey.agentspaces.space.warrants.WarrantsIndex.DEFAULT_MAX_PROVED_PEERS;
+
+        public int getMaxProvedPeers() {
+            return maxProvedPeers;
+        }
+
+        public void setMaxProvedPeers(int maxProvedPeers) {
+            this.maxProvedPeers = maxProvedPeers;
+        }
 
         public List<String> getCredentialHints() {
             return credentialHints;

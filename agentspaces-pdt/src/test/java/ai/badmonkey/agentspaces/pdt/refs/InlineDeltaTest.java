@@ -58,6 +58,24 @@ class InlineDeltaTest {
     }
 
     @Test
+    void recordedWritesSignalTheRealStoreAndInvalidateAnActiveCollectionSnapshot() throws Exception {
+        var store = ai.badmonkey.agentspaces.pdt.NodeStore.inMemory();
+        var collector = new ai.badmonkey.agentspaces.pdt.store.NodeCollector(store, Set::of, null, 1);
+        store.put(new byte[]{1}, Cids.RAW);
+        assertThat(collector.tick().cycleComplete()).isFalse();
+        java.util.concurrent.atomic.AtomicInteger wakes = new java.util.concurrent.atomic.AtomicInteger();
+        AutoCloseable listening = store.onChange(wakes::incrementAndGet);
+        String late = InlineDelta.recording(store).store().put(new byte[]{2}, Cids.RAW);
+        assertThat(wakes.get()).isEqualTo(1);
+        while (!collector.tick().cycleComplete()) { }
+        assertThat(store.has(late)).isTrue();
+        assertThat(collector.changesDue()).isTrue();
+        collector.collect();
+        assertThat(store.has(late)).isFalse();
+        listening.close();
+    }
+
+    @Test
     void aHeadFromAnIdentityTheAuthorizerRefusesNeverChangesADeref() throws Exception {
         Set<PeerId> refused = ConcurrentHashMap.newKeySet();
         Authorizer authorizer = (peer, operation, scope) -> !refused.contains(peer);

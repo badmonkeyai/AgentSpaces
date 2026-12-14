@@ -188,14 +188,28 @@ public final class GoldenVectors {
     // AssetInvocations.AssetInvocation/AssetInvocationResult), a module outside this program's
     // documented classpath, so assertMirrorsIfLoadable checks them whenever
     // agentspaces-connect-core/target/classes is prepended to CP and notes a skip otherwise.
-    record DataQuery(String queryHash, String asset, Map<String, String> parameters, String requester) {
+    // srad/a2ui-remix.md §6.3.4 (D20, 2026-12-14): DataQuery gains accepts, DataResult the typed
+    // fields, AssetChange and AssetInvocationResult the item; SchemaRef, Item and Page are new.
+    record DataQuery(String queryHash, String asset, Map<String, String> parameters, String requester,
+                     List<String> accepts) {
     }
 
     record DataResult(String queryHash, String asset, List<Map<String, String>> rows, String error,
-                      String servedBy) {
+                      String servedBy, SchemaRef schema, List<Item> items, Page page, Instant asOf,
+                      String errorCode) {
     }
 
-    record AssetChange(String asset, String key, Map<String, String> row, String servedBy) {
+    record SchemaRef(String iri, String version, String digest) {
+    }
+
+    record Item(String key, String rev, Instant at, boolean deleted, Map<String, Object> value) {
+    }
+
+    record Page(String after, boolean more, Long total) {
+    }
+
+    record AssetChange(String asset, String key, Map<String, String> row, String servedBy, SchemaRef schema,
+                       Item item, String op) {
     }
 
     record AssetInvocation(int v, String asset, String operation, Map<String, String> params,
@@ -203,7 +217,7 @@ public final class GoldenVectors {
     }
 
     record AssetInvocationResult(int v, String invocationId, String asset, String operation, boolean ok,
-                                 Map<String, String> result, String error) {
+                                 Map<String, String> result, String error, SchemaRef schema, Item item) {
     }
 
     // Mirrors of PushSumAggregate's private wire records (SPEC §8 aggregate,
@@ -413,6 +427,9 @@ public final class GoldenVectors {
         assertMirrorsIfLoadable("ai.badmonkey.agentspaces.connect.DataQueryEntries$DataQuery", DataQuery.class);
         assertMirrorsIfLoadable("ai.badmonkey.agentspaces.connect.DataQueryEntries$DataResult", DataResult.class);
         assertMirrorsIfLoadable("ai.badmonkey.agentspaces.connect.DataQueryEntries$AssetChange", AssetChange.class);
+        assertMirrorsIfLoadable("ai.badmonkey.agentspaces.connect.DataQueryEntries$SchemaRef", SchemaRef.class);
+        assertMirrorsIfLoadable("ai.badmonkey.agentspaces.connect.DataQueryEntries$Item", Item.class);
+        assertMirrorsIfLoadable("ai.badmonkey.agentspaces.connect.DataQueryEntries$Page", Page.class);
         assertMirrorsIfLoadable("ai.badmonkey.agentspaces.connect.AssetInvocations$AssetInvocation",
                 AssetInvocation.class);
         assertMirrorsIfLoadable("ai.badmonkey.agentspaces.connect.AssetInvocations$AssetInvocationResult",
@@ -2287,17 +2304,88 @@ public final class GoldenVectors {
         StringBuilder out = new StringBuilder();
         out.append(field("data_query_canonical_hash", hash));
         out.append(field("data_query_cbor", hex.formatHex(codec.toBytes(
-                new DataQuery(hash, "orders", parameters, "zPeer/analyst")))));
+                new DataQuery(hash, "orders", parameters, "zPeer/analyst", List.of())))));
         out.append(field("data_result_cbor", hex.formatHex(codec.toBytes(new DataResult(hash, "orders",
                 List.of(Map.of("id", "1", "region", "eu", "amount", "120.00"),
-                        Map.of("id", "3", "region", "eu", "amount", "45.50")), null, "pg-connector")))));
+                        Map.of("id", "3", "region", "eu", "amount", "45.50")), null, "pg-connector",
+                null, List.of(), null, null, "")))));
         out.append(field("asset_change_cbor", hex.formatHex(codec.toBytes(new AssetChange("orders", "1",
-                Map.of("id", "1", "region", "eu", "amount", "125.00"), "pg-connector")))));
+                Map.of("id", "1", "region", "eu", "amount", "125.00"), "pg-connector", null, null, "")))));
         out.append(field("asset_invocation_cbor", hex.formatHex(codec.toBytes(new AssetInvocation(1,
                 "do/Inventory", "reserveStock", Map.of("sku", "A-1", "qty", "2"), invocationId)))));
         out.append(field("asset_invocation_result_cbor", hex.formatHex(codec.toBytes(new AssetInvocationResult(1,
-                invocationId, "do/Inventory", "reserveStock", true, Map.of("reserved", "2"), null)))));
+                invocationId, "do/Inventory", "reserveStock", true, Map.of("reserved", "2"), null, null, null)))));
+        // srad/a2ui-remix.md §6.3.4 (D20): the typed forms. accepts ["items"] moves the hash (a line
+        // feed, "accepts=", the sorted forms); the items keep their types under the value rules
+        // (a decimal and a date as text, integers, a boolean, a 64-bit float, nested maps and lists).
+        String typedHash = ai.badmonkey.agentspaces.common.codec.Multibase.base58btc(Digests.sha256(
+                (canonical + "\naccepts=items").getBytes(StandardCharsets.UTF_8)));
+        out.append(field("data_query_accepts_canonical_hash", typedHash));
+        out.append(field("data_query_accepts_cbor", hex.formatHex(codec.toBytes(
+                new DataQuery(typedHash, "orders", parameters, "zPeer/analyst", List.of("items"))))));
+        SchemaRef ref = new SchemaRef("https://example.com/schemas/Order", "1",
+                "sha256:9f2c1e0d8b7a6f5e4d3c2b1a0f9e8d7c6b5a49382716f5e4d3c2b1a0f9e8d7c6");
+        Instant at = Instant.parse("2026-12-14T09:30:00Z");
+        Map<String, Object> first = new java.util.LinkedHashMap<>();
+        first.put("id", "1");
+        first.put("region", "eu");
+        first.put("amount", "120.00");
+        first.put("placed", "2026-12-01");
+        first.put("qty", 2L);
+        first.put("paid", true);
+        first.put("weight", 0.5);
+        first.put("ship", Map.of("city", "Lyon", "geo", Map.of("type", "Point", "coordinates", List.of(4.85, 45.75))));
+        first.put("tags", List.of("rush", "gift"));
+        Map<String, Object> third = new java.util.LinkedHashMap<>();
+        third.put("id", "3");
+        third.put("region", "eu");
+        third.put("amount", "45.50");
+        third.put("placed", "2026-12-03");
+        third.put("qty", 5L);
+        third.put("paid", false);
+        third.put("label", Map.of("root", "zQmLabel", "name", "label.pdf", "mime", "application/pdf", "size", 1234L));
+        Item one = new Item("1", "r7", at, false, first);
+        Item three = new Item("3", "r2", at, false, third);
+        out.append(field("data_result_items_cbor", hex.formatHex(codec.toBytes(new DataResult(typedHash, "orders",
+                List.of(), null, "pg-connector", ref, List.of(one, three), new Page("3", true, 42L), at, "")))));
+        out.append(field("asset_change_item_cbor", hex.formatHex(codec.toBytes(new AssetChange("orders", "3",
+                Map.of("id", "3"), "pg-connector", ref, new Item("3", "r3", at, true, Map.of()), "delete")))));
+        out.append(field("asset_invocation_result_item_cbor", hex.formatHex(codec.toBytes(new AssetInvocationResult(1,
+                invocationId, "orders", "update", true, Map.of("rev", "r8"), null, ref,
+                new Item("1", "r8", at, false, Map.of("id", "1", "qty", 3L)))))));
+        out.append(dataCardVectors());
         return out.toString();
+    }
+
+    /** The schema document of the data-card vectors, as an author writes it (whitespace, any member order). */
+    private static final String DATA_CARD_SCHEMA = "{ \"title\": \"Order \u2014 \\\"typed\\\"\\n\", \"type\": \"object\",\n"
+            + "  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\", \"$id\": \"https://example.com/schemas/Order\",\n"
+            + "  \"required\": [\"id\", \"amount\"],\n"
+            + "  \"properties\": { \"qty\": {\"type\": \"integer\", \"minimum\": 0, \"maximum\": 1000000},\n"
+            + "    \"amount\": {\"type\": \"string\", \"format\": \"decimal\"}, \"id\": {\"type\": \"string\"},\n"
+            + "    \"weight\": {\"type\": \"number\", \"multipleOf\": 0.5}, \"placed\": {\"type\": \"string\", \"format\": \"date\"},\n"
+            + "    \"\u00e9t\u00e9\": {\"type\": \"boolean\"} },\n"
+            + "  \"x-order\": [3, 1.25, -2, 100.0] }";
+
+    /**
+     * The data-card vectors (srad/a2ui-remix.md §6.3.5, D22): a schema document as an author writes
+     * it, its canonical JSON (RFC 8785), and the digest a data card names, through
+     * {@code DataCards} by reflection; carried forward from the previous file when
+     * agentspaces-connect-core is not on the classpath.
+     */
+    private static String dataCardVectors() {
+        // RMX-T-08: the schema is parsed and canonicalized by the code readers run
+        try {
+            Class<?> cards = Class.forName("ai.badmonkey.agentspaces.connect.DataCards");
+            Object document = cards.getMethod("parse", String.class).invoke(null, DATA_CARD_SCHEMA);
+            String canonical = (String) cards.getMethod("canonicalJson", Object.class).invoke(null, document);
+            String digest = (String) cards.getMethod("digest", Object.class).invoke(null, document);
+            return textField("data_card_schema_json", DATA_CARD_SCHEMA)
+                    + textField("data_card_canonical_json", canonical)
+                    + field("data_card_digest", digest);
+        } catch (ReflectiveOperationException | com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new IllegalStateException("the data-card vectors need agentspaces-connect-core/target/classes on CP", e);
+        }
     }
 
     /**
@@ -3166,6 +3254,11 @@ public final class GoldenVectors {
 
     private static String field(String name, String value) {
         return "  \"" + name + "\": \"" + value + "\",\n";
+    }
+
+    /** A field whose value is any text, written as an escaped JSON string. */
+    private static String textField(String name, String value) throws com.fasterxml.jackson.core.JsonProcessingException {
+        return "  \"" + name + "\": " + new ObjectMapper().writeValueAsString(value) + ",\n";
     }
 
     private static String number(String name, long value) {

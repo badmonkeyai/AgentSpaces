@@ -91,6 +91,37 @@ class NodeCollectorDueTest {
     }
 
     @Test
+    void eventEligibilityDetectsSameCountReplacementWithoutForcedIdleCycles() {
+        String live = TreeFixtures.putChunk(store, TreeFixtures.chunk(random, 24));
+        heads.add(live);
+        collector.collect();
+        for (int i = 0; i < 100; i++) assertThat(collector.changesDue()).isFalse();
+        store.backend().remove(live);
+        String orphan = TreeFixtures.putChunk(store, TreeFixtures.chunk(random, 24));
+        assertThat(store.backend().size()).isEqualTo(1);
+        assertThat(collector.changesDue()).as("write generation catches the replacement").isTrue();
+        collector.collect();
+        assertThat(store.has(orphan)).isFalse();
+        assertThat(collector.changesDue()).isFalse();
+    }
+
+    @Test
+    void nodesAddedAfterTheCycleSnapshotRequestAnotherCycle() {
+        String live = version();
+        heads.add(live);
+        NodeCollector small = new NodeCollector(store, () -> new HashSet<>(heads), null, 1);
+        assertThat(small.tick().cycleComplete()).isFalse();
+        String late = TreeFixtures.putChunk(store, TreeFixtures.chunk(random, 24));
+        while (!small.tick().cycleComplete()) { }
+        assertThat(store.has(late)).as("not a candidate of the first cycle").isTrue();
+        assertThat(small.changesDue()).isTrue();
+        small.collect();
+        assertThat(store.has(late)).isFalse();
+        assertThat(store.has(live)).isTrue();
+        assertThat(small.changesDue()).isFalse();
+    }
+
+    @Test
     void aCycleRunsAnywayAfterTheBackstopCountOfSkips() {
         heads.add(version());
         collector.collect();

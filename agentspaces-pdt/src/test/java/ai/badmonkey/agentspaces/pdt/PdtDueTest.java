@@ -83,6 +83,10 @@ class PdtDueTest {
     }
 
     private Member member(String name, String seed) throws Exception {
+        return member(name, seed, b -> { });
+    }
+
+    private Member member(String name, String seed, java.util.function.Consumer<Pdt.Builder> options) throws Exception {
         PeerIdentity identity = PeerIdentity.generate();
         PeerNode node = PeerNode.builder(identity).clock(time).time(time).randomSeed(name.hashCode()).build();
         node.listen(network.register(name), name);
@@ -94,8 +98,10 @@ class PdtDueTest {
                 .settleWindow(Duration.ZERO).blocks(blocks).build();
         ReplicatedSpace refSpace = ReplicatedSpace.builder(runtime, "refs", identity, "refs").clock(time)
                 .settleWindow(Duration.ZERO).build();
-        Pdt pdt = Pdt.builder(refSpace).store(new NodeStore(new MemoryBlockStore(), time)).clock(time)
-                .loadTimeout(Duration.ofSeconds(30)).build();
+        Pdt.Builder builder = Pdt.builder(refSpace).store(new NodeStore(new MemoryBlockStore(), time)).clock(time)
+                .loadTimeout(Duration.ofSeconds(30));
+        options.accept(builder);
+        Pdt pdt = builder.build();
         Content content = Content.builder(new CapabilityPipes(runtime, codec), runtime, contentSpace,
                         identity.peerId()).codec(codec).clock(time).store(new MemoryPieceStore(time, 0)).blocks(blocks)
                 .random(new Random(name.hashCode())).treeStore(pdt.treeStore()).build();
@@ -316,16 +322,9 @@ class PdtDueTest {
                 .anySatisfy(name -> assertThat(name).endsWith("/pdt"));
     }
 
-    /**
-     * EL-X-07, example 33's flake on the loop (srad/agentspaces-event-loop.md §10.47): while a ref has work in flight
-     * (a fetch, a recheck, a chain batch) the engine's next due was "now + 250 ms" read afresh on every call, so the
-     * participant ran every 250 ms and never found the engine due, and the work waited for the next change of the ref
-     * space (a head's renewal, minutes away). A recheck put after the tick that read the space's signal, a fetch that
-     * failed, or a completed fetch was left alone for the 120 s of the example's load timeout. The step is now a fixed
-     * deadline after the engine's last tick.
-     */
+    /** Queued chain nodes are immediately runnable; unfinished batches instead await their terminal wake. */
     @Test
-    void anEngineWithWorkInFlightTicksAtItsStepWithNoChangeOfTheSpace() throws Exception {
+    void queuedChainWorkRunsWithoutAPeriodicScanOrChangeOfTheSpace() throws Exception {
         Member a = member("a", null);
         Ref<PMap<String, String>> ref = a.pdt().mapRef("facts", STR, STR);
         ref.swap(m -> m.assoc("a", "one"));
@@ -343,24 +342,180 @@ class PdtDueTest {
         wanted.put(missing, a.node().peerId()); // work in flight, as a walk leaves it for the tick
         a.pdt().refs().forgetHeld(); // one wake of the participant, with no change of the ref space
         time.advance(Duration.ofSeconds(2));
-        assertThat(a.pdt().dueTicks() - ticks).as("the engine ticked at its in-flight step").isGreaterThanOrEqualTo(1);
+        assertThat(a.pdt().dueTicks() - ticks).as("queued work was serviced").isGreaterThanOrEqualTo(1);
         assertThat(wanted).as("the tick took the wanted node into a batch").doesNotContainKey(missing);
     }
 
-    /**
-     * EL-C-04, EL-C-05: the collection period is local, on the monotonic base, so a wall step back of an hour does not
-     * hold the collector for an hour: it still looks every minute of real time.
-     */
     @Test
-    void aWallStepBackDoesNotHoldTheCollector() throws Exception {
+    void renewalUsesElapsedTimeEvenWithANegativeMonotonicOrigin() throws Exception {
+        long offset = Duration.ofHours(1).toNanos();
+        var shifted = (ai.badmonkey.agentspaces.common.time.TimeSource) java.lang.reflect.Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[]{ai.badmonkey.agentspaces.common.time.TimeSource.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "monoNanos" -> time.monoNanos() - offset;
+                    case "monoMillis" -> (time.monoNanos() - offset) / 1_000_000;
+                    default -> method.invoke(time, args);
+                });
+        Member a = member("a", null, b -> b.clock(shifted));
+        a.pdt().mapRef("facts", STR, STR).swap(m -> m.assoc("a", "one"));
+        time.advance(Duration.ofMinutes(6));
+        assertThat(a.pdt().refs().ownRenewals()).as("first renewal is five elapsed minutes away, not at monotonic zero").isEqualTo(1);
+        assertThat(a.node().loopStats().backstopFoundBy()).isEmpty();
+    }
+
+    @Test
+    void aNewEmptyRefWakesAnOtherwiseParkedEngine() throws Exception {
         Member a = member("a", null);
         time.advance(Duration.ofMinutes(2));
-        time.stepWall(Duration.ofHours(-1));
+        long ticks = a.pdt().dueTicks();
+        a.pdt().mapRef("late-created", STR, STR);
+        time.advance(Duration.ofMillis(10));
+        assertThat(a.pdt().dueTicks()).isGreaterThan(ticks);
+        assertThat(a.pdt().refs().nextDueMillis()).isGreaterThan(time.millis());
+        assertThat(a.node().loopStats().backstopFoundBy()).isEmpty();
+    }
+
+    @Test
+    void aRefusedRenewalHasARetryDeadlineWithoutAnOverdueSpin() throws Exception {
+        Member a = member("a", null);
+        a.pdt().mapRef("facts", STR, STR).swap(m -> m.assoc("a", "one"));
         time.advance(Duration.ofSeconds(1));
+        java.lang.reflect.Field states = ai.badmonkey.agentspaces.pdt.refs.Refs.class.getDeclaredField("states");
+        states.setAccessible(true);
+        Object state = ((java.util.Map<?, ?>) states.get(a.pdt().refs())).get("facts");
+        java.lang.reflect.Field own = state.getClass().getDeclaredField("own");
+        own.setAccessible(true);
+        Object entry = ((java.util.Map<?, ?>) own.get(state)).values().iterator().next();
+        java.lang.reflect.Field handle = entry.getClass().getDeclaredField("handle");
+        handle.setAccessible(true);
+        var real = (ai.badmonkey.agentspaces.api.space.EntryHandle) handle.get(entry);
+        java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
+        handle.set(entry, new ai.badmonkey.agentspaces.api.space.EntryHandle() {
+            public ai.badmonkey.agentspaces.api.entry.EntryId entryId() { return real.entryId(); }
+            public void cancel() { real.cancel(); }
+            public void renew(Duration duration) {
+                if (attempts.incrementAndGet() == 1) throw new IllegalStateException("injected temporary refusal");
+                real.renew(duration);
+            }
+        });
+        time.advance(Duration.ofMinutes(5).minusSeconds(1)); // first half-life
+        assertThat(attempts.get()).isEqualTo(1);
+        long ticks = a.pdt().dueTicks();
+        time.advance(Duration.ofMillis(999));
+        assertThat(attempts.get()).isEqualTo(1);
+        assertThat(a.pdt().dueTicks()).as("no hot loop while renewal is refused").isEqualTo(ticks);
+        time.advance(Duration.ofMillis(1));
+        assertThat(attempts.get()).isEqualTo(2);
+        assertThat(a.node().loopStats().backstopFoundBy()).isEmpty();
+    }
+
+    @Test
+    void collectionYieldsToUnpublishedSwapNodesAndResumesAfterSuccessAndFailure() throws Exception {
+        Member a = member("a", null, b -> b.collectEvery(Duration.ofMillis(10)).collectorVisits(1));
+        Ref<PMap<String, String>> ref = a.pdt().mapRef("facts", STR, STR);
+        time.advance(Duration.ofSeconds(1)); // initial clean cycle; the next change is immediately eligible
         long looks = a.pdt().collectLooks();
+        var ready = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var root = new java.util.concurrent.atomic.AtomicReference<String>();
+        var swap = new java.util.concurrent.FutureTask<>(() -> ref.swap(m -> {
+            PMap<String, String> next = m.assoc("a", "unpublished");
+            root.set(next.root());
+            ready.countDown();
+            try { release.await(); }
+            catch (InterruptedException e) { throw new IllegalStateException(e); }
+            return next;
+        }));
+        Thread thread = Thread.ofVirtual().start(swap);
+        assertThat(ready.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        try {
+            time.advance(Duration.ofMillis(100));
+            assertThat(a.pdt().store().complete(root.get())).as("unpublished construction is not garbage").isTrue();
+            assertThat(a.pdt().collectLooks()).as("blocked collection does not spin or consume its start interval").isEqualTo(looks);
+        } finally {
+            release.countDown();
+            thread.join();
+        }
+        swap.get();
+        time.advance(Duration.ofMillis(100));
+        assertThat(ref.deref().get("a")).contains("unpublished");
+        assertThat(a.pdt().collectLooks()).isGreaterThan(looks);
+        var abandoned = new java.util.concurrent.atomic.AtomicReference<String>();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> ref.swap(m -> {
+            abandoned.set(a.pdt().store().put(new byte[]{99}, ai.badmonkey.agentspaces.content.tree.Cids.RAW));
+            throw new IllegalStateException("injected failed mutation");
+        })).isInstanceOf(IllegalStateException.class);
+        time.advance(Duration.ofMillis(100));
+        assertThat(a.pdt().store().has(abandoned.get())).as("failed mutation releases collection too").isFalse();
+        assertThat(a.pdt().store().complete(root.get())).isTrue();
+        assertThat(a.node().loopStats().backstopFoundBy()).isEmpty();
+    }
+
+    @Test
+    void collectionSleepsWhenCleanAndRunsFromStoreChangesAfterAWallStep() throws Exception {
+        Member a = member("a", null);
+        time.advance(Duration.ofMinutes(2));
+        long looks = a.pdt().collectLooks();
+        time.stepWall(Duration.ofHours(-1));
         time.advance(Duration.ofMinutes(5));
-        long ran = a.pdt().collectLooks() - looks;
-        System.out.printf("[pdt-due] collection looks in 5 minutes after a wall step back of an hour: %d%n", ran);
-        assertThat(ran).as("every minute of the monotonic base").isBetween(4L, 6L);
+        assertThat(a.pdt().collectLooks()).as("no periodic empty collection").isEqualTo(looks);
+        String garbage = a.pdt().store().put(new byte[]{1, 2, 3}, ai.badmonkey.agentspaces.content.tree.Cids.RAW);
+        time.advance(Duration.ofMillis(10));
+        assertThat(a.pdt().store().has(garbage)).as("change wakes collection despite the wall step").isFalse();
+        assertThat(a.pdt().collectLooks()).isEqualTo(looks + 1);
+        assertThat(a.node().loopStats().backstopFoundBy()).isEmpty();
+    }
+
+    @Test
+    void collectionContinuesInBoundedBatchesWithoutQuarterSecondDelaysAndHonoursPins() throws Exception {
+        Member a = member("a", null, b -> b.collectorVisits(1));
+        List<String> nodes = new ArrayList<>();
+        for (int i = 0; i < 20; i++) nodes.add(a.pdt().store().put(new byte[]{(byte)i}, ai.badmonkey.agentspaces.content.tree.Cids.RAW));
+        a.pdt().store().pin(nodes.get(0));
+        // The eligibility interval still throttles starts; active work then yields after each visit.
+        time.advance(Duration.ofMinutes(1).plusMillis(100));
+        assertThat(a.pdt().store().backend().size()).isEqualTo(1);
+        assertThat(a.pdt().store().has(nodes.get(0))).isTrue();
+        a.pdt().store().unpin(nodes.get(0));
+        time.advance(Duration.ofMinutes(1).plusMillis(100));
+        assertThat(a.pdt().store().backend().size()).isZero();
+        assertThat(a.node().loopStats().backstopFoundBy()).isEmpty();
+    }
+
+    @Test
+    void pinAndRetentionChangesFlushMetadataDuringAnOtherwiseIdlePeriod(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        var backend = ai.badmonkey.agentspaces.pdt.store.PackNodeStore.open(dir);
+        NodeStore store = new NodeStore(backend, time);
+        Member a = member("a", null, b -> b.store(store));
+        closers.add(backend);
+        time.advance(Duration.ofMinutes(2));
+        String root = store.put(new byte[]{4, 5}, ai.badmonkey.agentspaces.content.tree.Cids.RAW);
+        store.pin(root);
+        a.pdt().retention().recordVersion("r", root, time.millis());
+        time.advance(Duration.ofMillis(10));
+        assertThat(new NodeStore(backend, time).pinCount(root)).isEqualTo(1);
+        assertThat(new ai.badmonkey.agentspaces.pdt.store.Retention(64, Duration.ofHours(1), time, backend).versions("r"))
+                .extracting(ai.badmonkey.agentspaces.pdt.store.Retention.Version::root).containsExactly(root);
+        store.unpin(root);
+        a.pdt().retention().forget("r");
+        time.advance(Duration.ofMillis(10));
+        assertThat(new NodeStore(backend, time).pinCount(root)).isZero();
+        assertThat(new ai.badmonkey.agentspaces.pdt.store.Retention(64, Duration.ofHours(1), time, backend).versions("r")).isEmpty();
+        assertThat(a.node().loopStats().backstopFoundBy()).isEmpty();
+    }
+
+    @Test
+    void retentionAgeAloneSchedulesCollectionWithoutAnotherWrite() throws Exception {
+        Member a = member("a", null, b -> b.retain(1, Duration.ofMinutes(2)));
+        String old = a.pdt().store().put(new byte[]{1}, ai.badmonkey.agentspaces.content.tree.Cids.RAW);
+        String recent = a.pdt().store().put(new byte[]{2}, ai.badmonkey.agentspaces.content.tree.Cids.RAW);
+        a.pdt().retention().recordVersion("r", old, time.millis());
+        a.pdt().retention().recordVersion("r", recent, time.millis());
+        time.advance(Duration.ofMinutes(1).plusMillis(10));
+        assertThat(a.pdt().store().has(old)).isTrue();
+        time.advance(Duration.ofMinutes(1));
+        assertThat(a.pdt().store().has(old)).isFalse();
+        assertThat(a.pdt().store().has(recent)).isTrue();
+        assertThat(a.node().loopStats().backstopFoundBy()).isEmpty();
     }
 }

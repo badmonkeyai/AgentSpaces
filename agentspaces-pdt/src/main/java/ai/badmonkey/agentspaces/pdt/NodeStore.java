@@ -95,6 +95,77 @@ public class NodeStore {
     /** Pins changed since the last {@link #flushMeta}. */
     private final java.util.concurrent.atomic.AtomicBoolean pinsDirty = new java.util.concurrent.atomic.AtomicBoolean();
 
+    private final java.util.concurrent.CopyOnWriteArrayList<Runnable> changes = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /** Signals node writes and pin changes after publication; listeners must only wake their owner. */
+    public AutoCloseable onChange(Runnable listener) {
+        changes.add(Objects.requireNonNull(listener));
+        return () -> changes.remove(listener);
+    }
+
+    private final AtomicLong changeGeneration = new AtomicLong();
+
+    /** Advances after writes and pin changes, including replacements with an unchanged node count. */
+    public long changeGeneration() { return changeGeneration.get(); }
+
+    /**
+     * Signals a mutation made directly through the backend (for example by a recording wrapper).
+     * Call after the mutation is visible; ordinary node and pin methods signal themselves.
+     */
+    public final void signalChange() {
+        changed();
+    }
+
+    protected final void changed() {
+        changeGeneration.incrementAndGet();
+        notifyChanges();
+    }
+
+    private void notifyChanges() {
+        for (Runnable listener : changes) {
+            try { listener.run(); }
+            catch (RuntimeException e) { System.getLogger(NodeStore.class.getName()).log(System.Logger.Level.WARNING, "store change listener failed", e); }
+        }
+    }
+
+    private final java.util.concurrent.locks.ReentrantReadWriteLock mutations = new java.util.concurrent.locks.ReentrantReadWriteLock();
+
+    /** Protects unpublished nodes during a compound ref mutation; close on the calling thread. */
+    public Mutation mutation() {
+        mutations.readLock().lock();
+        return new Mutation();
+    }
+
+    public final class Mutation implements AutoCloseable {
+        private boolean closed;
+
+        private Mutation() { }
+
+        @Override
+        public void close() {
+            if (!closed) {
+                closed = true;
+                mutations.readLock().unlock();
+                notifyChanges(); // a collector waiting on the mutation can resume, even after a failed swap
+            }
+        }
+    }
+
+    /** Runs a bounded collection batch only if no compound mutation is using unpublished nodes. */
+    public <T> Optional<T> tryCollecting(java.util.function.Supplier<T> batch) {
+        if (!mutations.writeLock().tryLock()) return Optional.empty();
+        try { return Optional.of(batch.get()); }
+        finally { mutations.writeLock().unlock(); }
+    }
+
+    /** Runs synchronous collection after current compound mutations finish. Never call from a mutation. */
+    public <T> T collecting(java.util.function.Supplier<T> cycle) {
+        if (mutations.getReadHoldCount() != 0) throw new IllegalStateException("cannot collect within a mutation");
+        mutations.writeLock().lock();
+        try { return cycle.get(); }
+        finally { mutations.writeLock().unlock(); }
+    }
+
     /**
      * A store over a backend.
      *
@@ -254,7 +325,7 @@ public class NodeStore {
      */
     public String put(byte[] bytes, int codec) {
         Stored stored = prepare(bytes, codec);
-        backend.put(stored.cid(), stored.bytes(), clock.millis());
+        if (backend.put(stored.cid(), stored.bytes(), clock.millis())) changed();
         return stored.cid();
     }
 
@@ -271,7 +342,7 @@ public class NodeStore {
         Objects.requireNonNull(bytes, "bytes");
         int codec = verify(cid, bytes);
         checkSize(cid, bytes, codec);
-        backend.put(cid, bytes, clock.millis());
+        if (backend.put(cid, bytes, clock.millis())) changed();
     }
 
     /**
@@ -298,6 +369,7 @@ public class NodeStore {
         int count = pins.merge(root, 1, Integer::sum);
         pinGeneration.incrementAndGet();
         pinsDirty.set(true);
+        changed();
         return count;
     }
 
@@ -317,6 +389,7 @@ public class NodeStore {
         });
         if (left[0] >= 0) {
             pinsDirty.set(true);
+            changed();
         }
         return left[0];
     }

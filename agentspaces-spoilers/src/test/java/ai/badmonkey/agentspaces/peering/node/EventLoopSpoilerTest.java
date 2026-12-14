@@ -43,6 +43,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -68,8 +69,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * EL-SP-01 (a silent member), EL-SP-06 (racing flushes, an enqueue during the timer's walk), EL-SP-07 ({@code close()}
  * during a burst), EL-SP-09 (a newcomer in an idle group), EL-SP-11 (a member at its token-bucket limit), EL-SP-14 (the
  * first write after a quiet stretch) and EL-SP-19 (a GRAFT, then a forwarded rumor, on a quiet node). Unlike
- * {@code EventLoopBaselineTest}, which drives one direct {@link PeerNode#tick()} per node per 250 ms (today's protocol
- * at the full tick rate), every node here sleeps between its participants' deadlines and wakes only as the loop wakes
+ * the remaining historical controls in {@code EventLoopBaselineTest}, which force direct runs per 250 ms, every node
+ * here sleeps between its participants' deadlines and wakes only as the loop wakes
  * it ({@link PeerNode#startTicking}); nobody calls {@code tick()}. Each scenario is PREVENTED or REPAIRED as the SRAD
  * states, the protocol outcomes are hard assertions, and each figure goes to the measurements store
  * ({@code harness=loop}). EL-SP-02 is {@code BlockRetrySpoilerTest} (it needs a space) and EL-SP-15
@@ -172,10 +173,46 @@ class EventLoopSpoilerTest {
     @ParameterizedTest
     @ValueSource(ints = {2, 10})
     void elSp01aSilentMemberLeavesEveryViewWithinTheMemberTtl(int size) throws Exception {
+        silentMemberBaseline(size, 0, -1);
+    }
+
+    /** Includes the quiet/rest boundary; advances release due work but never force a node run. */
+    @ParameterizedTest
+    @ValueSource(ints = {1, 1000, 4000, 8000, 12000, 14999, 15000, 15001, 16000, 20000, 29999, 30000, 30001})
+    void elSp01SilentMemberAcrossTheQuietCycle(int phaseMillis) throws Exception {
+        silentMemberBaseline(2, phaseMillis, -1);
+    }
+
+    /** The supported runtime setting, to measure latency versus quiet work without changing defaults. */
+    @ParameterizedTest
+    @CsvSource({"0,0", "0,1", "0,999", "2,0", "2,1", "2,2999", "2,3000", "2,3999",
+            "3,0", "3,1", "3,2999", "3,3000", "3,7999", "4,0"})
+    void elSp01QuietProbeCostAndDetection(int stretch, int phaseMillis) throws Exception {
+        silentMemberBaseline(2, phaseMillis, stretch);
+    }
+
+    private void silentMemberBaseline(int size, int phaseMillis, int stretch) throws Exception {
         for (int i = 0; i < size; i++) {
             member("m" + i, i == 0 ? null : "m0");
         }
-        formAndIdle(Duration.ofMinutes(2)); // the probe interval stretches as far as a quiet group may
+        if (stretch >= 0) {
+            runtimes.values().forEach(rt -> rt.membership().probeStretch(stretch));
+        }
+        formAndIdle(Duration.ofMinutes(2)); // same warm-up as the retired direct-run baseline
+        long pings0 = runtimes.values().stream().mapToLong(rt -> rt.membership().probeStats().directPings()).sum();
+        long runs0 = nodes.values().stream().mapToLong(n -> n.loopStats().runs()).sum();
+        time.advance(Duration.ofMinutes(1));
+        long quietPings = runtimes.values().stream().mapToLong(rt -> rt.membership().probeStats().directPings()).sum() - pings0;
+        long quietRuns = nodes.values().stream().mapToLong(n -> n.loopStats().runs()).sum() - runs0;
+        assertThat(runtimes.values()).as("responsive members survive quiet probing")
+                .allSatisfy(rt -> assertThat(rt.membership().allMembers()).hasSize(size - 1));
+        time.advance(Duration.ofMillis(phaseMillis));
+        int configuredStretch = runtimes.get("m0").membership().probeStretch();
+        long interval = runtimes.get("m0").membership().currentProbeIntervalMillis();
+        if (stretch < 0) {
+            assertThat(interval).as("the default quiet probe interval is capped at four times the 1 s base")
+                    .isLessThanOrEqualTo(4_000);
+        }
         long found0 = backstopFound(nodes);
         String silent = "m" + (size - 1);
         PeerId gone = id(silent);
@@ -185,15 +222,43 @@ class EventLoopSpoilerTest {
                 .build();
         ScriptRunner runner = ScriptRunner.attach(network, time, PERIOD, PeerNode.ChannelAuth.SIGNED, script);
         long start = time.millis();
-        long steps = 0;
-        while (anyHolds(silent, gone)) {
-            time.advance(TICK);
-            if (++steps % 4 == 0) {
-                runner.tick();
+        long startNanos = time.monoNanos();
+        AtomicLong firstPing = new AtomicLong(-1);
+        try (var trace = network.filter(null, silent, frame -> {
+            if (frame.header().map(h -> carried(h, "PING", null) > 0).orElse(false)) {
+                firstPing.compareAndSet(-1, time.millis() - start);
             }
-            assertThat(steps).as("removed within 200 s of virtual time").isLessThan(800);
+            return LinkFilter.Verdict.pass();
+        })) {
+            while (anyHolds(silent, gone)) {
+                // Observation only: VirtualTime executes every intervening deadline and waits for quiescence.
+                time.advance(Duration.ofMillis(20));
+                assertThat(time.millis() - start).as("removed within 200 s of virtual time").isLessThan(200_000);
+            }
         }
         long detected = time.millis() - start;
+        long lastMembershipRun = nodes.entrySet().stream().filter(e -> !e.getKey().equals(silent))
+                .flatMap(e -> e.getValue().loopTrace().stream())
+                .filter(e -> e.participant().contains("membership") && e.ranAtNanos() >= startNanos)
+                .mapToLong(NodeLoop.TraceEntry::ranAtNanos).max().orElse(startNanos);
+        long processed = (lastMembershipRun - startNanos) / 1_000_000;
+        if (size == 2) {
+            long timeout = GroupMembership.Config.defaults().pingTimeout().toMillis();
+            assertThat(firstPing.get()).as("the detector sent a real probe before declaring failure").isNotNegative();
+            assertThat(processed - firstPing.get()).as("normal deadline handles the response timeout; no watchdog wait")
+                    .isBetween(timeout, timeout + 1);
+            assertThat(detected - processed).as("only the observation quantum remains after the deadline")
+                    .isBetween(0L, 20L);
+            assertThat(firstPing.get()).as("the next probe stays within one quiet interval")
+                    .isLessThanOrEqualTo(interval);
+            assertThat(detected).as("one quiet interval, the response timeout, and observation only")
+                    .isLessThanOrEqualTo(interval + timeout + 20);
+        }
+        System.out.printf("EL-SP-01 event budget: members=%d phase=%dms stretch=%d interval=%dms firstPing=%dms processed=%dms observed=%dms quietPings/min=%d quietRuns/min=%d%n",
+                size, phaseMillis, configuredStretch, interval, firstPing.get(), processed,
+                detected, quietPings, quietRuns);
+        assertThat(nodes.values()).as("event baseline never forces direct runs")
+                .allSatisfy(n -> assertThat(n.loopStats().directRuns()).isZero());
         int returns = 0;
         for (int i = 0; i < 60; i++) { // a minute more: it must not come back while silent
             time.advance(PERIOD);
@@ -202,7 +267,8 @@ class EventLoopSpoilerTest {
         }
         runner.finish();
         Measure.record("core.detect.silent-member", Unit.MS, Direction.LOWER, detected,
-                rec("members", size, "harness", "loop"));
+                rec("members", size, "harness", "loop", "baseline", "quiet-v2", "quiet-phase-ms", phaseMillis,
+                        "probe-stretch", configuredStretch));
         System.out.printf("EL-SP-01 on the loop: %d members, the silent member gone from every view after %d ms%n",
                 size, detected);
         long ttl = GroupMembership.Config.defaults().memberTtl().toMillis();

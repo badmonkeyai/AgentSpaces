@@ -208,6 +208,26 @@ class PeerClusterTest {
         assertThat(seen).hasSize(3);
     }
 
+    /** srad/durable-spaces.md DS-07, DS-08: a keeper's hint reaches the members that admit it, and goes again. */
+    @Test
+    void aKeeperIsKnownByItsHintAndStopsBeingOneWhenItDropsIt() throws Exception {
+        PeerNode member = newNode("member-k", 34);
+        PeerNode keeper = newNode("keeper-k", 35);
+        PeerNode plain = newNode("plain-k", 36);
+        keeper.resourceHint(PeerNode.KEEPER_HINT, "1");
+        member.joinGroup(groupAd, GroupMembership.Config.defaults(), List.of());
+        keeper.joinGroup(groupAd, GroupMembership.Config.defaults(), seed("member-k"));
+        plain.joinGroup(groupAd, GroupMembership.Config.defaults(), seed("member-k"));
+        tickAll(4);
+
+        assertThat(member.isKeeper(keeper.peerId())).as("the keeper says so").isTrue();
+        assertThat(member.isKeeper(plain.peerId())).as("a member without the hint is no keeper").isFalse();
+
+        keeper.resourceHint(PeerNode.KEEPER_HINT, null);
+        tickAll(4);
+        assertThat(member.isKeeper(keeper.peerId())).as("a dropped hint ends it").isFalse();
+    }
+
     /**
      * FA2 §C.3.3 (enterprise platform audit of 2026-11-07): a listener registered on a built node can be taken off
      * again, so an agent that stops deregisters its hint listener and a later refresh reaches nobody; taking off a

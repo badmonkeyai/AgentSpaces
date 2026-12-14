@@ -54,10 +54,13 @@ class RefsQuietTickTest {
         long ticks = LEASE.multipliedBy(4).toMillis() / RefFleet.PERIOD_MILLIS;
         fleet.runFor(LEASE.multipliedBy(4), () -> false); // four head leases with nothing written
 
-        assertThat(w.pdt().refs().quietTicks() - quietW).as("the writer's quiet ticks of %d", ticks)
-                .isGreaterThan(ticks * 8 / 10);
-        assertThat(r.pdt().refs().quietTicks() - quietR).as("the reader's quiet ticks of %d", ticks)
-                .isGreaterThan(ticks * 8 / 10);
+        if (fleet.eventLoop) {
+            assertThat(w.pdt().refs().quietTicks() - quietW).as("no periodic writer scans").isLessThan(ticks / 2);
+            assertThat(r.pdt().refs().quietTicks() - quietR).as("no periodic reader scans").isLessThan(ticks / 2);
+        } else {
+            assertThat(w.pdt().refs().quietTicks() - quietW).isGreaterThan(ticks * 8 / 10);
+            assertThat(r.pdt().refs().quietTicks() - quietR).isGreaterThan(ticks * 8 / 10);
+        }
         // the renewals at half-life still ran: the head outlived four leases on both peers
         assertThat(onW.heads().roots()).containsExactly(first);
         assertThat(onR.heads().roots()).containsExactly(first);

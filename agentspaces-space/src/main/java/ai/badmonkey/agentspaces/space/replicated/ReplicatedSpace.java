@@ -656,6 +656,12 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
     /** At most this many targeted rounds per entry. */
     static final int DISPLACED_PULL_MAX = 6;
 
+    /**
+     * The denied events a subscription keeps owed at most (D29h; 2026-12-12): entries whose arrival its agent could
+     * not read, raised once a book or grant lets it. Past it the eldest is forgotten; a read still finds the entry.
+     */
+    static final int DENIED_MAX = 1024;
+
     /** The displaced holders of one entry this peer's claim won, and the targeted rounds so far. */
     private static final class DisplacedPull {
         final java.util.Set<PeerId> holders = new java.util.LinkedHashSet<>();
@@ -2049,6 +2055,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
                 evidenceMoved = false;
                 reconsiderRefused();
                 servingMoved();
+                refireDenied();
             }
             synchronized (lock) {
                 sweepDue.accumulateAndGet(nextDueLocked(), Math::min);
@@ -3192,6 +3199,92 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
     }
 
     /**
+     * The entries of {@code template} a live claim holds now, each with its claim: the entries {@link #readAllEntries}
+     * leaves out because someone has taken them. Read-only, for consoles and personal workspaces that show who works
+     * on what; the read rules of {@link #readAllEntries} apply (readability, decoding, attestation). A claim that has
+     * expired is not listed: its entry is available again, and {@link #readAllEntries} returns it.
+     *
+     * @param template the entries to list
+     * @param limit    the most to return
+     * @param <T>      the entry type
+     * @return each claimed entry with its claim, in the replica's order
+     */
+    public <T> List<ClaimedEntry<T>> claimedEntries(Template<T> template, int limit) {
+        Objects.requireNonNull(template, "template");
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be positive: " + limit);
+        }
+        java.util.function.Predicate<EntryRecord> readable = readable(issuer, "read");
+        registerSchema(template.type());
+        long now = nowMillis();
+        List<EntryRecord> candidates = new ArrayList<>();
+        Map<EntryId, TakeClaim> claimed = new HashMap<>();
+        Set<EntryId> attested = new HashSet<>();
+        synchronized (lock) {
+            for (EntryRecord record : liveRecords(candidateType(template))) {
+                TakeClaim claim = claimOf(record.entryId());
+                if (claim != null && !claim.expired(now)) {
+                    candidates.add(record);
+                    claimed.put(record.entryId(), claim);
+                    if (issuerCertificates.containsKey(record.entryId())) {
+                        attested.add(record.entryId());
+                    }
+                }
+            }
+        }
+        List<ClaimedEntry<T>> results = new ArrayList<>();
+        for (EntryRecord record : candidates) {
+            if (readable != null && !readable.test(record)) {
+                continue;
+            }
+            decodeIfMatches(template, record).ifPresent(value -> results.add(new ClaimedEntry<>(
+                    EntryView.of(record, value, attested.contains(record.entryId())
+                            ? Attestation.AGENT_ATTESTED : Attestation.PEER_ASSERTED),
+                    claimed.get(record.entryId()))));
+            if (results.size() == limit) {
+                break;
+            }
+        }
+        return results;
+    }
+
+    /**
+     * This replica's whole state, as the delta an empty replica of the space would need: every present entry with
+     * its writer's signed state, every live claim, and every tombstone the replica still keeps. For a member that
+     * keeps its spaces across restarts (a personal workspace, a resident): it saves this, and passes it to
+     * {@link #importState} when it starts again. The bytes are what anti-entropy ships, so they carry no secret a
+     * member would not already send its peers.
+     *
+     * @return the state; empty when the replica holds nothing
+     */
+    public byte[] exportState() {
+        return deltaFor(new byte[0]);
+    }
+
+    /**
+     * Merges a state {@link #exportState} wrote, as a delta from another member would be merged: every writer's
+     * signature and every claim is verified, so a changed or forged entry is refused and the others are kept; an
+     * entry whose lease ended while the state was saved is not available, and is swept as usual.
+     *
+     * @param state the bytes {@link #exportState} answered
+     * @return whether anything in it changed this replica
+     */
+    public boolean importState(byte[] state) {
+        Objects.requireNonNull(state, "state");
+        return state.length > 0 && applySyncDelta(state);
+    }
+
+    /**
+     * An entry a live claim holds, and that claim: its holder and when it expires.
+     *
+     * @param entry the claimed entry
+     * @param claim the claim on it
+     * @param <T>   the entry type
+     */
+    public record ClaimedEntry<T>(Entry<T> entry, TakeClaim claim) {
+    }
+
+    /**
      * Installs a claim the ordered log committed, <em>with the holder's own
      * attestation</em> (spec §7.4 ORDERED, QA4 A4-5). The coordinator verified
      * {@code signature} over {@code claim} under {@code holderKey} before the
@@ -3425,11 +3518,14 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             List<Candidate<T>> candidates = new ArrayList<>();
             boolean judged = admission.judgesEntries();
             for (EntryRecord record : liveRecords(candidateType(template))) {
-                if (judged && !admission.admitsEntry(holder, SpaceAdmission.Scope.TAKE, factsOf(record), now)) {
-                    continue; // srad/authorization.md AZ-E-01: an entry this agent may not take is no candidate
-                }
                 Optional<T> value = decodeIfMatches(template, record);
                 if (value.isEmpty()) {
+                    continue;
+                }
+                // srad/authorization.md AZ-E-01: an entry this agent may not take is no candidate. Judged after the
+                // template matched, so only an entry the take asked for can count as a refusal (a warranted feed
+                // taking one shared file logged a refusal for every other member's file, the FIT of 2026-12-12)
+                if (judged && !admission.admitsEntry(holder, SpaceAdmission.Scope.TAKE, factsOf(record), now)) {
                     continue;
                 }
                 double bid = 0.0;
@@ -8191,8 +8287,14 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         boolean judged = admission.judgesEntries();
         for (Sub sub : subscriptions) {
             if (!sub.closed && sub.template.matchesTags(record.tags()) && sub.template.matchesType(record.type())
-                    && sub.template.matchesWriter(record.issuer()) && sub.template.matches(value)
-                    && (!judged || readsEvent(sub.agent, record))) {
+                    && sub.template.matchesWriter(record.issuer()) && sub.template.matches(value)) {
+                if (judged) {
+                    if (!readsEvent(sub.agent, record)) {
+                        sub.denied(kind, entryId); // heard once its agent may read it, if it is still live then
+                        continue;
+                    }
+                    sub.heard(entryId);
+                }
                 if (details == null) {
                     boolean attested;
                     synchronized (lock) {
@@ -8217,6 +8319,77 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
                 }
             }
         }
+    }
+
+    /**
+     * The events a subscription was denied, heard now that its agent may read their entries (D29h; 2026-12-12). The
+     * standing moved (a book arrived, a grant landed): each entry whose event a subscription was denied, and which is
+     * still available here (live and unclaimed, as {@code readAll} sees it) and readable by its agent now, raises its
+     * event to that subscription alone, once. An entry its agent still may not read stays owed; one that left
+     * meanwhile is forgotten, as no reader here saw it live. A revoke makes nothing newly readable, so it raises
+     * nothing. Before, the event was skipped for good, and an agent that subscribed before its role book counted
+     * heard the console's configuration only from its own periodic read (the full FIT of 2026-12-12).
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private void refireDenied() {
+        long local = localMillis();
+        for (Sub sub : subscriptions) {
+            if (sub.closed || sub.expiryMillis <= local) {
+                continue;
+            }
+            Map<EntryId, SpaceEvent.Kind> owed = sub.owed();
+            if (owed.isEmpty()) {
+                continue;
+            }
+            Map<EntryId, EntryRecord> available = new HashMap<>();
+            Set<EntryId> attested = new HashSet<>();
+            synchronized (lock) {
+                long now = nowMillis();
+                for (EntryId entryId : owed.keySet()) {
+                    EntryState state = crdt.state(entryId).orElse(null);
+                    TakeClaim claim = state == null ? null : claimOf(entryId);
+                    if (state != null && state.present() && state.lease().value().expiresAtMillis() > now
+                            && (claim == null || claim.expired(now))) {
+                        available.put(entryId, state.record().withLease(state.lease().value()));
+                        if (issuerCertificates.containsKey(entryId)) {
+                            attested.add(entryId);
+                        }
+                    }
+                }
+            }
+            for (Map.Entry<EntryId, SpaceEvent.Kind> e : owed.entrySet()) {
+                EntryId entryId = e.getKey();
+                EntryRecord record = available.get(entryId);
+                if (record == null) {
+                    sub.heard(entryId); // taken, completed, withdrawn or lapsed meanwhile: nothing to hear
+                    continue;
+                }
+                if (!readsEvent(sub.agent, record)) {
+                    continue; // still not readable by this agent
+                }
+                Optional<?> value = decodeIfMatches((Template) sub.template, record);
+                if (value.isEmpty() || !sub.heard(entryId)) {
+                    continue; // its payload is still on its way (its arrival fires), or another event raised it
+                }
+                EntryView<Object> details = EntryView.of(record, value.get(), attested.contains(entryId)
+                        ? Attestation.AGENT_ATTESTED : Attestation.PEER_ASSERTED);
+                SpaceEvent event = new SpaceEvent(e.getValue(), entryId, value.get(), record.issuer(),
+                        record.issuer(), details);
+                refired.incrementAndGet();
+                try {
+                    sub.listener.onEvent(event);
+                } catch (RuntimeException failure) {
+                    listenerFailed(sub, e.getValue(), entryId, failure);
+                }
+            }
+        }
+    }
+
+    private final java.util.concurrent.atomic.AtomicLong refired = new java.util.concurrent.atomic.AtomicLong();
+
+    /** Events raised late to subscriptions whose agents may now read entries they were denied (D29h), for tests. */
+    public long deniedEventsRefired() {
+        return refired.get();
     }
 
     /** D29h: whether a subscription's agent may read the entry an event is about. */
@@ -8581,6 +8754,40 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         private volatile boolean closed;
         /** Whether a throw of this listener was logged; later ones are only counted. */
         private final AtomicBoolean failureLogged = new AtomicBoolean();
+        /**
+         * The entries whose arrival this subscription's agent was denied (D29h), with the kind each would have
+         * raised, eldest first; guarded by itself. Past {@link #DENIED_MAX} the eldest is forgotten, and a read still
+         * finds it.
+         */
+        private final java.util.LinkedHashMap<EntryId, SpaceEvent.Kind> denied = new java.util.LinkedHashMap<>();
+
+        /** Notes an event its agent may not read: an arrival is owed later, a departure clears what was owed. */
+        void denied(SpaceEvent.Kind kind, EntryId entryId) {
+            synchronized (denied) {
+                if (kind == SpaceEvent.Kind.WRITTEN || kind == SpaceEvent.Kind.REAPPEARED) {
+                    denied.putIfAbsent(entryId, kind);
+                    if (denied.size() > DENIED_MAX) {
+                        denied.remove(denied.keySet().iterator().next());
+                    }
+                } else {
+                    denied.remove(entryId);
+                }
+            }
+        }
+
+        /** Notes an entry's event heard; true when it was owed, so only one caller raises it. */
+        boolean heard(EntryId entryId) {
+            synchronized (denied) {
+                return !denied.isEmpty() && denied.remove(entryId) != null;
+            }
+        }
+
+        /** The events owed now, a copy. */
+        Map<EntryId, SpaceEvent.Kind> owed() {
+            synchronized (denied) {
+                return denied.isEmpty() ? Map.of() : new java.util.LinkedHashMap<>(denied);
+            }
+        }
 
         private Sub(AgentId agent, Template<?> template, SpaceListener<?> listener, long expiryMillis) {
             this.agent = agent;

@@ -104,6 +104,7 @@ class PythonConnectorClientTest {
                 access.put("mode", "read-only,invoke");
                 access.put("invoke", AssetInvocations.CAPABILITY);
                 access.put(AssetInvocations.INVOKE_OPS, "reserve");
+                access.put(DataQueryEntries.RESULTS, DataQueryEntries.ITEMS);
                 return new AssetCard(card.id(), card.issuer(), card.group(), card.issued(), card.ttl(), card.asset(),
                         card.uri(), card.description(), card.shape(), card.freshness(), card.costHints(),
                         Map.copyOf(access));
@@ -114,6 +115,14 @@ class PythonConnectorClientTest {
         public QueryResult query(String asset, Map<String, String> parameters) {
             return table.query(asset, parameters);
         }
+
+        /** srad/a2ui-remix.md RMX-Q-INT-05: typed items for an asker that accepts them. */
+        @Override
+        public ItemsResult queryItems(String asset, Map<String, String> parameters) {
+            return typed.queryItems(asset, parameters);
+        }
+
+        final TypedOrders typed = new TypedOrders(true);
 
         @Override
         public InvokeResult invoke(String asset, String operation, Map<String, String> params, String invocationId) {
@@ -197,6 +206,11 @@ class PythonConnectorClientTest {
         connector = new ConnectorRuntime(data, discovery, identity, "java-connector", provider, groupId,
                 Clock.systemUTC(), Duration.ofMinutes(1));
         connector.start();
+        // the data card of the orders schema, so the Python agent checks the typed result's reference against it
+        DataCards.Bundle bundle = DataCards.bundle(TypedOrders.IRI, TypedOrders.VERSION, TypedOrders.SCHEMA, Map.of());
+        discovery.publish(new ai.badmonkey.agentspaces.identity.AdvertisementSigner().sign(DataCards.card(groupId,
+                identity.peerId(), Instant.now(), Duration.ofHours(1), "Order", "An order", TypedOrders.REF, "",
+                bundle.toBytes().length, List.of(), List.of("id"), Map.of()), identity));
         node.startTicking(Duration.ofMillis(250));
 
         worker = new ProcessBuilder(PYTHON, WORKER.toString(), "127.0.0.1", String.valueOf(port), FOUNDING, "90")
@@ -222,10 +236,17 @@ class PythonConnectorClientTest {
         // The query was answered by the Java runtime and the identical one served from the space.
         assertThat(report).contains("\"rows\":[\"1\",\"3\"]").contains("\"servedBy\":\"java-connector\"")
                 .contains("\"fromCache\":false").contains("\"cached\":true")
-                .contains("\"cacheHits\":1").contains("\"queriesSent\":1");
+                .contains("\"cacheHits\":1").contains("\"queriesSent\":2"); // the text query, then the typed one
         assertThat(field(report, "connector")).isEqualTo(identity.peerId().value());
         assertThat(provider.table.executions()).as("one execution for two fetches").isEqualTo(1);
-        assertThat(connector.executed()).isEqualTo(1);
+
+        // srad/a2ui-remix.md RMX-Q-INT-05: the typed query through the card, read by the Python client with the
+        // values keeping their types, its schema reference equal to the data card the agent found in the ads
+        assertThat(report).contains("\"typedKeys\":[\"1\",\"3\"]").contains("\"typedRows\":0")
+                .contains("\"qty\":[2,5]").contains("\"amount\":[\"120.00\",\"45.50\"]")
+                .contains("\"schemaMatchesCard\":true").contains("\"total\":2");
+        assertThat(connector.typedAnswers()).isEqualTo(1);
+        assertThat(connector.executed()).as("the text query and the typed one").isEqualTo(2);
         assertThat(data.readAll(Template.of(DataQuery.class), 16)).as("the query was taken and completed").isEmpty();
 
         // One invocation, then a forced retry under the same id: the target ran once, one result per id.

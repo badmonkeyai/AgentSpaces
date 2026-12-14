@@ -120,10 +120,16 @@ public final class NodeCollector {
     private Set<String> lastCycleRoots;
     /** How many nodes the store held when the last cycle completed. */
     private int heldAfterLastCycle = -1;
+    private long cycleGeneration;
+    private long collectedGeneration = -1;
     /** Checks that found no cycle due since the last cycle began. */
     private int skippedSinceCycle;
     /** Cycles {@link #due()} found nothing for. */
     private long cyclesSkipped;
+    private volatile boolean waitingForMutation;
+
+    /** The batch yielded to an unpublished ref mutation; its close signals the owner to resume. */
+    public boolean waitingForMutation() { return waitingForMutation; }
 
     /** After this many skipped checks a cycle runs anyway: a backstop for a change the cheap check cannot see. */
     public static final int FORCE_CYCLE_AFTER_SKIPS = 30;
@@ -200,6 +206,13 @@ public final class NodeCollector {
         return false;
     }
 
+    /** Event-loop eligibility, without the legacy forced periodic cycle. Backstop runs may use this too. */
+    public synchronized boolean changesDue() {
+        return phase != Phase.IDLE || lastCycleRoots == null || store.changeGeneration() != collectedGeneration
+                || store.backend().size() != heldAfterLastCycle
+                || !roots().containsAll(lastCycleRoots);
+    }
+
     /** Cycles {@link #due()} found nothing for since this collector was made. */
     public synchronized long cyclesSkipped() {
         return cyclesSkipped;
@@ -211,6 +224,12 @@ public final class NodeCollector {
      * @return what the tick did
      */
     public synchronized Tick tick() {
+        java.util.Optional<Tick> result = store.tryCollecting(this::step);
+        waitingForMutation = result.isEmpty();
+        return result.orElseGet(() -> new Tick(phase, 0, 0, 0, 0, false));
+    }
+
+    private Tick step() {
         int budget = visitsPerTick;
         int visited = 0;
         int removed = 0;
@@ -245,6 +264,7 @@ public final class NodeCollector {
                     phase = Phase.IDLE;
                     lastCycleRoots = cycleRoots;
                     heldAfterLastCycle = store.backend().size();
+                    collectedGeneration = cycleGeneration;
                     frontier.clear();
                     depths.clear();
                     return new Tick(phase, visited, removed, freed, undecodable, true);
@@ -272,6 +292,10 @@ public final class NodeCollector {
      * @return what the cycle did
      */
     public Cycle collect() {
+        return store.collecting(this::collectNow);
+    }
+
+    private Cycle collectNow() {
         if (phase != Phase.IDLE) {
             while (!tick().cycleComplete()) {
                 // finish the cycle in progress first
@@ -285,6 +309,7 @@ public final class NodeCollector {
     }
 
     private void begin() {
+        cycleGeneration = store.changeGeneration();
         marked = new HashSet<>();
         frontier.clear();
         depths.clear();

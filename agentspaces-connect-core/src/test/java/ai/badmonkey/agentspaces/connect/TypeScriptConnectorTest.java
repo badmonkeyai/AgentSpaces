@@ -167,8 +167,10 @@ class TypeScriptConnectorTest {
                 .settleWindow(Duration.ofMillis(150)).build();
         node.startTicking(Duration.ofMillis(250));
 
-        worker = new ProcessBuilder("node", WORKER.toString(), "127.0.0.1", String.valueOf(port), FOUNDING, "150")
-                .directory(NODE_DIR.toFile()).redirectErrorStream(true).start();
+        ProcessBuilder launch = new ProcessBuilder("node", WORKER.toString(), "127.0.0.1", String.valueOf(port), FOUNDING, "150")
+                .directory(NODE_DIR.toFile()).redirectErrorStream(true);
+        launch.environment().put("ORDER_SCHEMA_DIGEST", TypedOrders.REF.digest());
+        worker = launch.start();
         Output output = new Output(worker);
         String up = output.await(line -> line.contains("\"event\":\"up\""), Duration.ofSeconds(60));
         assertThat(up).contains("\"assets\":[\"orders\"]");
@@ -194,6 +196,22 @@ class TypeScriptConnectorTest {
         assertThat(fetched.get().result().servedBy()).isEqualTo("ts-connector");
         assertThat(fetched.get().result().error()).isNull();
         assertThat(fetched.get().result().rows()).extracting(row -> row.get("id")).containsExactly("1", "3");
+        assertThat(fetched.get().result().typed()).as("a plain fetch reads text rows").isFalse();
+
+        // srad/a2ui-remix.md RMX-Q-INT-05: the card lists typed items, so the Java asker reads them from the
+        // TypeScript runtime, values keeping their types, under the schema reference the card's data card names
+        assertThat(DataQueryClient.answersItems(card.get())).isTrue();
+        Optional<DataQueryClient.Fetched> typed = client.items(card.get(), Map.of("region", "eu"), Duration.ofSeconds(30));
+        assertThat(typed).as("the typed query was answered\n" + String.join("\n", output.lines)).isPresent();
+        assertThat(typed.get().result().typed()).isTrue();
+        assertThat(typed.get().result().rows()).isEmpty();
+        assertThat(typed.get().result().schema()).isEqualTo(TypedOrders.REF);
+        assertThat(typed.get().items()).extracting(DataQueryEntries.Item::key).containsExactly("1", "3");
+        assertThat(typed.get().items().get(0).value()).containsEntry("qty", 2L).containsEntry("amount", "120.00");
+        assertThat(typed.get().as(TypedOrders.Order.class)).extracting(TypedOrders.Order::placed)
+                .containsExactly(java.time.LocalDate.parse("2026-12-01"), java.time.LocalDate.parse("2026-12-03"));
+        assertThat(typed.get().result().page().total()).isEqualTo(2L);
+        assertThat(typed.get().result().asOf()).isEqualTo(Instant.parse("2026-12-14T00:00:00Z"));
 
         // One invocation, then a forced retry under the same id: the target ran once, one result per id.
         AssetInvocationResult result = AssetInvocations.invoke(data, card.get(), "reserve",

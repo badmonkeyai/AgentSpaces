@@ -260,6 +260,13 @@ reserve.
 mvn -q -pl examples/example-18-agentic-workflow test
 ```
 
+The tests record two reserve timings separately. `workflow.reserve.convergence` starts at the final required priced
+input observed at peer-c and ends at the first estimate within 2%, monitored every 200 ms while the flow runs.
+`workflow.estimate.residual` is only the remaining wait when the assertions reach stage 8. The origin is peer-c's
+local observation, not the original writer's publication or full workflow completion. Sampling has a nominal 200 ms
+resolution, with additional delay possible from host scheduling. Leased and ordered joins remain separate. The old `workflow.settle.estimate` history is retained, but
+new runs do not compare that checkpoint wait with input-to-estimate latency.
+
 ## Next steps
 
 - **Put a model in a stage.** The adjusters are deterministic here. A stage

@@ -133,6 +133,8 @@ public final class Pdt implements AutoCloseable {
     private final Refs.Config refsConfig;
     private final Duration collectEvery;
     private final int collectorVisits;
+    private final AutoCloseable storeChanges;
+    private final AutoCloseable retentionChanges;
     private volatile PdtSwarm swarm;
     private volatile PdtPayloads payloads;
     private volatile Refs refs;
@@ -186,6 +188,8 @@ public final class Pdt implements AutoCloseable {
         // over a pack store the retained versions persist beside the pins (PDT 2 phase 1, P2-V-03)
         this.retention = new Retention(b.retainVersions, b.retainAge, clock,
                 store.backend() instanceof MetaStore meta ? meta : null);
+        this.storeChanges = store.onChange(this::wake);
+        this.retentionChanges = retention.onChange(this::wake);
         this.loadTimeout = b.loadTimeout;
         this.refsConfig = new Refs.Config(b.loadTimeout, b.inlineDelta, FOLLOW_FULL.equals(b.follow), b.sealing,
                 b.headLease, b.takeLease, b.takeTimeout, b.takeRetries, b.modes, b.follows, b.cancelGrace);
@@ -465,12 +469,7 @@ public final class Pdt implements AutoCloseable {
         }
         PdtSwarm attached = PdtSwarm.attach(content, store, loadTimeout);
         Refs engine = new Refs(refSpace, attached, retention, clock, refsConfig, push);
-        engine.onLocalChange(() -> { // the engine's own changes wake its participant, as the ref space's do
-            ai.badmonkey.agentspaces.api.spi.DueWork.Registration joined = loopRegistration;
-            if (joined != null) {
-                joined.wake();
-            }
-        });
+        engine.onLocalChange(this::wake);
         this.collector = new NodeCollector(store, engine::liveRoots, retention, collectorVisits);
         this.refs = engine;
         this.swarm = attached;
@@ -495,6 +494,11 @@ public final class Pdt implements AutoCloseable {
         if (joined != null) {
             joined.wake(); // a facade that joined its loop before it started read NEVER there (EL-L-03)
         }
+    }
+
+    private void wake() {
+        var joined = loopRegistration;
+        if (!closed && joined != null) joined.wake();
     }
 
     /** The loop participant, once {@link #joinLoop} ran; null before. */
@@ -526,14 +530,16 @@ public final class Pdt implements AutoCloseable {
         }
     }
 
-    /** The collector's step while a cycle is in progress: today's cadence (the visits budget stays per step). */
+    /** Legacy collection cadence; the event path uses bounded ready continuations. */
+    @Deprecated(since = "0.8.0")
     static final long COLLECTOR_STEP_MILLIS = 250;
 
     /**
      * Joins a group's loop as one participant (srad/agentspaces-event-loop.md EL-T-08, EL-T-09), in place of
      * {@code runtime.onTick(pdt::tick)}: the ref engine runs only when its next due passed ({@link Refs#nextDueMillis})
      * or the ref space changed, which wakes the participant; the pins and retained versions are flushed when dirty; the
-     * collector steps every 250 ms while a cycle runs and otherwise at {@code collectEvery}. A direct run
+     * collector yields after each bounded batch and sleeps when clean; {@code collectEvery} limits cycle starts.
+     * Retention aging has an explicit deadline. A direct run
      * ({@code tick()}) is today's {@link #tick()}.
      *
      * @param runtime the group the ref space lives in
@@ -582,28 +588,34 @@ public final class Pdt implements AutoCloseable {
             dueTicks.incrementAndGet();
         }
         long refsDue = refs.nextDueMillis();
-        // a deadline the tick just served that is still past (a write the space deferred) waits one step, never spins
-        next = Math.min(next, refsDue <= now ? now + Refs.IN_FLIGHT_STEP_MILLIS : refsDue);
+        // Ready work may continue; actual failed renewals and fetches carry their own retry deadlines.
+        next = Math.min(next, refsDue);
         flushMeta();
         if (!collectEvery.isZero()) {
             long mono = local.monoMillis();
             NodeCollector c = collector;
-            NodeCollector.Tick result = null;
-            if (c.phase() != NodeCollector.Phase.IDLE) {
-                result = c.tick();
-            } else if (mono - lastCollectMillis >= collectEvery.toMillis()) {
-                lastCollectMillis = mono;
-                collectLooks.incrementAndGet();
-                if (c.due()) { // idle-loop O3: no cycle when nothing could have become garbage
-                    result = c.tick();
+            // One bounded batch per run; returning now requests a fair continuation, not a poll.
+            boolean active = c.phase() != NodeCollector.Phase.IDLE;
+            boolean eligible = active || c.changesDue(); // also inspected by the existing recovery sweep
+            long collectAt = lastCollectMillis + collectEvery.toMillis();
+            if (active || (eligible && mono >= collectAt)) {
+                NodeCollector.Tick result = c.tick();
+                if (!active && !c.waitingForMutation()) {
+                    lastCollectMillis = mono;
+                    collectLooks.incrementAndGet();
                 }
+                if (result.cycleComplete() && result.removed() > 0) refs.forgetHeld();
             }
-            if (result != null && result.cycleComplete() && result.removed() > 0) {
-                refs.forgetHeld();
+            if (c.waitingForMutation()) {
+                // Closing the mutation wakes us; do not spin on an eligible but blocked cycle.
+            } else if (c.phase() != NodeCollector.Phase.IDLE) {
+                next = Math.min(next, now);
+            } else {
+                if (c.changesDue()) {
+                    next = Math.min(next, now + Math.max(0, lastCollectMillis + collectEvery.toMillis() - mono));
+                }
+                next = Math.min(next, retention.nextExpiryMillis());
             }
-            // the local deadline, stated on the wall clock the registration converts from (onDueWall)
-            next = Math.min(next, c.phase() != NodeCollector.Phase.IDLE ? now + COLLECTOR_STEP_MILLIS
-                    : now + Math.max(0, lastCollectMillis + collectEvery.toMillis() - mono));
         }
         return next;
     }
@@ -632,6 +644,8 @@ public final class Pdt implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
+        try { storeChanges.close(); retentionChanges.close(); }
+        catch (Exception e) { throw new IllegalStateException("cannot remove PDT change listeners", e); }
         Refs engine = refs;
         if (engine != null) {
             engine.close();

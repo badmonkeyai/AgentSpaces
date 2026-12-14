@@ -36,8 +36,6 @@ import ai.badmonkey.agentspaces.spoilers.Script;
 import ai.badmonkey.agentspaces.spoilers.ScriptRunner;
 import ai.badmonkey.agentspaces.spoilers.Trigger;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -46,13 +44,10 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Phase 0 of srad/agentspaces-event-loop.md on today's tick loop, on virtual time: the detection, newcomer and Raft
- * baselines the later phases compare against (EL-M-03, EL-M-04; the scenarios EL-SP-01, EL-SP-09 and EL-SP-10). Every
- * node is driven as the scheduled ticker drives it at the starter's 250 ms, one {@link PeerNode#tick()} per node per
- * step and the fleet clock moved 250 ms; a direct tick never takes the idle divider's rest (PN:4053-4080), so these
- * figures are today's protocol at the full tick rate, and {@code IdleCostIT} records the same series over TCP with the
- * real ticker and its divider. Each figure is recorded in the measurements store; the protocol bounds stay hard
- * assertions (class (c)).
+ * Historical phase-0 newcomer and Raft controls, with forced participant runs every 250 ms in addition to the
+ * fleet's scheduled event loops. This retains the original driver for those comparisons, not a production ticker.
+ * Silent-member detection is measured only by EventLoopSpoilerTest's event baseline (harness=loop); its old
+ * harness=virtual records remain historical. Protocol safety bounds remain hard assertions.
  */
 class EventLoopBaselineTest {
 
@@ -87,54 +82,8 @@ class EventLoopBaselineTest {
         return fleet;
     }
 
-    /** EL-SP-01 on today's loop: a member stops answering anything; the time until no other view holds it. */
-    @ParameterizedTest
-    @ValueSource(ints = {2, 10})
-    void aSilentMemberLeavesEveryViewWithinTheMemberTtl(int size) throws Exception {
-        RobustnessFleet fleet = idleFleet("ElSilent" + size, size);
-        try {
-            String silent = "m" + (size - 1);
-            PeerId gone = fleet.id(silent);
-            Script script = Script.of(silent).seed(2101)
-                    .rule("silent-out").when(Trigger.frame().from(silent)).act(Action.drop()).always()
-                    .rule("silent-in").when(Trigger.frame().to(silent)).act(Action.drop()).always()
-                    .build();
-            ScriptRunner runner = ScriptRunner.attach(fleet.network, fleet.clock, PERIOD, PeerNode.ChannelAuth.SIGNED,
-                    script);
-            long start = fleet.clock.millis();
-            int steps = 0;
-            while (anyHolds(fleet, silent, gone)) {
-                step(fleet, runner);
-                assertThat(++steps).as("removed within 200 s of fleet time").isLessThan(800);
-            }
-            long detected = fleet.clock.millis() - start;
-            int returns = 0;
-            for (int i = 0; i < 240; i++) { // a minute more: it must not come back while silent
-                step(fleet, runner);
-                returns += anyHolds(fleet, silent, gone) ? 1 : 0;
-            }
-            runner.finish();
-            Measure.record("core.detect.silent-member", Unit.MS, Direction.LOWER, detected,
-                    Rec.with().params(Params.of("members", size, "harness", "virtual")).kind(Kind.PERF));
-            System.out.printf("EL-SP-01 baseline: %d members, silent member gone from every view after %d ms%n",
-                    size, detected);
-            long ttl = GroupMembership.Config.defaults().memberTtl().toMillis();
-            assertThat(detected).as("SPEC §5.2: a silent member leaves within its TTL and one tick")
-                    .isLessThanOrEqualTo(ttl + TICK.toMillis());
-            assertThat(returns).as("a silent member is not re-admitted from a copy of its card").isZero();
-        } finally {
-            fleet.close();
-        }
-    }
-
-    private static boolean anyHolds(RobustnessFleet fleet, String silent, PeerId gone) {
-        for (var e : fleet.runtimes.entrySet()) {
-            if (!e.getKey().equals(silent) && e.getValue().membership().member(gone).isPresent()) {
-                return true;
-            }
-        }
-        return false;
-    }
+    // EL-SP-01 is now measured only by EventLoopSpoilerTest's event-driven baseline (harness=loop).
+    // Historical harness=virtual records remain available; do not mix the direct-run driver into that baseline.
 
     /** EL-SP-09 on today's loop: every member idle, a newcomer admitted; admission to the targeted round. */
     @Test

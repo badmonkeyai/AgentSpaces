@@ -148,6 +148,20 @@ class ClaimsFlowTest {
             witnesses.put(peer.name(), witness);
             staff.add(peer.group().bind(witness));
         }
+        // Observe throughout the flow, not only when the assertions finally reach stage 8.
+        // Origin is the final required priced input observed on peer-c, not the test checkpoint.
+        double expectedReserve = (7_200 + 0 + 0 + 25_000) / 4.0;
+        ReserveConvergenceProbe convergence = new ReserveConvergenceProbe(
+                java.util.Set.of("CLM-1", "CLM-2", "CLM-3", "CLM-4"), expectedReserve, System::nanoTime,
+                () -> c.reserves().estimate(Settlement.RESERVE_EPOCH));
+        var pricedInputs = c.assessment().notify(Template.of(PricedClaim.class), event -> {
+            if (event.kind() == ai.badmonkey.agentspaces.api.space.SpaceEvent.Kind.WRITTEN) {
+                convergence.input(event.entry().claimId(), event.entry().reserve());
+            }
+        }, Lease.of(Duration.ofMinutes(5)));
+        staff.add(pricedInputs);
+        staff.add(convergence);
+        convergence.start();
         try {
             // A log leader must exist before a payment can be taken; wait for the election.
             assertThat(await("workflow.claims.leader", () -> fleet.stream().anyMatch(p -> p.ordered().raft().isLeader())
@@ -290,16 +304,24 @@ class ClaimsFlowTest {
                     .noneMatch(id -> id.startsWith("escalate:"));
 
             // Stage 8: the fleet's average reserve converges on (7200 + 0 + 0 + 25000) / 4.
-            // Measured over many runs, the estimate at peer-c is within 2% at most about 3 s after this
-            // stage starts (usually under 1 s); 30 s means it is clearly broken, and the time it took is printed.
-            double expected = (7_200 + 0 + 0 + 25_000) / 4.0;
+            // Record the remaining checkpoint wait separately from input-to-estimate convergence.
+            // The old workflow.settle.estimate series mixed these two meanings and stays historical.
+            double expected = expectedReserve;
             long sensing = System.nanoTime();
-            OptionalDouble sensed = await("workflow.settle.estimate", () -> {
+            OptionalDouble sensed = await("workflow.estimate.residual", () -> {
+                convergence.sample();
                 OptionalDouble estimate = c.reserves().estimate(Settlement.RESERVE_EPOCH);
-                return estimate.isPresent() && Math.abs(estimate.getAsDouble() - expected) < expected * 0.02
+                return convergence.elapsed().isPresent() && estimate.isPresent()
+                        && Math.abs(estimate.getAsDouble() - expected) < expected * 0.02
                         ? Optional.of(estimate) : Optional.<OptionalDouble>empty();
             }, Duration.ofSeconds(30), () -> reserveReport(fleet, witnesses))
                     .orElseGet(() -> c.reserves().estimate(Settlement.RESERVE_EPOCH));
+            double convergenceMs = convergence.elapsed().orElseThrow().toNanos() / 1_000_000.0;
+            Measure.record("workflow.reserve.convergence", ai.badmonkey.agentspaces.measure.Unit.MS,
+                    ai.badmonkey.agentspaces.measure.Direction.LOWER, convergenceMs,
+                    ai.badmonkey.agentspaces.measure.Rec.with().params(Params.of("join", orderedJoin ? "ordered" : "leased",
+                            "origin", "last-priced-input-at-peer-c", "poll-ms", 200)));
+            System.out.println("stage 8: input-to-estimate convergence " + convergenceMs + " ms");
             System.out.println("stage 8: the reserve estimate took "
                     + Duration.ofNanos(System.nanoTime() - sensing).toMillis() + " ms to reach " + sensed);
             assertThat(sensed).as(() -> reserveReport(fleet, witnesses)).isPresent();

@@ -164,6 +164,7 @@ import java.util.function.UnaryOperator;
  * a fetch wait, or a listener.
  */
 public final class Refs implements AutoCloseable {
+    private static final boolean TRACE = Boolean.getBoolean("pdt.trace");
 
     /** The default head lease (PD-R-08). */
     public static final Duration DEFAULT_HEAD_LEASE = Duration.ofMinutes(10);
@@ -323,6 +324,7 @@ public final class Refs implements AutoCloseable {
         final String root;
         /** On the local base ({@link #periods}, EL-C-04): the renewal falls at half-life of real time, never later. */
         long lastRenewMillis;
+        long renewalRetryAt = Long.MIN_VALUE;
         /** On the local base, as the renewal. */
         Long supersededAtMillis;
         /** The bases the entry names, so a displaced entry goes once the versions it supersedes are gone. */
@@ -471,6 +473,7 @@ public final class Refs implements AutoCloseable {
         int quietOwn = -1;
         /** The held-cache epoch when the last full tick began. */
         long quietHeldEpoch = -1;
+        long quietPushedEpoch = -1;
 
         State(String name, RefKind<T> kind, String configuredMode) {
             this.name = name;
@@ -590,6 +593,13 @@ public final class Refs implements AutoCloseable {
         boolean pushing = Objects.requireNonNull(push, "push").enabled();
         this.pusher = pushing ? new PushPublisher(swarm.content(), clock, push) : null;
         this.receiver = pushing ? new PushReceiver(store, swarm.content(), clock, push) : null;
+        if (receiver != null) {
+            receiver.onChange(this::localChanged);
+            receiver.onComplete(() -> {
+                pushedEpoch.incrementAndGet();
+                localChanged();
+            });
+        }
     }
 
     /**
@@ -659,6 +669,7 @@ public final class Refs implements AutoCloseable {
 
     /** Advances whenever the remembered completeness is dropped, so a quiet ref looks at its heads again. */
     private final AtomicLong heldEpoch = new AtomicLong();
+    private final AtomicLong pushedEpoch = new AtomicLong();
     /** Ref ticks skipped because nothing they read had changed and no time-based work was due (idle-loop O4). */
     private final AtomicLong quietTicks = new AtomicLong();
 
@@ -777,6 +788,7 @@ public final class Refs implements AutoCloseable {
             state.pushFollow = receiver.follow(PushReceiver.stream(space.name(), name));
         }
         subscribe(state);
+        localChanged(); // a new ref introduces a subscription deadline even when the engine was parked
         return new Ref<>(this, state);
     }
 
@@ -1989,6 +2001,14 @@ public final class Refs implements AutoCloseable {
             fetch.cancel();
             return raced;
         }
+        trace("fetch-start", state, head.root());
+        fetch.whenDone(() -> {
+            if (!closed && state.pending.get(head.root()) == pending) {
+                trace("fetch-ended", state, head.root());
+                localChanged();
+            }
+        });
+        localChanged();
         return pending;
     }
 
@@ -2055,6 +2075,7 @@ public final class Refs implements AutoCloseable {
         if (pending == null) {
             return false;
         }
+        trace("fetch-settled", state, root);
         TreeFetch.Progress progress = pending.fetch.progress();
         synchronized (state.fetched) {
             state.fetched.put(root, progress);
@@ -2097,6 +2118,7 @@ public final class Refs implements AutoCloseable {
         if (closed) {
             return;
         }
+        if (TRACE) trace("entry-" + event.kind(), state, event.entry() == null ? "-" : event.entry().root());
         if (event.kind() == SpaceEvent.Kind.TAKEN) {
             // a linear swap is under way somewhere: the version it took is known, and no first head is written meanwhile
             state.takenEntries.add(event.entryId());
@@ -2134,6 +2156,7 @@ public final class Refs implements AutoCloseable {
         if (head == null) {
             return;
         }
+        trace("head-visible", state, head.root());
         PRef record = event.entry();
         boolean own = state.ownEntries.contains(event.entryId()) || state.ownRoots.contains(record.root());
         if (!own && record.nodes() != null && !record.nodes().isEmpty()) {
@@ -2161,6 +2184,7 @@ public final class Refs implements AutoCloseable {
                 }
             }
             state.recheck.put(record.root(), head);
+            trace("recheck", state, record.root());
             // the space signalled before this event, and the loop may have run the engine in between, which saw the
             // change but not this head: the recheck is work in flight nothing else signals (EL-Q-REL-03, §10.49)
             localChanged();
@@ -2187,7 +2211,7 @@ public final class Refs implements AutoCloseable {
         if (closed) {
             throw new IllegalStateException("the refs engine is closed");
         }
-        try {
+        try (NodeStore.Mutation ignored = store.mutation()) {
             return state.linear() ? swapLinear(state, f) : swapMulti(state, f);
         } finally {
             localChanged(); // its own entry and heads are recorded after the space's signal (EL-Q-REL-03)
@@ -2579,7 +2603,6 @@ public final class Refs implements AutoCloseable {
         if (closed) {
             return;
         }
-        lastTickLocal = periods.monoMillis(); // the in-flight step counts from here (EL-X-07, §10.47)
         long now = clock.millis();
         if (receiver != null) {
             receiver.expire(now);
@@ -2589,22 +2612,15 @@ public final class Refs implements AutoCloseable {
         }
     }
 
-    /** How often the engine is stepped while a fetch, a recheck or a chain batch is in flight: today's cadence. */
+    /** Legacy cadence constant retained for binary compatibility; event scheduling does not use it. */
+    @Deprecated(since = "0.8.0")
     public static final long IN_FLIGHT_STEP_MILLIS = 250;
-
-    /**
-     * When the engine last ticked, on the local base, or {@link Long#MIN_VALUE} before its first tick. The in-flight
-     * step is a fixed deadline after it: read as "now + 250 ms" on every call, it moved with the clock, a loop that
-     * asked found the engine never due, and work in flight waited for the next change of the ref space (example 33's
-     * flake on the loop, srad/agentspaces-event-loop.md §10.47).
-     */
-    private volatile long lastTickLocal = Long.MIN_VALUE;
 
     /**
      * When {@link #tick()} next has work no change signal covers (srad/agentspaces-event-loop.md EL-T-08): the
      * earliest quiet deadline of any ref (a lapse, a renewal at half-life, a cancel grace, a retry, the subscription's
-     * renewal) and the push receiver's next expiry; now when an input the quiet tick reads has moved; and a 250 ms
-     * step while anything is in flight, as the tick polled it.
+     * renewal) and the push receiver's next expiry/grace; now when an input changed or completed work is ready.
+     * Unfinished fetches and chain batches wait for completion signals.
      *
      * @return the next due, on this engine's clock
      */
@@ -2616,20 +2632,15 @@ public final class Refs implements AutoCloseable {
         long due = receiver == null ? Long.MAX_VALUE : receiver.nextExpiryMillis();
         long signals = changeSignals();
         long epoch = heldEpoch.get();
-        long ticked = lastTickLocal;
-        long step = ticked == Long.MIN_VALUE ? now : wallOf(ticked + IN_FLIGHT_STEP_MILLIS, now);
+        long pushed = pushedEpoch.get();
         for (State<?> state : states.values()) {
-            if (!state.recheck.isEmpty() || !state.pending.isEmpty() || !state.chainWanted.isEmpty()
-                    || state.chainBatch != null) {
-                due = Math.min(due, step); // a fixed step after the last tick: it comes due (§10.47)
-                continue;
-            }
+            due = Math.min(due, readyDue(state, now));
             int ownCount;
             synchronized (state.own) {
                 ownCount = state.own.size();
             }
-            if (signals < 0 || signals != state.quietSignals || state.lastHeads != state.quietLastHeads
-                    || ownCount != state.quietOwn || epoch != state.quietHeldEpoch) {
+            if (signals != state.quietSignals || state.lastHeads != state.quietLastHeads
+                    || ownCount != state.quietOwn || epoch != state.quietHeldEpoch || pushed != state.quietPushedEpoch) {
                 return now;
             }
             // the quiet deadline is on the local base: stated on this engine's clock, read now (EL-C-04)
@@ -2638,11 +2649,37 @@ public final class Refs implements AutoCloseable {
         return due;
     }
 
+    /** Runnable state and actual push grace deadlines; an unfinished fetch needs no periodic inspection. */
+    private long readyDue(State<?> state, long now) {
+        TreeFetch batch = state.chainBatch;
+        if ((batch == null && !state.chainWanted.isEmpty()) || (batch != null && batch.isDoneOrFailed())) {
+            return now;
+        }
+        for (Pending pending : state.pending.values()) {
+            if (pending.fetch.isDoneOrFailed()) {
+                return now;
+            }
+        }
+        long due = Long.MAX_VALUE;
+        for (Heads.Head head : state.recheck.values()) {
+            due = Math.min(due, receiver == null ? now
+                    : receiver.readyAt(PushReceiver.stream(space.name(), state.name), head.root(), now));
+        }
+        return due;
+    }
+
+    private void trace(String event, State<?> state, String root) {
+        if (TRACE) {
+            System.out.printf("[pdt-trace] at=%d peer=%s event=%s ref=%s root=%s%n", clock.millis(), space.writer().orElse(null), event, state.name, root);
+        }
+    }
+
     private <T> void tick(State<T> state, long now) {
         // idle-loop O4: a ref whose space has not changed, with nothing in flight and no time-based work due, has
         // nothing to do; everything below reads only what those inputs cover
         long signals = changeSignals();
         long epoch = heldEpoch.get();
+        long pushed = pushedEpoch.get();
         Heads heads = state.lastHeads;
         int ownCount;
         synchronized (state.own) {
@@ -2650,8 +2687,8 @@ public final class Refs implements AutoCloseable {
         }
         if (signals >= 0 && signals == state.quietSignals && periods.monoMillis() < state.quietUntil
                 && heads == state.quietLastHeads
-                && ownCount == state.quietOwn && epoch == state.quietHeldEpoch && state.recheck.isEmpty()
-                && state.pending.isEmpty() && state.chainWanted.isEmpty() && state.chainBatch == null) {
+                && ownCount == state.quietOwn && epoch == state.quietHeldEpoch && pushed == state.quietPushedEpoch
+                && readyDue(state, now) > now) {
             quietTicks.incrementAndGet();
             return;
         }
@@ -2659,6 +2696,7 @@ public final class Refs implements AutoCloseable {
         state.quietSignals = signals;
         state.quietLastHeads = heads;
         state.quietHeldEpoch = epoch;
+        state.quietPushedEpoch = pushed;
         state.quietUntil = nextDue(state, live, now);
         synchronized (state.own) {
             state.quietOwn = state.own.size();
@@ -2695,12 +2733,16 @@ public final class Refs implements AutoCloseable {
             for (Own own : state.own.values()) {
                 due = Math.min(due, own.supersededAtMillis != null
                         ? own.supersededAtMillis + config.cancelGrace().toMillis()
-                        : own.lastRenewMillis + halfLife);
+                        : Math.max(own.lastRenewMillis + halfLife, own.renewalRetryAt));
             }
         }
         synchronized (state.unloadable) {
-            for (Retry retry : state.unloadable.values()) {
-                due = Math.min(due, retry.dueMillis);
+            if (config.followsFully(state.name) || !state.kind.lazy()) {
+                for (Map.Entry<String, Retry> retry : state.unloadable.entrySet()) {
+                    if (!state.pending.containsKey(retry.getKey()) && !state.recheck.containsKey(retry.getKey())) {
+                        due = Math.min(due, retry.getValue().dueMillis);
+                    }
+                }
             }
         }
         return due;
@@ -2745,10 +2787,12 @@ public final class Refs implements AutoCloseable {
                 PushReceiver.Wait push = receiver == null ? PushReceiver.Wait.NONE
                         : receiver.check(PushReceiver.stream(space.name(), state.name), root, now);
                 if (push == PushReceiver.Wait.WAIT) {
+                    if (TRACE) trace("push-wait-until-" + receiver.readyAt(PushReceiver.stream(space.name(), state.name), root, now), state, root);
                     state.recheck.putIfAbsent(root, head); // the announced push has its grace (P2-P-02)
                     continue;
                 }
                 if (push == PushReceiver.Wait.LATE) {
+                    trace("push-fallback", state, root);
                     // swarm retries (P4, P6): what the push left missing comes from the other holders before the writer
                     startFetch(state, head, haves(state, head), false, otherHolders(head));
                 } else {
@@ -2763,9 +2807,10 @@ public final class Refs implements AutoCloseable {
             }
             if (held(root)) {
                 settle(state, root);
-            } else if (pending.fetch.isDoneOrFailed() && !pending.fetch.complete()) {
+            } else if (pending.fetch.isDoneOrFailed()) {
                 state.pending.remove(root, pending);
                 markUnloadable(state, root);
+                trace("fetch-failed-backoff", state, root);
                 if (!pending.base) {
                     late(state, pending.head, Late.FAILED_FETCH);
                 }
@@ -2822,6 +2867,7 @@ public final class Refs implements AutoCloseable {
             if (own.supersededAtMillis != null) {
                 if (local - own.supersededAtMillis >= config.cancelGrace().toMillis()) {
                     try {
+                        trace("cancel-superseded", state, own.root);
                         own.handle.cancel();
                     } catch (RuntimeException gone) {
                         // the entry already lapsed or was consumed
@@ -2838,7 +2884,7 @@ public final class Refs implements AutoCloseable {
                 }
                 continue;
             }
-            if (local - own.lastRenewMillis >= halfLife) {
+            if (local - own.lastRenewMillis >= halfLife && local >= own.renewalRetryAt) {
                 try {
                     own.handle.renew(config.headLease());
                     own.lastRenewMillis = local;
@@ -2849,7 +2895,8 @@ public final class Refs implements AutoCloseable {
                     }
                     state.ownEntries.remove(own.handle.entryId());
                 } catch (RuntimeException ignored) {
-                    // the next tick tries again
+                    // A refused renewal has its own retry deadline, bounded for short leases too.
+                    own.renewalRetryAt = local + Math.max(1, Math.min(RETRY_BASE_MILLIS, halfLife / 4));
                 }
             }
         }
@@ -2922,7 +2969,15 @@ public final class Refs implements AutoCloseable {
         }
         cids.forEach(state.chainWanted::remove);
         try {
-            state.chainBatch = swarm.content().fetchNodes(cids, new FetchOptions(config.loadTimeout(), sources, Set.of()));
+            TreeFetch next = swarm.content().fetchNodes(cids, new FetchOptions(config.loadTimeout(), sources, Set.of()));
+            state.chainBatch = next;
+            trace("chain-start", state, next.root());
+            next.whenDone(() -> {
+                if (!closed && state.chainBatch == next) {
+                    trace("chain-ended", state, next.root());
+                    localChanged();
+                }
+            });
         } catch (IllegalArgumentException | IllegalStateException refused) {
             // a store without a tree exchange keeps no chain from others; walks fall back to the versions seen
         }

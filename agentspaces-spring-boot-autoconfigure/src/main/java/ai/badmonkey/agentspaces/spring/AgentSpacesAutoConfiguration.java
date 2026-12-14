@@ -1158,6 +1158,7 @@ public class AgentSpacesAutoConfiguration {
                 }
                 warrants = ai.badmonkey.agentspaces.space.warrants.GroupWarrants.create(node, runtime, identity, clock,
                         sourced, groupConfig.getAuthz().getCredentialHints());
+                warrants.index().maxProvedPeers(groupConfig.getAuthz().getMaxProvedPeers()); // D64
                 warrants.ownCredential(groupConfig.getJoinCredential());
                 ai.badmonkey.agentspaces.space.warrants.GroupWarrants bound = warrants;
                 authorizers.warrant(groupConfig.getName(), bound::authorizer);

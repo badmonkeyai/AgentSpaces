@@ -290,6 +290,9 @@ public final class StoreHalf {
                     FetchOptions.defaults().withTimeout(FETCH).prefer(storeA.id(), storeB.id()));
             boolean complete = fetch.await(FETCH) && fetch.complete();
             long millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            if (Boolean.getBoolean("storegraph.trace")) {
+                out.println("TRACE cold fetch: " + fetch.trace());
+            }
             Map<String, Long> bySource = new LinkedHashMap<>();
             fetch.progress().bytesBySource().forEach((peer, bytes) -> {
                 if (bytes > 0) {
@@ -325,8 +328,16 @@ public final class StoreHalf {
             require(StoreGraphFleet.awaitFleet(List.of(storeA2, storeB, reader), CONVERGE), "store-a rejoins");
             long reconcileStart = System.nanoTime();
             ContentStore.Reconciled reconciled = await(storeA2.contentStore().reconcile(storeB.id()));
+            long reconcileMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - reconcileStart);
+            List<TreeFetch> repairFetches = Boolean.getBoolean("storegraph.trace")
+                    ? storeA2.content().activeTreeFetches() : List.of();
             boolean repaired = StoreGraphFleet.await(FETCH, () -> storeA2.store().complete(root));
             long repairMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - reconcileStart);
+            if (Boolean.getBoolean("storegraph.trace")) {
+                out.printf("TRACE repair phases: reconcile %d ms, fetch/completion %d ms%n", reconcileMillis,
+                        repairMillis - reconcileMillis);
+                repairFetches.forEach(repair -> out.println("TRACE repair fetch: " + repair.trace()));
+            }
             boolean equal = storeA2.store().reachable(root).equals(storeB.store().reachable(root));
             Challenge after = Challenge.of("store-a", await(reader.pdt().challenge(root, storeA2.id())));
             Restart restart = new Restart(packs.size(), cut, lost, completeAfterRestart, reconciled.have(), reconciled.need(),

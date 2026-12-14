@@ -82,6 +82,39 @@ public final class Retention {
     /** Refs recorded or forgotten since the last {@link #flush}. */
     private final Set<String> dirty = ConcurrentHashMap.newKeySet();
 
+    private final java.util.concurrent.CopyOnWriteArrayList<Runnable> changes = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /** Signals history and dirty metadata changes after publication. */
+    public AutoCloseable onChange(Runnable listener) {
+        changes.add(Objects.requireNonNull(listener));
+        return () -> changes.remove(listener);
+    }
+
+    private void changed() {
+        for (Runnable listener : changes) {
+            try { listener.run(); }
+            catch (RuntimeException e) { System.getLogger(Retention.class.getName()).log(System.Logger.Level.WARNING, "retention change listener failed", e); }
+        }
+    }
+
+    /** The next age boundary outside the count floor, or never; age semantics use the retention clock. */
+    public long nextExpiryMillis() {
+        long now = clock.millis();
+        long next = Long.MAX_VALUE;
+        for (Deque<Version> deque : history.values()) {
+            synchronized (deque) {
+                int remaining = deque.size() - versions;
+                for (Version version : deque) {
+                    if (remaining-- <= 0) break;
+                    long expiry = version.recordedMillis() > Long.MAX_VALUE - ageMillis
+                            ? Long.MAX_VALUE : version.recordedMillis() + ageMillis;
+                    if (expiry > now) next = Math.min(next, expiry);
+                }
+            }
+        }
+        return next;
+    }
+
     /**
      * A retention with explicit limits.
      *
@@ -182,11 +215,14 @@ public final class Retention {
         Objects.requireNonNull(root, "root");
         history.compute(refName, (name, versionsOfRef) -> {
             Deque<Version> deque = versionsOfRef == null ? new ArrayDeque<>() : versionsOfRef;
-            deque.addLast(new Version(root, nowMillis));
-            prune(deque, nowMillis);
+            synchronized (deque) {
+                deque.addLast(new Version(root, nowMillis));
+                prune(deque, nowMillis);
+            }
             return deque;
         });
         dirty.add(refName);
+        changed();
     }
 
     /** Every retained root across every ref, as of the clock. */
@@ -254,6 +290,7 @@ public final class Retention {
         boolean known = history.remove(refName) != null;
         if (known) {
             dirty.add(refName);
+            changed();
         }
         return known;
     }

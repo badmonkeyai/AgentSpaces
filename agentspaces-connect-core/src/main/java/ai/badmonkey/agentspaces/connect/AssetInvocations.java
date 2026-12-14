@@ -99,9 +99,14 @@ public final class AssetInvocations {
      *                     rule that refused) and {@code detail} on an error
      * @param error        the appendix F error code when {@code ok} is false;
      *                     {@code null} on success
+     * @param schema       the data card the written item follows; {@code null} when the
+     *                     operation wrote no typed record
+     * @param item         the record as written, with its new revision
+     *                     (srad/a2ui-remix.md RMX-T-03); {@code null} when none
      */
     public record AssetInvocationResult(int v, String invocationId, String asset, String operation,
-                                        boolean ok, Map<String, String> result, String error) {
+                                        boolean ok, Map<String, String> result, String error,
+                                        DataQueryEntries.SchemaRef schema, DataQueryEntries.Item item) {
 
         public AssetInvocationResult {
             Objects.requireNonNull(invocationId, "invocationId");
@@ -110,11 +115,18 @@ public final class AssetInvocations {
             result = Map.copyOf(Objects.requireNonNull(result, "result"));
         }
 
+        /** A result with no written item, the form before typed results. */
+        public AssetInvocationResult(int v, String invocationId, String asset, String operation,
+                                     boolean ok, Map<String, String> result, String error) {
+            this(v, invocationId, asset, operation, ok, result, error, null, null);
+        }
+
         /** The result of running an invocation, from the provider's answer. */
         public static AssetInvocationResult of(AssetInvocation invocation, AssetProvider.InvokeResult outcome) {
             return new AssetInvocationResult(VERSION, invocation.invocationId(), invocation.asset(),
                     invocation.operation(), outcome.ok(), outcome.result(),
-                    outcome.ok() ? null : outcome.error() == null ? "target-error" : outcome.error());
+                    outcome.ok() ? null : outcome.error() == null ? "target-error" : outcome.error(),
+                    outcome.schema(), outcome.item());
         }
 
         /** An error result naming the rule that refused the invocation. */

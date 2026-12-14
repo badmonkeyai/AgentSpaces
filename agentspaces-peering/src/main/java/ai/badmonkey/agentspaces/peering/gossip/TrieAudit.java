@@ -355,6 +355,17 @@ final class TrieAudit {
     /** Counts a request the audit refused because the stream is not served to its sender (D29). */
     private volatile java.util.function.BiConsumer<PeerId, String> withheld = (peer, stream) -> { };
 
+    /**
+     * Told of a stream whose descent with a partner an answer refused with {@code fingerprint-mismatch} cut short (the
+     * partner's set moved between two exchanges): the bus asks that partner again on its next tick rather than leaving
+     * the rest to a periodic round, which may be stretched and go to another member (AS-013, 2026-12-12).
+     */
+    private volatile java.util.function.BiConsumer<PeerId, String> mismatched = (peer, stream) -> { };
+
+    void onMismatch(java.util.function.BiConsumer<PeerId, String> listener) {
+        this.mismatched = java.util.Objects.requireNonNull(listener, "listener");
+    }
+
     void serving(java.util.function.BiPredicate<String, PeerId> serves,
                  java.util.function.BiPredicate<String, PeerId> collects,
                  java.util.function.BiConsumer<PeerId, String> withheld) {
@@ -861,7 +872,8 @@ final class TrieAudit {
                     descent.inFlight.remove(path);
                     if ((answer.nodes() != null || expected.count() <= Bodies.TreeNode.LEAF_MAX)
                             && !Arrays.equals(fingerprint(bytes), expected.fingerprint())) {
-                        // The partner's set moved between two exchanges; a later round asks again.
+                        // The partner's set moved between two exchanges; the bus asks the same partner again on
+                        // its next tick (AS-013, 2026-12-12), not on a later periodic round.
                         refused.add("fingerprint-mismatch");
                         continue;
                     }
@@ -982,6 +994,9 @@ final class TrieAudit {
         }
         for (String reason : refused) {
             refuse(from, stream, reason);
+        }
+        if (refused.contains("fingerprint-mismatch")) {
+            mismatched.accept(from, stream);
         }
         for (byte[] path : matched) {
             state.matchedUnder(from, path);

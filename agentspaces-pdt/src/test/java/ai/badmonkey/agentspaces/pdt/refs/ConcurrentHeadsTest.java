@@ -74,15 +74,31 @@ class ConcurrentHeadsTest {
     @Test
     void fiveWritersAndEightReadersConvergeOnOneRootWithEqualConflicts() throws Exception {
         long started = System.nanoTime();
+        List<Long> settleSamples = new ArrayList<>();
         for (int repeat = 0; repeat < REPEATS; repeat++) {
             long seed = Long.getLong("pdt.seedBase", 1000L) + repeat;
             RefFleet fleet = new RefFleet();
             try {
-                run(fleet, seed, repeat);
+                settleSamples.add(run(fleet, seed, repeat));
             } finally {
                 fleet.close();
             }
         }
+        List<Long> sorted = settleSamples.stream().sorted().toList();
+        double median = sorted.size() % 2 == 1 ? sorted.get(sorted.size() / 2)
+                : (sorted.get(sorted.size() / 2 - 1) + sorted.get(sorted.size() / 2)) / 2.0;
+        if (!Boolean.getBoolean("pdt.legacyTicks")) {
+            Params params = Params.of("clock", "fleet", "writers", WRITERS, "readers", READERS,
+                    "repeats", REPEATS, "scheduling", "event-v1", "observation-ms", 250, "call-step-ms", 10);
+            Measure.record("pdt.heads.event-median", Unit.MS, Direction.LOWER, median, Rec.with().kind(Kind.COUNT).params(params));
+            Measure.record("pdt.heads.event-worst", Unit.MS, Direction.LOWER, sorted.get(sorted.size() - 1), Rec.with().kind(Kind.COUNT).params(params));
+            Measure.record("pdt.heads.event-delayed-repeats", Unit.COUNT, Direction.LOWER,
+                    settleSamples.stream().filter(v -> v > 0).count(), Rec.with().kind(Kind.COUNT).params(params));
+        }
+        System.out.printf("[pdt-settle-summary] scheduling=%s seeds=%d..%d samples-ms=%s median-ms=%.1f worst-ms=%d already-stable=%d observation-ms=250 call-step-ms=10%n",
+                Boolean.getBoolean("pdt.legacyTicks") ? "legacy" : "event-v1", Long.getLong("pdt.seedBase", 1000L),
+                Long.getLong("pdt.seedBase", 1000L) + REPEATS - 1, settleSamples, median,
+                sorted.get(sorted.size() - 1), settleSamples.stream().filter(v -> v == 0).count());
         System.out.printf("PD-Q-REL-02: %d seeded repeats in %d ms%n", REPEATS, (System.nanoTime() - started) / 1_000_000);
     }
 
@@ -205,7 +221,7 @@ class ConcurrentHeadsTest {
         }
     }
 
-    private void run(RefFleet fleet, long seed, int repeat) throws Exception {
+    private long run(RefFleet fleet, long seed, int repeat) throws Exception {
         long fleetStart = System.nanoTime();
         List<RefFleet.Peer> writers = new ArrayList<>();
         List<RefFleet.Peer> readers = new ArrayList<>();
@@ -291,8 +307,12 @@ class ConcurrentHeadsTest {
         everyRef.addAll(readerRefs);
         long t1 = System.nanoTime();
         long settleFrom = fleet.clock.millis();
+        System.out.printf("[pdt-settle] seed=%d scheduling=%s final-swap-at=%d%n", seed, fleet.eventLoop ? "event-v1" : "legacy", settleFrom);
         String[] agreed = {null};
         long[] agreedSince = {0};
+        long[] firstAgreedAt = {-1};
+        long[] rootChanges = {0};
+        String[] lastAgreedRoot = {null};
         int[] polls = {0};
         assertThat(fleet.runFor(bound, () -> {
             polls[0]++;
@@ -300,7 +320,15 @@ class ConcurrentHeadsTest {
             for (Ref<PMap<String, String>> ref : everyRef) {
                 held.add(ref.deref().root());
             }
+            if (Boolean.getBoolean("pdt.trace")) {
+                System.out.printf("[pdt-agreement] seed=%d at=%d poll=%d roots=%s%n", seed, fleet.clock.millis(), polls[0], held);
+            }
             String root = held.size() == 1 ? held.iterator().next() : null;
+            if (root != null) {
+                if (firstAgreedAt[0] < 0) firstAgreedAt[0] = fleet.clock.millis();
+                if (lastAgreedRoot[0] != null && !root.equals(lastAgreedRoot[0])) rootChanges[0]++;
+                lastAgreedRoot[0] = root;
+            }
             if (root == null || !root.equals(agreed[0])) {
                 agreed[0] = root;
                 agreedSince[0] = fleet.clock.millis();
@@ -310,6 +338,8 @@ class ConcurrentHeadsTest {
         })).as("every peer derefs one root and keeps it").isTrue();
         long settleMillis = (System.nanoTime() - t1) / 1_000_000;
         long settleFleetMillis = agreedSince[0] - settleFrom;
+        System.out.printf("[pdt-settle] seed=%d agreed-at=%d confirmed-at=%d elapsed-ms=%d first-agreement-ms=%d common-root-changes=%d%n",
+                seed, agreedSince[0], fleet.clock.millis(), settleFleetMillis, firstAgreedAt[0] - settleFrom, rootChanges[0]);
         Heads settled = readers.get(0).pdt().refs().heads(NAME);
         Set<String> roots = new HashSet<>();
         Set<Long> readerConflicts = new HashSet<>();
@@ -398,10 +428,22 @@ class ConcurrentHeadsTest {
         // The two settle times are fleet-clock spans of a protocol bound (the cancel grace, the repair window and the
         // retries, asserted above on the fleet clock); they are recorded so a slower repair shows as a number
         // (srad/spoiler-peers.md §3.5, "Measurement").
-        Measure.record("pdt.heads.settle", Unit.MS, Direction.LOWER, settleFleetMillis,
-                Rec.with().kind(Kind.COUNT).params(Params.of("clock", "fleet", "writers", WRITERS, "readers", READERS)));
-        Measure.record("pdt.heads.join-settle", Unit.MS, Direction.LOWER, joinSettleMillis,
-                Rec.with().kind(Kind.COUNT).params(Params.of("clock", "fleet", "writers", WRITERS, "readers", READERS)));
+        if (fleet.eventLoop) {
+            Params params = Params.of("clock", "fleet", "writers", WRITERS, "readers", READERS,
+                    "scheduling", "event-v1", "observation-ms", 250, "call-step-ms", 10);
+            Measure.record("pdt.heads.event-first-agreement", Unit.MS, Direction.LOWER, firstAgreedAt[0] - settleFrom,
+                    Rec.with().kind(Kind.COUNT).params(params));
+            Measure.record("pdt.heads.event-root-changes", Unit.COUNT, Direction.LOWER, rootChanges[0],
+                    Rec.with().kind(Kind.COUNT).params(params));
+        }
+        Measure.record(fleet.eventLoop ? "pdt.heads.event-settle" : "pdt.heads.settle", Unit.MS, Direction.LOWER, settleFleetMillis,
+                Rec.with().kind(Kind.COUNT).params(fleet.eventLoop
+                        ? Params.of("clock", "fleet", "writers", WRITERS, "readers", READERS, "scheduling", "event-v1", "observation-ms", 250, "call-step-ms", 10)
+                        : Params.of("clock", "fleet", "writers", WRITERS, "readers", READERS)));
+        Measure.record(fleet.eventLoop ? "pdt.heads.event-join-settle" : "pdt.heads.join-settle", Unit.MS, Direction.LOWER, joinSettleMillis,
+                Rec.with().kind(Kind.COUNT).params(fleet.eventLoop
+                        ? Params.of("clock", "fleet", "writers", WRITERS, "readers", READERS, "scheduling", "event-v1", "observation-ms", 250, "call-step-ms", 10)
+                        : Params.of("clock", "fleet", "writers", WRITERS, "readers", READERS)));
         // the final deref, with no tick since the last check: the heads it merges are the settled ones
         List<PConflict> joinerConflicts = new CopyOnWriteArrayList<>();
         onJoiner.onConflict(joinerConflicts::add);
@@ -429,6 +471,12 @@ class ConcurrentHeadsTest {
                 settled.heads().size(), settled.maxSeq(), perReader, writerConflicts, reference.size(), deltasFetched, basesFetched,
                 readers.get(0).refSpace().knownEntries(), RefFleet.headEntries(readers.get(0), NAME).size(), joinerConflicts.size(),
                 joiner.pdt().stats().basesFetched(), joinSettleMillis, waitPolls[0]);
+        for (RefFleet.Peer p : fleet.peers) {
+            var stats = p.node().loopStats();
+            System.out.printf("[pdt-loop] seed=%d peer=%s engine-runs=%d timer-wakes=%d event-wakes=%d busy-ns=%d backstop=%s%n",
+                    seed, p.name(), p.pdt().dueTicks(), stats.timerWakes(), stats.eventWakes(), stats.busyNanos(), stats.backstopFoundBy());
+        }
+        return settleFleetMillis;
     }
 
     /** A conflict as its pair of heads and key, for a failure message that compares two readers. */

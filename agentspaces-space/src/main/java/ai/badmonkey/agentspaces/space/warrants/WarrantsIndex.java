@@ -68,7 +68,11 @@ import java.util.function.Predicate;
  * {@code notBefore} or {@code notAfter} it depends on; a judgement is lookups in the compiled view
  * (AZ-Q-PERF-01). The index holds at most {@value #MAX_SUBJECTS} subjects and {@value #MAX_PER_ISSUER} grants per
  * subject and signer; an offer past a bound is counted and dropped, and a compile that would pass a bound keeps the
- * last complete view (AZ-J-10).
+ * last complete view (AZ-J-10). The delegations peers proved are bounded too (D64): a revoked delegation is never
+ * kept; a peer that left the view loses its proof at its delegation's expiry, once no live grant has named any of its
+ * subjects for {@link #UNGRANTED_GRACE}, and past {@link #maxProvedPeers()} ({@value #DEFAULT_MAX_PROVED_PEERS} by
+ * default), the least recently proven first, each counted. A present peer's proof stays but for revocation. The
+ * clean-up runs in the compile, so on a hint, a grant change and the warrants tick; it needs no thread.
  *
  * <p>Thread-safe. Listeners ({@link #onChange}) run on the thread whose offer or judgement moved the view, outside the
  * index's lock; they must be quick and must not call into a space.
@@ -83,6 +87,10 @@ public final class WarrantsIndex {
     public static final int MAX_BOOKS_PER_ISSUER = 4;
     /** The most signers whose books the index keeps. */
     public static final int MAX_BOOK_ISSUERS = 64;
+    /** The most peers whose proved delegations the index keeps by default, per group (D64). */
+    public static final int DEFAULT_MAX_PROVED_PEERS = 4096;
+    /** How long a departed peer's proof stays while no live grant names any of its subjects (D64). */
+    public static final java.time.Duration UNGRANTED_GRACE = java.time.Duration.ofHours(1);
     /** The rounds of the standing fixed point before the fail-closed intersection. */
     static final int MAX_ROUNDS = 2 * WarrantRules.MAX_CHAIN + 4;
 
@@ -155,6 +163,12 @@ public final class WarrantsIndex {
     private final PeerId founder;
     private final Refusals refusals;
     private final Predicate<PeerId> signerRevoked;
+    private final Predicate<PeerId> present;
+    private final Predicate<String> delegationRevoked;
+    private volatile int maxProvedPeers = DEFAULT_MAX_PROVED_PEERS;
+    private final AtomicLong provedEvictedByCap = new AtomicLong();
+    private final AtomicLong provedDroppedUngranted = new AtomicLong();
+    private final AtomicLong provedDroppedExpired = new AtomicLong();
 
     /** Books by signer, newest last; guarded by this. */
     private final Map<PeerId, List<RoleBook>> books = new HashMap<>();
@@ -163,9 +177,13 @@ public final class WarrantsIndex {
     /**
      * Delegation subjects each peer proved, each with its delegation's expiry and signer; replaced per peer. A subject
      * counts only before its expiry on the space clock (AZ-J-09, J-06), and only while its signer is the founder or a
-     * key the counted book trusts (D25).
+     * key the counted book trusts (D25). Bounded per group (D64, {@link #sweepDelegations(long, Map)}).
      */
     private final Map<PeerId, Map<String, ProvedDelegation>> delegations = new java.util.concurrent.ConcurrentHashMap<>();
+    /** The peers in {@link #delegations}, the least recently proven first; guarded by this (D64). */
+    private final java.util.LinkedHashMap<PeerId, Long> provenOrder = new java.util.LinkedHashMap<>();
+    /** Since when each departed peer's proof has had no live grant naming any of its subjects; guarded by this. */
+    private final Map<PeerId, Long> ungrantedSince = new HashMap<>();
 
     /**
      * One delegation a peer proved (AZ-J-09, D25).
@@ -211,9 +229,26 @@ public final class WarrantsIndex {
      * @param signerRevoked whether the group revoked a peer (its revocations): a revoked signer has no standing
      */
     public WarrantsIndex(GroupId group, PeerId founder, Predicate<PeerId> signerRevoked) {
+        this(group, founder, signerRevoked, peer -> true, subject -> false);
+    }
+
+    /**
+     * An empty index for one group that bounds its table of proved delegations (D64).
+     *
+     * @param group             the warranted group
+     * @param founder           the group's founder, the root of standing
+     * @param signerRevoked     whether the group revoked a peer (its revocations): a revoked signer has no standing
+     * @param present           whether a peer is in the group's view now (or is this node): a present peer's proof is
+     *                          never dropped but by revocation
+     * @param delegationRevoked whether the group revoked a {@code delegation:<hash>} subject's delegation
+     */
+    public WarrantsIndex(GroupId group, PeerId founder, Predicate<PeerId> signerRevoked, Predicate<PeerId> present,
+                         Predicate<String> delegationRevoked) {
         this.group = Objects.requireNonNull(group, "group");
         this.founder = Objects.requireNonNull(founder, "founder");
         this.signerRevoked = Objects.requireNonNull(signerRevoked, "signerRevoked");
+        this.present = Objects.requireNonNull(present, "present");
+        this.delegationRevoked = Objects.requireNonNull(delegationRevoked, "delegationRevoked");
         this.refusals = new Refusals(group.value());
         this.view = new View(null, Map.of(founder, new SignerStanding(Standing.FOUNDER, 0)), Map.of(), Map.of(),
                 Set.of(), Map.of(), Map.of(), Long.MIN_VALUE, Long.MIN_VALUE, 0, false);
@@ -423,6 +458,9 @@ public final class WarrantsIndex {
         Map<String, ProvedDelegation> next = new java.util.TreeMap<>();
         if (proofs != null) {
             for (ProvedDelegation p : proofs) {
+                if (delegationRevoked.test(p.subject())) {
+                    continue; // D64: a revoked delegation is never kept
+                }
                 ProvedDelegation held = next.get(p.subject());
                 // the same delegation presented twice: the founder's signature, else the one that lives longer
                 if (held == null || (held.signerKeyHex() != null && p.signerKeyHex() == null)
@@ -434,7 +472,13 @@ public final class WarrantsIndex {
         Map<String, ProvedDelegation> before;
         synchronized (this) {
             before = next.isEmpty() ? delegations.remove(peer) : delegations.put(peer, Map.copyOf(next));
-            if (Objects.equals(before == null ? Map.of() : before, next)) {
+            provenOrder.remove(peer); // D64: proven now, so the most recently proven
+            ungrantedSince.remove(peer);
+            if (!next.isEmpty()) {
+                provenOrder.put(peer, nowMillis);
+            }
+            boolean evicted = evictPastCap(peer);
+            if (!evicted && Objects.equals(before == null ? Map.of() : before, next)) {
                 return; // only a changed proof moves the view
             }
             dirty = true; // its expiry is a bound of the view
@@ -492,6 +536,140 @@ public final class WarrantsIndex {
             }
         });
         return out;
+    }
+
+    /**
+     * Sets the most peers whose proved delegations this index keeps (D64); {@value #DEFAULT_MAX_PROVED_PEERS} by
+     * default. Past it the least recently proven departed peer's proof is dropped first.
+     *
+     * @param max at least 1
+     */
+    public void maxProvedPeers(int max) {
+        if (max < 1) {
+            throw new IllegalArgumentException("maxProvedPeers must be at least 1: " + max);
+        }
+        maxProvedPeers = max;
+    }
+
+    /** The most peers whose proved delegations this index keeps (D64). */
+    public int maxProvedPeers() {
+        return maxProvedPeers;
+    }
+
+    /**
+     * Runs the clean-up of the proved delegations now (D64), as a hint, a grant change and the warrants tick do.
+     *
+     * @param nowMillis the space clock
+     */
+    public void sweepDelegations(long nowMillis) {
+        synchronized (this) {
+            dirty = true; // the clean-up runs in the compile, beside the grants it reads
+        }
+        refresh(nowMillis);
+    }
+
+    /** How many peers' proved delegations the index holds (D64). */
+    public synchronized int provedPeerCount() {
+        return delegations.size();
+    }
+
+    /**
+     * Past the cap, drops the least recently proven departed peers' proofs, never a present peer's or the one just
+     * proven (D64). Under the lock.
+     *
+     * @param keep the peer just proven, or null
+     * @return whether a proof was dropped
+     */
+    private boolean evictPastCap(PeerId keep) {
+        int max = maxProvedPeers;
+        boolean evicted = false;
+        var it = provenOrder.keySet().iterator();
+        while (delegations.size() > max && it.hasNext()) {
+            PeerId eldest = it.next();
+            if (eldest.equals(keep) || present.test(eldest)) {
+                continue; // a live writer's proof stays: the view bounds how many there are
+            }
+            it.remove();
+            delegations.remove(eldest);
+            ungrantedSince.remove(eldest);
+            provedEvictedByCap.incrementAndGet();
+            evicted = true;
+        }
+        return evicted;
+    }
+
+    /**
+     * The clean-up of the proved delegations (D64), run in each compile under the lock: a revoked delegation goes
+     * whoever proved it; a departed peer's proof goes at its delegation's expiry, once no live grant has named any of
+     * its subjects for {@link #UNGRANTED_GRACE}, and past the cap. A present peer's proof stays (but for revocation),
+     * so no live writer's admission changes; it goes when the peer leaves the view.
+     *
+     * @param now    the space clock
+     * @param newest the counted grants
+     */
+    private void sweepDelegations(long now, Map<String, RoleGrant> newest) {
+        if (delegations.isEmpty()) {
+            return;
+        }
+        java.time.Instant at = java.time.Instant.ofEpochMilli(now);
+        for (PeerId peer : List.copyOf(delegations.keySet())) {
+            Map<String, ProvedDelegation> proved = delegations.get(peer);
+            boolean here = present.test(peer);
+            Map<String, ProvedDelegation> kept = new TreeMap<>();
+            for (Map.Entry<String, ProvedDelegation> e : proved.entrySet()) {
+                if (delegationRevoked.test(e.getKey())) {
+                    continue; // revocation wins, present or not
+                }
+                if (!here && now >= e.getValue().notAfter().toEpochMilli()) {
+                    provedDroppedExpired.incrementAndGet();
+                    continue;
+                }
+                kept.put(e.getKey(), e.getValue());
+            }
+            if (!here && !kept.isEmpty() && !anyGranted(kept.keySet(), newest, at)) {
+                Long since = ungrantedSince.putIfAbsent(peer, now);
+                if (since != null && now - since >= UNGRANTED_GRACE.toMillis()) {
+                    kept.clear();
+                    provedDroppedUngranted.incrementAndGet();
+                }
+            } else {
+                ungrantedSince.remove(peer);
+            }
+            if (kept.isEmpty()) {
+                delegations.remove(peer);
+                provenOrder.remove(peer);
+                ungrantedSince.remove(peer);
+            } else if (kept.size() != proved.size()) {
+                delegations.put(peer, Map.copyOf(kept));
+            }
+        }
+        evictPastCap(null);
+    }
+
+    /** Whether a counted grant that names a role and has not passed its {@code notAfter} names any of the subjects. */
+    private static boolean anyGranted(Set<String> subjects, Map<String, RoleGrant> newest, java.time.Instant at) {
+        for (String subject : subjects) {
+            RoleGrant g = newest.get(subject);
+            if (g != null && !g.revokes() && at.isBefore(g.notAfter())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** How many departed peers' proofs the cap evicted, the least recently proven first (D64). */
+    public long provedEvictedByCap() {
+        return provedEvictedByCap.get();
+    }
+
+    /** How many departed peers' proofs were dropped because no live grant named any of their subjects (D64). */
+    public long provedDroppedUngranted() {
+        return provedDroppedUngranted.get();
+    }
+
+    /** How many departed peers' delegation proofs were dropped at their delegation's expiry (D64). */
+    public long provedDroppedExpired() {
+        return provedDroppedExpired.get();
     }
 
     /**
@@ -637,6 +815,7 @@ public final class WarrantsIndex {
         if (book != null) {
             book.roles().forEach((name, role) -> rolePermissions.put(name, role.grants()));
         }
+        sweepDelegations(now, newest); // D64: bounded lazily, as hints, grants and the tick move the view
         Map<PeerId, Set<String>> liveDelegations = new HashMap<>();
         for (PeerId peer : delegations.keySet()) {
             Set<String> live = liveDelegations(peer, now, book);

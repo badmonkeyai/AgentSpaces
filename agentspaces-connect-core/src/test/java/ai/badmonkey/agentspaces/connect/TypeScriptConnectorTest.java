@@ -198,7 +198,7 @@ class TypeScriptConnectorTest {
         assertThat(fetched.get().result().rows()).extracting(row -> row.get("id")).containsExactly("1", "3");
         assertThat(fetched.get().result().typed()).as("a plain fetch reads text rows").isFalse();
 
-        // srad/a2ui-remix.md RMX-Q-INT-05: the card lists typed items, so the Java asker reads them from the
+        // SPEC §6.1a: the card lists typed items, so the Java asker reads them from the
         // TypeScript runtime, values keeping their types, under the schema reference the card's data card names
         assertThat(DataQueryClient.answersItems(card.get())).isTrue();
         Optional<DataQueryClient.Fetched> typed = client.items(card.get(), Map.of("region", "eu"), Duration.ofSeconds(30));

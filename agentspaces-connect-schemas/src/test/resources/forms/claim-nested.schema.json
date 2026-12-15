@@ -1,0 +1,12 @@
+{
+  "$id": "urn:example:schema:Survey",
+  "title": "Survey",
+  "type": "object",
+  "required": ["id", "location"],
+  "properties": {
+    "id": {"type": "string"},
+    "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+    "location": {"type": "object", "required": ["lat"], "properties": {"lat": {"type": "number"}, "lon": {"type": "number"}}},
+    "photo": {"type": "string", "contentEncoding": "base64"}
+  }
+}

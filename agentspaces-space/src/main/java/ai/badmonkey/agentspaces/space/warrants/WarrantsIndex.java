@@ -164,7 +164,7 @@ public final class WarrantsIndex {
     private final Refusals refusals;
     private final Predicate<PeerId> signerRevoked;
     private final Predicate<PeerId> present;
-    private final Predicate<String> delegationRevoked;
+    private final Predicate<ProvedDelegation> proofRevoked;
     private volatile int maxProvedPeers = DEFAULT_MAX_PROVED_PEERS;
     private final AtomicLong provedEvictedByCap = new AtomicLong();
     private final AtomicLong provedDroppedUngranted = new AtomicLong();
@@ -190,12 +190,20 @@ public final class WarrantsIndex {
      *
      * @param subject      the {@code delegation:<hash>} subject
      * @param notAfter     the delegation's expiry
-     * @param signerKeyHex the signer's raw Ed25519 key as lower-case hex, or null when the founder signed it
+     * @param signerKeyHex  the signer's raw Ed25519 key as lower-case hex, or null when the founder signed it
+     * @param credentialHex the SHA-256 of the delegated credential that proved it, as lower-case hex, or null when not
+     *                      known: a revocation of that credential drops the proof (D64)
      */
-    public record ProvedDelegation(String subject, java.time.Instant notAfter, String signerKeyHex) {
+    public record ProvedDelegation(String subject, java.time.Instant notAfter, String signerKeyHex,
+                                   String credentialHex) {
         public ProvedDelegation {
             Objects.requireNonNull(subject, "subject");
             Objects.requireNonNull(notAfter, "notAfter");
+        }
+
+        /** A proof whose credential is not known. */
+        public ProvedDelegation(String subject, java.time.Instant notAfter, String signerKeyHex) {
+            this(subject, notAfter, signerKeyHex, null);
         }
 
         /** Whether it proves its subject at an instant under a book: live, and signed by the founder or a trusted key. */
@@ -229,7 +237,7 @@ public final class WarrantsIndex {
      * @param signerRevoked whether the group revoked a peer (its revocations): a revoked signer has no standing
      */
     public WarrantsIndex(GroupId group, PeerId founder, Predicate<PeerId> signerRevoked) {
-        this(group, founder, signerRevoked, peer -> true, subject -> false);
+        this(group, founder, signerRevoked, peer -> true, proof -> false);
     }
 
     /**
@@ -240,15 +248,16 @@ public final class WarrantsIndex {
      * @param signerRevoked     whether the group revoked a peer (its revocations): a revoked signer has no standing
      * @param present           whether a peer is in the group's view now (or is this node): a present peer's proof is
      *                          never dropped but by revocation
-     * @param delegationRevoked whether the group revoked a {@code delegation:<hash>} subject's delegation
+     * @param proofRevoked      whether the group revoked what a proof stands on: its delegation, or the credential
+     *                          that proved it
      */
     public WarrantsIndex(GroupId group, PeerId founder, Predicate<PeerId> signerRevoked, Predicate<PeerId> present,
-                         Predicate<String> delegationRevoked) {
+                         Predicate<ProvedDelegation> proofRevoked) {
         this.group = Objects.requireNonNull(group, "group");
         this.founder = Objects.requireNonNull(founder, "founder");
         this.signerRevoked = Objects.requireNonNull(signerRevoked, "signerRevoked");
         this.present = Objects.requireNonNull(present, "present");
-        this.delegationRevoked = Objects.requireNonNull(delegationRevoked, "delegationRevoked");
+        this.proofRevoked = Objects.requireNonNull(proofRevoked, "proofRevoked");
         this.refusals = new Refusals(group.value());
         this.view = new View(null, Map.of(founder, new SignerStanding(Standing.FOUNDER, 0)), Map.of(), Map.of(),
                 Set.of(), Map.of(), Map.of(), Long.MIN_VALUE, Long.MIN_VALUE, 0, false);
@@ -458,7 +467,7 @@ public final class WarrantsIndex {
         Map<String, ProvedDelegation> next = new java.util.TreeMap<>();
         if (proofs != null) {
             for (ProvedDelegation p : proofs) {
-                if (delegationRevoked.test(p.subject())) {
+                if (proofRevoked.test(p)) {
                     continue; // D64: a revoked delegation is never kept
                 }
                 ProvedDelegation held = next.get(p.subject());
@@ -617,7 +626,7 @@ public final class WarrantsIndex {
             boolean here = present.test(peer);
             Map<String, ProvedDelegation> kept = new TreeMap<>();
             for (Map.Entry<String, ProvedDelegation> e : proved.entrySet()) {
-                if (delegationRevoked.test(e.getKey())) {
+                if (proofRevoked.test(e.getValue())) {
                     continue; // revocation wins, present or not
                 }
                 if (!here && now >= e.getValue().notAfter().toEpochMilli()) {

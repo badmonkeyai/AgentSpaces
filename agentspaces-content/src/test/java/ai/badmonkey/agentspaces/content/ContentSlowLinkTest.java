@@ -16,13 +16,18 @@
 package ai.badmonkey.agentspaces.content;
 
 import ai.badmonkey.agentspaces.agent.content.Manifest;
+import ai.badmonkey.agentspaces.api.ad.CapabilityAdvertisement;
 import ai.badmonkey.agentspaces.api.ad.GroupAdvertisement;
 import ai.badmonkey.agentspaces.api.ad.PeerAdvertisement;
 import ai.badmonkey.agentspaces.api.space.ConflictStrategyType;
 import ai.badmonkey.agentspaces.capabilities.runtime.CapabilityPipes;
 import ai.badmonkey.agentspaces.common.codec.CborCodec;
 import ai.badmonkey.agentspaces.common.id.GroupId;
+import ai.badmonkey.agentspaces.common.id.PeerId;
+import ai.badmonkey.agentspaces.content.tree.MemoryTreeStore;
+import ai.badmonkey.agentspaces.content.tree.NodeFixtures;
 import ai.badmonkey.agentspaces.content.tree.SourceRanking;
+import ai.badmonkey.agentspaces.content.tree.TreeFetch;
 import ai.badmonkey.agentspaces.identity.PeerIdentity;
 import ai.badmonkey.agentspaces.peering.blocks.BlockExchange;
 import ai.badmonkey.agentspaces.peering.membership.GroupMembership;
@@ -44,7 +49,10 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Random;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongPredicate;
 import java.util.function.LongUnaryOperator;
 
@@ -78,8 +86,10 @@ class ContentSlowLinkTest {
     private final List<Content> contents = new ArrayList<>();
     private final List<Throttle> throttles = new ArrayList<>();
 
-    private record Member(PeerNode node, Content content) {
+    private record Member(PeerNode node, Content content, MemoryTreeStore trees) {
     }
+
+    private final Map<PeerId, CapabilityAdvertisement> ads = new ConcurrentHashMap<>();
 
     /**
      * A narrow link for content frames. Each content frame waits behind the bytes queued before it and
@@ -93,7 +103,9 @@ class ContentSlowLinkTest {
         private final LongPredicate paused;
         private final long createdMillis = clock.millis();
         private final String name = "throttle-" + throttles.size();
-        private final Deque<Object[]> queue = new ArrayDeque<>(); // {due millis, gate}
+        private final Deque<Object[]> queue = new ArrayDeque<>(); // {due millis, gate, bytes}
+        /** Content bytes this link has delivered. */
+        private long delivered;
         private double freeAtMillis;
         private long frames;
         private boolean stopped;
@@ -118,7 +130,7 @@ class ContentSlowLinkTest {
             }
             freeAtMillis = start + frame.bytes().length * 1000.0 / bytesPerSecond.applyAsLong((long) start - createdMillis);
             String gate = name + "-" + frames++;
-            queue.addLast(new Object[]{(long) Math.ceil(freeAtMillis), gate});
+            queue.addLast(new Object[]{(long) Math.ceil(freeAtMillis), gate, (long) frame.bytes().length});
             return Verdict.hold(gate);
         }
 
@@ -127,12 +139,19 @@ class ContentSlowLinkTest {
             List<String> due = new ArrayList<>();
             synchronized (this) {
                 while (!queue.isEmpty() && (long) queue.peekFirst()[0] <= clock.millis()) {
-                    due.add((String) queue.pollFirst()[1]);
+                    Object[] head = queue.pollFirst();
+                    due.add((String) head[1]);
+                    delivered += (long) head[2];
                 }
             }
             for (String gate : due) {
                 network.releaseGate(gate, SimNetwork.Order.FIFO, 0); // outside the lock: delivery runs inline
             }
+        }
+
+        /** Content bytes delivered so far, frames and all. */
+        synchronized long delivered() {
+            return delivered;
         }
 
         /** The holder stops: what is queued is lost and nothing more is sent. */
@@ -182,14 +201,17 @@ class ContentSlowLinkTest {
         BlockExchange blocks = new BlockExchange(runtime, codec, clock, 0, BlockExchange.DEFAULT_MAX_BLOCK_BYTES);
         ReplicatedSpace space = ReplicatedSpace.builder(runtime, "content", identity, "content")
                 .clock(clock).settleWindow(Duration.ZERO).blocks(blocks).build();
+        MemoryTreeStore trees = new MemoryTreeStore();
         Content content = Content.builder(new CapabilityPipes(runtime, codec), runtime, space, identity.peerId())
                 .codec(codec).clock(clock).store(new MemoryPieceStore(clock, 0)).blocks(blocks)
-                .random(new Random(address.hashCode())).build();
+                .random(new Random(address.hashCode())).treeStore(trees)
+                .advertisements(peer -> Optional.ofNullable(ads.get(peer))).build();
+        ads.put(identity.peerId(), content.describe(ad.group()));
         runtime.onTick(content::tick);
         content.start();
         nodes.add(node);
         contents.add(content);
-        return new Member(node, content);
+        return new Member(node, content, trees);
     }
 
     /** One step of the fleet: every node ticks, the clock moves on, and content frames whose time came arrive. */
@@ -211,6 +233,15 @@ class ContentSlowLinkTest {
 
     /** Steps until the fetch completes or the span runs out; the virtual milliseconds it took. */
     private long runUntilComplete(Fetch fetch, long maxMillis) {
+        long started = clock.millis();
+        while (!fetch.complete() && clock.millis() - started < maxMillis) {
+            step();
+        }
+        return clock.millis() - started;
+    }
+
+    /** Steps until the tree fetch completes or the span runs out; the virtual milliseconds it took. */
+    private long runUntilComplete(TreeFetch fetch, long maxMillis) {
         long started = clock.millis();
         while (!fetch.complete() && clock.millis() - started < maxMillis) {
             step();
@@ -396,5 +427,63 @@ class ContentSlowLinkTest {
         assertThat(took).as("moves on within the link's time plus the detection")
                 .isLessThanOrEqualTo(layer * 1000 / rate + 40_000);
         assertThat(ratio).isLessThanOrEqualTo(1.10);
+    }
+
+    private void kill(Member m) {
+        nodes.remove(m.node());
+        contents.remove(m.content());
+        m.content().close();
+        m.node().close();
+    }
+
+    @Test
+    @Timeout(180)
+    void aSlowTreeHolderThatDiesPartWayIsNotShippedTwice() throws Exception {
+        GroupAdvertisement ad = group("zTreeSlow");
+        Member a = member(ad, "a");
+        Member b = member(ad, "b", "a");
+        Member c = member(ad, "c", "a");
+        Member d = member(ad, "d", "a");
+        steps(6_000);
+        // two subtrees of 16 MiB under the root (256 leaves of 128 KiB): one walk per holder, each walk several NODES
+        NodeFixtures.Tree tree = NodeFixtures.tree(41, 8, 2, 128 * KIB);
+        for (Member holder : List.of(a, b, c)) {
+            holder.trees().putAll(tree);
+            holder.content().holdTree(tree.root());
+        }
+        steps(6_000); // the holdings reach d
+        // every holder is behind a 2 MiB/s link: the first NODES of a walk (up to 4 MiB) arrives about 2 s after
+        // the walk was sent, past the endgame's 1 s, though each holder delivers steadily; a dies part way
+        Throttle fromA = steady("a", "d", 2 * MIB);
+        Throttle fromB = steady("b", "d", 2 * MIB);
+        Throttle fromC = steady("c", "d", 2 * MIB);
+
+        TreeFetch fetch = d.content().fetchTree(tree.root(), List.of(), FetchOptions.defaults().prefer(a.node().peerId()));
+        long quarter = tree.bytes() / 4;
+        long started = clock.millis();
+        while (!fetch.complete() && fetch.progress().bytesBySource().getOrDefault(a.node().peerId(), 0L) < quarter
+                && clock.millis() - started < 60_000) {
+            step();
+        }
+        long fromAAtDeath = fetch.progress().bytesBySource().getOrDefault(a.node().peerId(), 0L);
+        boolean diedPartWay = !fetch.complete();
+        if (diedPartWay) {
+            fromA.stop(); // what a still had queued is lost with it
+            kill(a);
+        }
+        runUntilComplete(fetch, 120_000);
+        long delivered = fromA.delivered() + fromB.delivered() + fromC.delivered();
+        double ratio = (double) delivered / tree.bytes();
+        TreeFetch.Progress p = fetch.progress();
+        System.out.printf("slow tree holder dying part way: complete=%s in %d ms; a delivered %d of %d bytes before it %s;"
+                        + " the holders put %d content bytes on d's links (%.2fx the tree); %d received; %d requests%n",
+                fetch.complete(), clock.millis() - started, fromAAtDeath, tree.bytes(),
+                diedPartWay ? "died" : "could die (the fetch was done)", delivered, ratio, p.bytesReceived(), p.requestsSent());
+        fetch.trace().stream().filter(l -> l.contains("endgame") || l.contains("probe"))
+                .forEach(l -> System.out.println("  trace: " + l));
+        assertThat(fetch.complete()).as(fetch.trace().toString()).isTrue();
+        assertThat(d.trees().complete(tree.root())).isTrue();
+        assertThat(diedPartWay).as("a dies part way; " + fetch.trace()).isTrue();
+        assertThat(ratio).as("a slow holder's walk is not shipped twice; " + fetch.trace()).isLessThanOrEqualTo(1.1);
     }
 }

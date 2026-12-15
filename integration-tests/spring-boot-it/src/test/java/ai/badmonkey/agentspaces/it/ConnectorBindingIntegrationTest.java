@@ -57,6 +57,10 @@ class ConnectorBindingIntegrationTest {
     public record Account(String id, String owner, String balance) {
     }
 
+    /** A typed row (SPEC §6.1a): its values keep their types for an asker that accepts items. */
+    public record Position(String id, java.math.BigDecimal amount, int lots, Instant asOf) {
+    }
+
     /** The ledger: one query and one operation, declared. */
     @AssetSource(name = "ledger", description = "The finance ledger")
     public static class Ledger {
@@ -65,6 +69,11 @@ class ConnectorBindingIntegrationTest {
         @AssetQuery(name = "finance.accounts.by_owner", description = "Accounts of one owner")
         public List<Account> byOwner(@Param("owner") String owner, @Limit int limit) {
             return accounts.stream().filter(a -> a.owner().equals(owner)).limit(limit).toList();
+        }
+
+        @AssetQuery(name = "finance.positions", description = "Open positions, typed", typed = true)
+        public List<Position> positions() {
+            return List.of(new Position("p-1", new java.math.BigDecimal("12.50"), 3, Instant.parse("2026-12-14T09:00:00Z")));
         }
 
         @AssetOperation(asset = "finance.accounts.by_owner", name = "freeze", effects = "write")
@@ -114,6 +123,8 @@ class ConnectorBindingIntegrationTest {
         try (ConfigurableApplicationContext ledger = boot(LedgerApp.class, ledgerPort, 0, true);
              ConfigurableApplicationContext client = boot(ClientApp.class, freePort(), ledgerPort, false)) {
             assertThat(ledger.getBean(AgentSpacesConnectorsAutoConfiguration.DeclaredConnectors.class).runtimes()).hasSize(1);
+            assertThat(ledger.getBean(AgentSpacesConnectorsAutoConfiguration.DeclaredConnectors.class).schemaCards())
+                    .as("a source with a typed asset gets a schema runtime beside it (D23)").hasSize(1);
             assertThat(client.getBeanNamesForType(AgentSpacesConnectorsAutoConfiguration.DeclaredConnectors.class)).as("off unless asked").isEmpty();
 
             AgentSpaces.GroupContext group = client.getBean(AgentSpaces.class).group("it-ledger");
@@ -137,6 +148,48 @@ class ConnectorBindingIntegrationTest {
             assertThat(anas.get().result().error()).isNull();
             assertThat(anas.get().result().servedBy()).isEqualTo("ledger");
             assertThat(anas.get().result().rows()).containsExactly(Map.of("id", "a-1", "owner", "ana", "balance", "10.50"));
+            assertThat(card.get().access()).as("a text query lists no typed results").doesNotContainKey("results");
+
+            // review drift D2 (srad/a2ui-remix.md §10.11): the starter carries the typed path of a declared source
+            Optional<AssetCard> typed = Optional.empty();
+            while (typed.isEmpty() && Instant.now().isBefore(until)) {
+                typed = group.discovery().find(AssetCard.class, c -> c.asset().equals("finance.positions")).stream().findFirst();
+                Thread.sleep(200);
+            }
+            assertThat(typed).isPresent();
+            assertThat(typed.get().access()).containsEntry("results", "items").containsKey("conformsTo");
+            Optional<DataQueryClient.Fetched> positions = queries.items(typed.get(), Map.of(), Duration.ofSeconds(30));
+            assertThat(positions).isPresent();
+            assertThat(positions.get().result().typed()).isTrue();
+            assertThat(positions.get().result().items()).singleElement().satisfies(item -> {
+                assertThat(item.key()).isEqualTo("p-1");
+                assertThat(item.value()).containsEntry("amount", "12.50").containsEntry("lots", 3L)
+                        .containsEntry("asOf", "2026-12-14T09:00:00Z");
+            });
+            assertThat(positions.get().as(Position.class)).extracting(Position::lots).containsExactly(3);
+
+            // srad/a2ui-remix.md D23 (§10.17, owner-approved for the starters): the data card names the schema, and the
+            // ledger's peer publishes its schema card, issuer in the id, and answers it by query with no content swarm
+            ai.badmonkey.agentspaces.connect.DataCard dataCard = ai.badmonkey.agentspaces.connect.DataCard.of(typed.get());
+            assertThat(dataCard.declared(positions.get().result().schema())).isPresent();
+            ai.badmonkey.agentspaces.connect.SchemaCards schemas = new ai.badmonkey.agentspaces.connect.SchemaCards(group.discovery(),
+                    ai.badmonkey.agentspaces.connect.SchemaCards.Fetcher.none(),
+                    ai.badmonkey.agentspaces.connect.SchemaCards.Querier.of(new DataQueryClient(data, "schema-reader"), Duration.ofSeconds(30)));
+            Optional<ai.badmonkey.agentspaces.connect.SchemaCards.Resolved> resolved = Optional.empty();
+            while (resolved.isEmpty() && Instant.now().isBefore(until)) {
+                resolved = schemas.resolve(positions.get().result().schema());   // the schema card reaches this peer's cache
+                if (resolved.isEmpty()) {
+                    schemas = new ai.badmonkey.agentspaces.connect.SchemaCards(group.discovery(), ai.badmonkey.agentspaces.connect.SchemaCards.Fetcher.none(),
+                            ai.badmonkey.agentspaces.connect.SchemaCards.Querier.of(new DataQueryClient(data, "schema-reader"), Duration.ofSeconds(30)));
+                    Thread.sleep(200);
+                }
+            }
+            assertThat(resolved).as("the schema card of finance.positions resolves by query").isPresent();
+            assertThat(resolved.get().card().servedByQuery()).isTrue();
+            assertThat(resolved.get().card().card().id()).endsWith("~" + typed.get().issuer().value());
+            assertThat(schemas.check(positions.get().result(), dataCard, typed.get().issuer())).as("the items hold against it").isEmpty();
+            assertThat(schemas.rendering(resolved.get(), ai.badmonkey.agentspaces.connect.SchemaCard.MALLI))
+                    .hasValueSatisfying(m -> assertThat(m).startsWith("[:map").contains(":lots"));
         }
     }
 }

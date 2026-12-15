@@ -226,6 +226,28 @@ class OrderedTakesClusterTest {
      */
     @Test
     @Timeout(60)
+    void aCoordinatorNamedForAnotherAgentThanTheSpaceWriterRefusesToTakeBeforeAnyClaim() throws Exception {
+        // owner-approved fix, 2026-12-14: claims under a name the space cannot adopt used to commit, go unadopted and
+        // hold the entry for its whole lease; the take now fails before any claim reaches the log
+        List<Member> members = cluster();
+        awaitLeader(members);
+        Member a = members.get(0);
+        a.space().write(new TaskEntry("named", 1), MINUTES_30);
+        long before = committedCommands.size();
+        OrderedTakes misnamed = new OrderedTakes(a.raft(), a.space(), a.node().identity(), "someone-else", codec, clock);
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> misnamed.take(Template.of(TaskEntry.class), MINUTES_10, Duration.ofSeconds(1)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("could never be adopted").hasMessageContaining("someone-else");
+        members.forEach(m -> m.raft().tick());
+        assertThat(committedCommands).as("no claim reached the log").hasSize((int) before);
+        // the correctly named coordinator still takes
+        tickUntilDone(members, 600, CompletableFuture.supplyAsync(
+                () -> a.ordered().take(Template.of(TaskEntry.class), MINUTES_10, Duration.ofSeconds(5))));
+    }
+
+    @Test
+    @Timeout(60)
     void aClaimTheLogCommitsAfterTheTakersTimeoutStillHandsTheEntryToTheTaker() throws Exception {
         List<Member> members = cluster();
         awaitLeader(members);

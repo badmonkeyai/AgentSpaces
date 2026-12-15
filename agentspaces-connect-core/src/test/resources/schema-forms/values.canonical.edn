@@ -1,0 +1,1 @@
+{"b" 2 #{1 2 3} :set :a 1 :f 1.5M :g 1e+21 :h 1.0 :i 100 :j -0.5 :k "tab\there \"q\" \u0001" :l (1 2) :m #inst "2026-12-14T00:00:00Z" \x \c nil nil sym ns/sym}

@@ -293,6 +293,23 @@ class RaftLogClusterTest {
     }
 
     @Test
+    void aOneMemberLogElectsItselfAndAppliesInOrder() throws Exception {
+        // owner-approved fix (2026-12-14): a sole member's own vote is a majority, so it leads at its first
+        // election timeout instead of standing for election forever; its submits commit and apply at once
+        List<Member> members = cluster(1);
+        Member sole = awaitLeader(members);
+        assertThat(sole.raft().isLeader()).isTrue();
+        assertThat(sole.raft().leader()).contains(sole.node().peerId());
+        for (int i = 0; i < 3; i++) {
+            assertThat(sole.raft().submit(("solo-" + i).getBytes(StandardCharsets.UTF_8))).isTrue();
+        }
+        raftTicks(members, 2);
+        assertThat(sole.applied()).containsExactly("1:solo-0", "2:solo-1", "3:solo-2");
+        raftTicks(members, 20);
+        assertThat(sole.raft().isLeader()).as("a sole leader keeps its lead").isTrue();
+    }
+
+    @Test
     void electsExactlyOneLeader() throws Exception {
         List<Member> members = cluster(3);
         Member leader = awaitLeader(members);

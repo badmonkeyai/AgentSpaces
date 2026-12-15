@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:t="urn:example:schema:Claim" targetNamespace="urn:example:schema:Claim" elementFormDefault="qualified" vc:minVersion="1.1" xmlns:vc="http://www.w3.org/2007/XMLSchema-versioning">
+  <xs:element name="Claim" type="t:Claim"/>
+  <xs:complexType name="Claim">
+    <xs:all>
+      <xs:element name="claimId">
+        <xs:simpleType>
+          <xs:restriction base="xs:string">
+            <xs:minLength value="3"/>
+            <xs:pattern value="C-[0-9]+"/>
+          </xs:restriction>
+        </xs:simpleType>
+      </xs:element>
+      <xs:element name="amount" type="xs:decimal"/>
+      <xs:element name="reported" type="xs:date"/>
+      <xs:element name="updated" minOccurs="0" type="xs:dateTime"/>
+      <xs:element name="qty" minOccurs="0">
+        <xs:simpleType>
+          <xs:restriction base="xs:integer">
+            <xs:minInclusive value="0"/>
+            <xs:maxInclusive value="10"/>
+          </xs:restriction>
+        </xs:simpleType>
+      </xs:element>
+      <xs:element name="score" minOccurs="0" type="xs:double"/>
+      <xs:element name="open" minOccurs="0" type="xs:boolean"/>
+      <xs:element name="status" minOccurs="0">
+        <xs:simpleType>
+          <xs:restriction base="xs:string">
+            <xs:enumeration value="Intake"/>
+            <xs:enumeration value="Closed"/>
+          </xs:restriction>
+        </xs:simpleType>
+      </xs:element>
+      <xs:element name="note" minOccurs="0" type="xs:string"/>
+    </xs:all>
+  </xs:complexType>
+</xs:schema>

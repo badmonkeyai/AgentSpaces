@@ -188,7 +188,7 @@ public final class GoldenVectors {
     // AssetInvocations.AssetInvocation/AssetInvocationResult), a module outside this program's
     // documented classpath, so assertMirrorsIfLoadable checks them whenever
     // agentspaces-connect-core/target/classes is prepended to CP and notes a skip otherwise.
-    // srad/a2ui-remix.md §6.3.4 (D20, 2026-12-14): DataQuery gains accepts, DataResult the typed
+    // SPEC §6.1a (2026-12-14): DataQuery gains accepts, DataResult the typed
     // fields, AssetChange and AssetInvocationResult the item; SchemaRef, Item and Page are new.
     record DataQuery(String queryHash, String asset, Map<String, String> parameters, String requester,
                      List<String> accepts) {
@@ -2315,7 +2315,7 @@ public final class GoldenVectors {
                 "do/Inventory", "reserveStock", Map.of("sku", "A-1", "qty", "2"), invocationId)))));
         out.append(field("asset_invocation_result_cbor", hex.formatHex(codec.toBytes(new AssetInvocationResult(1,
                 invocationId, "do/Inventory", "reserveStock", true, Map.of("reserved", "2"), null, null, null)))));
-        // srad/a2ui-remix.md §6.3.4 (D20): the typed forms. accepts ["items"] moves the hash (a line
+        // SPEC §6.1a: the typed forms. accepts ["items"] moves the hash (a line
         // feed, "accepts=", the sorted forms); the items keep their types under the value rules
         // (a decimal and a date as text, integers, a boolean, a 64-bit float, nested maps and lists).
         String typedHash = ai.badmonkey.agentspaces.common.codec.Multibase.base58btc(Digests.sha256(
@@ -2368,15 +2368,15 @@ public final class GoldenVectors {
             + "  \"x-order\": [3, 1.25, -2, 100.0] }";
 
     /**
-     * The data-card vectors (srad/a2ui-remix.md §6.3.5, D22): a schema document as an author writes
-     * it, its canonical JSON (RFC 8785), and the digest a data card names, through
-     * {@code DataCards} by reflection; carried forward from the previous file when
+     * The schema-card digest vectors (SPEC §6.1a; keys kept as data_card_*): a schema document as an author writes
+     * it, its canonical JSON (RFC 8785), and the digest a schema card names, through
+     * {@code SchemaCards} by reflection; carried forward from the previous file when
      * agentspaces-connect-core is not on the classpath.
      */
     private static String dataCardVectors() {
-        // RMX-T-08: the schema is parsed and canonicalized by the code readers run
+        // SPEC §6.1a: the schema is parsed and canonicalized by the code readers run
         try {
-            Class<?> cards = Class.forName("ai.badmonkey.agentspaces.connect.DataCards");
+            Class<?> cards = Class.forName("ai.badmonkey.agentspaces.connect.SchemaCards");
             Object document = cards.getMethod("parse", String.class).invoke(null, DATA_CARD_SCHEMA);
             String canonical = (String) cards.getMethod("canonicalJson", Object.class).invoke(null, document);
             String digest = (String) cards.getMethod("digest", Object.class).invoke(null, document);

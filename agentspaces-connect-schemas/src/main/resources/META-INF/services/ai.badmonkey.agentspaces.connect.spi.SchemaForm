@@ -1,0 +1,7 @@
+# The schema card forms of agentspaces-connect-schemas (srad/a2ui-remix.md §6.3.6 L1), in the order a card lists them.
+ai.badmonkey.agentspaces.connect.schemas.AvroForm
+ai.badmonkey.agentspaces.connect.schemas.IcebergForm
+ai.badmonkey.agentspaces.connect.schemas.CsvwForm
+ai.badmonkey.agentspaces.connect.schemas.ParquetForm
+ai.badmonkey.agentspaces.connect.schemas.TurtleForm
+ai.badmonkey.agentspaces.connect.schemas.XsdForm

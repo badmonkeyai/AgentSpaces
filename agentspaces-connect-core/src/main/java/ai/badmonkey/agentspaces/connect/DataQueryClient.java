@@ -65,7 +65,7 @@ public final class DataQueryClient {
         }
 
         /**
-         * The result's items (srad/a2ui-remix.md §6.3.4): the typed items when the provider answered
+         * The result's items (SPEC §6.1a): the typed items when the provider answered
          * typed, else one item per text row, with an empty key and the row's text as its value, so a
          * reader of a mixed fleet reads both alike. Tombstones are kept; filter on
          * {@link DataQueryEntries.Item#deleted()}.
@@ -205,7 +205,7 @@ public final class DataQueryClient {
     }
 
     /**
-     * Fetches one asset query asking for typed items (srad/a2ui-remix.md §6.3.4, RMX-T-09): the query
+     * Fetches one asset query asking for typed items (SPEC §6.1a): the query
      * names {@code items} in {@code accepts}, so a provider that answers typed returns items under a
      * hash of their own. Use it for an asset whose card lists {@code items} in its {@code results}
      * key; {@link #items(AssetCard, Map, Duration)} checks the card for you, and a provider that
@@ -221,7 +221,7 @@ public final class DataQueryClient {
     }
 
     /**
-     * Fetches one asset query through its card (srad/a2ui-remix.md RMX-Q-REL-07, RMX-Q-SEC-09): asks
+     * Fetches one asset query through its card (SPEC §6.1a): asks
      * for typed items when the card lists {@code items} in its {@code results} key, and text rows
      * otherwise, so a provider that predates typed results still answers; and accepts a result only
      * from the card's issuer, on top of this client's own trust rule. Read the answer with
@@ -235,6 +235,24 @@ public final class DataQueryClient {
     public Optional<Fetched> items(AssetCard card, Map<String, String> parameters, Duration timeout) {
         Objects.requireNonNull(card, "card");
         List<String> accepts = answersItems(card) ? List.of(DataQueryEntries.ITEMS) : List.of();
+        return fetch(card.asset(), parameters, accepts, card.issuer(), timeout);
+    }
+
+    /**
+     * Fetches one asset query in one of the schemas its data card lists (SPEC §6.1a, srad/a2ui-remix.md §6.3.6 L4): the
+     * query names {@code items} and {@code schema:<iri>@<version>} in {@code accepts}, so the provider answers in that
+     * schema or refuses with {@code unknown-schema}; and the answer is accepted from the card's issuer only.
+     *
+     * @param card       the asset's data card
+     * @param parameters the query parameters
+     * @param schema     the schema wanted, one of the card's {@code conformsTo} (its digest is not sent)
+     * @param timeout    how long to wait for a connector when the cache misses
+     * @return the answer, or empty when no connector answered in time
+     */
+    public Optional<Fetched> items(AssetCard card, Map<String, String> parameters, DataQueryEntries.SchemaRef schema,
+                                   Duration timeout) {
+        Objects.requireNonNull(card, "card");
+        List<String> accepts = List.of(DataQueryEntries.ITEMS, DataQueryEntries.acceptSchema(schema));
         return fetch(card.asset(), parameters, accepts, card.issuer(), timeout);
     }
 

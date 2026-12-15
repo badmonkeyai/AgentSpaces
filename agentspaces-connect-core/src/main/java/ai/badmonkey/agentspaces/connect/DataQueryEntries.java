@@ -36,10 +36,10 @@ import java.util.TreeSet;
  * result under its freshness lease serves every asker in the window, and the
  * source system sees one execution instead of one per agent per poll.
  *
- * <p>Typed results (srad/a2ui-remix.md §6.3.4, D20): an asker that names
+ * <p>Typed results (SPEC §6.1a): an asker that names
  * {@link #ITEMS} in {@link DataQuery#accepts()} gets {@link Item}s whose values
- * keep their types, named by a {@link SchemaRef} to a data card
- * ({@link DataCards}); an asker that names nothing gets today's text rows under
+ * keep their types, named by a {@link SchemaRef} to a schema card
+ * ({@link SchemaCard}, resolved by {@link SchemaCards}) that the asset's {@link DataCard} lists; an asker that names nothing gets today's text rows under
  * today's hash. The new fields are real record components: an old reader
  * decodes the records leniently and ignores them, and a new reader of an old
  * record finds them empty.
@@ -50,19 +50,41 @@ public final class DataQueryEntries {
     public static final String ITEMS = "items";
 
     /**
+     * The prefix of an {@code accepts} entry that names the schema an asker wants its items in (SPEC §6.1a,
+     * srad/a2ui-remix.md §6.3.6 L4): {@code schema:<iri>@<version>}, one of the schemas the data card lists in
+     * {@code conformsTo}. With none, a provider answers in the first schema of its {@code conformsTo}.
+     */
+    public static final String SCHEMA_ACCEPT = "schema:";
+
+    /** The {@code errorCode} of a provider that cannot answer in the schema the asker named in {@code accepts}. */
+    public static final String UNKNOWN_SCHEMA = "unknown-schema";
+
+    /**
+     * The {@code accepts} entry that names a schema: {@code schema:<iri>@<version>}.
+     *
+     * @param schema the schema (its digest is not part of the entry)
+     * @return the entry
+     */
+    public static String acceptSchema(SchemaRef schema) {
+        Objects.requireNonNull(schema, "schema");
+        return SCHEMA_ACCEPT + schema.iri() + "@" + schema.version();
+    }
+
+    /**
      * The AssetCard {@code access} key that lists, as a comma list, the result forms the asset's
      * provider answers beyond text rows ({@code items}). An asker sends {@code accepts} only to a card
      * that lists the form, so a provider that predates typed results never sees a query it would
-     * refuse by its hash (srad/a2ui-remix.md RMX-Q-REL-07).
+     * refuse by its hash (SPEC §6.1a).
      */
     public static final String RESULTS = "results";
 
     /**
-     * The AssetCard {@code access} key that names the schema of an asset's typed items as {@code <iri>@<version>}, the
-     * data card a reader resolves (SPEC §6.1a, typed results). A connector whose cards keep a shape of their own, such as
-     * {@code table:} or {@code query:}, names the schema here, so a binding finds the asset by its schema either way.
+     * The AssetCard {@code access} key of a data card (D23) that lists the schemas an asset's data conforms to, as a comma
+     * list of {@code <iri>@<version>}, each optionally pinned as {@code <iri>@<version>#<digest>}; zero or more. The name
+     * follows DCAT's {@code dct:conformsTo}. Each names a schema card a reader resolves (SPEC §6.1a), so a binding finds
+     * the asset by its schema whatever shape its card keeps. {@link DataCard} reads and writes it.
      */
-    public static final String SCHEMA = "schema";
+    public static final String CONFORMS_TO = "conformsTo";
 
     /** The {@link AssetChange#op()} of a change that writes or replaces an item. */
     public static final String UPSERT = "upsert";
@@ -97,6 +119,32 @@ public final class DataQueryEntries {
         public boolean acceptsItems() {
             return accepts.contains(ITEMS);
         }
+
+        /**
+         * The schema the asker named in {@code accepts} as {@code schema:<iri>@<version>} (L4), with no digest; empty
+         * when it named none. The IRI may hold {@code @}: the version follows the last one.
+         *
+         * @return the named schema
+         * @throws IllegalArgumentException when {@code accepts} names two schemas, or one with no version
+         */
+        public java.util.Optional<SchemaRef> acceptedSchema() {
+            SchemaRef found = null;
+            for (String entry : accepts) {
+                if (entry == null || !entry.strip().startsWith(SCHEMA_ACCEPT)) {
+                    continue;
+                }
+                String named = entry.strip().substring(SCHEMA_ACCEPT.length());
+                int at = named.lastIndexOf('@');
+                if (at <= 0 || at == named.length() - 1) {
+                    throw new IllegalArgumentException("accepts names " + entry + ", which is not schema:<iri>@<version>");
+                }
+                if (found != null) {
+                    throw new IllegalArgumentException("accepts names two schemas; an asker names at most one");
+                }
+                found = new SchemaRef(named.substring(0, at), named.substring(at + 1), "");
+            }
+            return java.util.Optional.ofNullable(found);
+        }
     }
 
     /**
@@ -108,14 +156,15 @@ public final class DataQueryEntries {
      *                  that accepts no other form, empty otherwise
      * @param error     an error message when the query failed
      * @param servedBy  the connector that executed against the source
-     * @param schema    the data card the items follow; {@code null} with text rows
+     * @param schema    the schema the items follow; {@code null} with text rows
      * @param items     the typed items, for an asker that accepts {@code items}
      * @param page      the keyset paging of the items; {@code null} when the provider
      *                  pages nothing
      * @param asOf      the source time the result reflects; {@code null} when unknown
      * @param errorCode a code for the failure ({@code unknown-parameter},
      *                  {@code invalid-filter}, {@code invalid}, {@code stale-revision},
-     *                  {@code too-large}, ...); empty when none
+     *                  {@code too-large}, {@code unknown-schema} (the asker named a schema in
+     *                  {@code accepts} the provider cannot answer in), ...); empty when none
      */
     public record DataResult(String queryHash, String asset,
                              List<Map<String, String>> rows, String error,
@@ -141,7 +190,7 @@ public final class DataQueryEntries {
     }
 
     /**
-     * The data card a typed value follows (srad/a2ui-remix.md §6.3.5): the schema's IRI, its
+     * The schema a typed value follows, named by its schema card (SPEC §6.1a): the schema's IRI, its
      * version, and the digest of its canonical JSON Schema document.
      *
      * @param iri     the schema IRI
@@ -157,14 +206,14 @@ public final class DataQueryEntries {
             digest = digest == null ? "" : digest;
         }
 
-        /** The data card's shape, {@code schema:<iri>@<version>}. */
+        /** The schema card's shape, {@code schema:<iri>@<version>}. */
         public String shape() {
-            return DataCards.SHAPE_PREFIX + iri + "@" + version;
+            return SchemaCard.SHAPE_PREFIX + iri + "@" + version;
         }
     }
 
     /**
-     * One typed item (srad/a2ui-remix.md §6.3.4): a record's key, revision, time, tombstone flag,
+     * One typed item (SPEC §6.1a): a record's key, revision, time, tombstone flag,
      * and its value, whose fields keep their types under the value rules of {@link TypedValues}.
      *
      * @param key     the item's key within the asset
@@ -236,7 +285,7 @@ public final class DataQueryEntries {
      * @param key       the changed record's key within the asset
      * @param row       the changed record; column name to value
      * @param servedBy  the connector that materialized the change
-     * @param schema    the data card the item follows; {@code null} for a text-only change
+     * @param schema    the schema the item follows; {@code null} for a text-only change
      * @param item      the changed record as a typed item, a tombstone for a delete;
      *                  {@code null} for a text-only change
      * @param op        {@code upsert} or {@code delete}; empty for a text-only change
@@ -272,7 +321,7 @@ public final class DataQueryEntries {
     }
 
     /**
-     * The canonical query hash with the asker's result forms (srad/a2ui-remix.md RMX-T-01): with no
+     * The canonical query hash with the asker's result forms (SPEC §6.1a): with no
      * forms, exactly {@link #canonicalHash(String, Map)}; otherwise the same text followed by a line
      * feed, {@code accepts=}, and the distinct forms in sorted order joined by commas, so askers that
      * read different forms never share a result.

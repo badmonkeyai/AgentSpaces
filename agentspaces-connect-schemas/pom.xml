@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Copyright 2026 Bad Monkey, Inc.
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      https://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>ai.badmonkey.agentspaces</groupId>
+    <artifactId>agentspaces</artifactId>
+    <version>0.8.0</version>
+  </parent>
+
+  <artifactId>agentspaces-connect-schemas</artifactId>
+  <name>AgentSpaces :: Connector schema forms</name>
+  <description>
+    The schema card forms beyond the connector SDK's own (srad/a2ui-remix.md §6.3.6, L1): Avro, Iceberg,
+    CSVW, Parquet, RDF/OWL with SHACL in Turtle, and XSD, each a SchemaForm the SDK finds through
+    ServiceLoader. A connector host with this module on its classpath serves every one of them through
+    the schema card query parameter format, and a reader verifies the cards whose canonical form is one
+    of them. It holds the libraries the forms need, so agentspaces-connect-core stays free of them.
+  </description>
+
+  <properties>
+    <avro.version>1.12.0</avro.version>
+    <parquet.version>1.15.2</parquet.version>
+    <titanium-rdfc.version>2.0.0</titanium-rdfc.version>
+    <titanium-rdf-api.version>1.0.0</titanium-rdf-api.version>
+    <titanium-rdf-n-quads.version>1.0.2</titanium-rdf-n-quads.version>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>ai.badmonkey.agentspaces</groupId>
+      <artifactId>agentspaces-connect-core</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <!-- Avro: Schema.Parser and the Parsing Canonical Form (SchemaNormalization). Only schemas are read here, so the
+         compression codecs of Avro's file format stay out. -->
+    <dependency>
+      <groupId>org.apache.avro</groupId>
+      <artifactId>avro</artifactId>
+      <version>${avro.version}</version>
+      <exclusions>
+        <exclusion>
+          <groupId>org.apache.commons</groupId>
+          <artifactId>commons-compress</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <!-- Parquet: MessageTypeParser and the message type's own printer, nothing of Hadoop. -->
+    <dependency>
+      <groupId>org.apache.parquet</groupId>
+      <artifactId>parquet-column</artifactId>
+      <version>${parquet.version}</version>
+    </dependency>
+    <!-- RDFC-1.0 (W3C RDF Dataset Canonicalization) over the Titanium RDF API; Apache 2.0. -->
+    <dependency>
+      <groupId>com.apicatalog</groupId>
+      <artifactId>titanium-rdfc</artifactId>
+      <version>${titanium-rdfc.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.apicatalog</groupId>
+      <artifactId>titanium-rdf-api</artifactId>
+      <version>${titanium-rdf-api.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.apicatalog</groupId>
+      <artifactId>titanium-rdf-n-quads</artifactId>
+      <version>${titanium-rdf-n-quads.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>ai.badmonkey.agentspaces</groupId>
+      <artifactId>agentspaces-test-support</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+</project>

@@ -50,7 +50,7 @@ import java.util.Optional;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The reader's trust in a typed result (srad/a2ui-remix.md RMX-Q-SEC-09), through the space: a
+ * The reader's trust in a typed result (SPEC §6.1a), through the space: a
  * result forged under the typed hash by another admitted peer is ignored by an asker that reads
  * through the card, the honest result's digest matches the data card the reader resolves from the
  * group (published on the fake swarm), and an item that fails its schema is reported by key while
@@ -112,11 +112,11 @@ class TypedResultTrustTest {
         connector = new ConnectorRuntime(conn.data(), conn.discovery(), conn.identity(), "pg-connector",
                 new TypedOrders(true), groupId, clock, Duration.ofMinutes(1));
         connector.start();
-        // the connector also publishes the data card of its schema, its bundle on the (fake) swarm
+        // the connector also publishes the schema card of its schema, its bundle on the (fake) swarm
         Map<String, byte[]> swarm = new HashMap<>();
-        DataCards.Bundle bundle = DataCards.bundle(TypedOrders.IRI, TypedOrders.VERSION, TypedOrders.SCHEMA, Map.of());
+        SchemaCards.Bundle bundle = SchemaCards.bundle(TypedOrders.IRI, TypedOrders.VERSION, TypedOrders.SCHEMA, Map.of());
         swarm.put("zBundle", bundle.toBytes());
-        AssetCard dataCard = DataCards.card(groupId, conn.identity().peerId(), clock.instant(), Duration.ofHours(1),
+        AssetCard dataCard = SchemaCard.card(groupId, conn.identity().peerId(), clock.instant(), Duration.ofHours(1),
                 "Order", "An order", TypedOrders.REF, "zBundle", bundle.toBytes().length, List.of(), List.of("id"), Map.of());
         conn.discovery().publish(new ai.badmonkey.agentspaces.identity.AdvertisementSigner().sign(dataCard, conn.identity()));
         tickAll(4);
@@ -136,12 +136,12 @@ class TypedResultTrustTest {
         assertThat(fetched.get().fromCache()).as("the forgery is not a cache hit").isFalse();
         assertThat(fetched.get().items()).extracting(Item::key).containsExactly("1", "3");
 
-        // the reader resolves the data card from the group, local first, and checks the result against it
-        DataCards cards = new DataCards(agent.discovery(), root -> Optional.ofNullable(swarm.get(root)));
+        // the reader resolves the schema card from the group, local first, and checks the result against it
+        SchemaCards cards = new SchemaCards(agent.discovery(), root -> Optional.ofNullable(swarm.get(root)));
         assertThat(cards.check(fetched.get().result(), card, conn.identity().peerId())).isEmpty();
         assertThat(cards.resolve(TypedOrders.REF)).isPresent();
         // the forged result, read raw from the space, fails the issuer check
         assertThat(cards.check(fetched.get().result(), card, evil.identity().peerId()))
-                .extracting(DataCards.Finding::kind).containsExactly("issuer");
+                .extracting(SchemaCards.Finding::kind).containsExactly("issuer");
     }
 }

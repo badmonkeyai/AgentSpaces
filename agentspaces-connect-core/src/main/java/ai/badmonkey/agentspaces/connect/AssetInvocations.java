@@ -99,10 +99,10 @@ public final class AssetInvocations {
      *                     rule that refused) and {@code detail} on an error
      * @param error        the appendix F error code when {@code ok} is false;
      *                     {@code null} on success
-     * @param schema       the data card the written item follows; {@code null} when the
+     * @param schema       the schema the written item follows; {@code null} when the
      *                     operation wrote no typed record
      * @param item         the record as written, with its new revision
-     *                     (srad/a2ui-remix.md RMX-T-03); {@code null} when none
+     *                     (SPEC §6.1a); {@code null} when none
      */
     public record AssetInvocationResult(int v, String invocationId, String asset, String operation,
                                         boolean ok, Map<String, String> result, String error,

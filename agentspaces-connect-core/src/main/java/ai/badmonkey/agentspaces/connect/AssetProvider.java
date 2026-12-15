@@ -59,7 +59,7 @@ public interface AssetProvider {
     QueryResult query(String asset, Map<String, String> parameters);
 
     /**
-     * Answers one query with typed items (srad/a2ui-remix.md §6.3.4, RMX-T-02), for an asker whose
+     * Answers one query with typed items (SPEC §6.1a), for an asker whose
      * {@code DataQuery} names {@code items} in {@code accepts}. The {@link ConnectorRuntime} calls it
      * only for such an asker, and writes text rows from {@link #query} for every other. A provider
      * that answers typed returns the schema its items follow, the items, and the page; the default
@@ -73,6 +73,32 @@ public interface AssetProvider {
      */
     default ItemsResult queryItems(String asset, Map<String, String> parameters) {
         return null;
+    }
+
+    /**
+     * Answers one typed query in the schema the asker named (SPEC §6.1a, srad/a2ui-remix.md §6.3.6 L4): {@code accepts}
+     * named {@code schema:<iri>@<version>}, one of the schemas the asset's data card lists in {@code conformsTo}. The
+     * {@link ConnectorRuntime} calls this form when the asker named a schema, and {@link #queryItems(String, Map)} when it
+     * named none, which a provider answers in the first schema of its {@code conformsTo}.
+     *
+     * <p>A provider that answers in several schemas overrides this. The default suits a provider of one schema: it
+     * answers as {@link #queryItems(String, Map)} does when that answer is in the named schema (by IRI and version), and
+     * refuses with {@code unknown-schema} otherwise, also when the provider answers no typed items.
+     *
+     * @param asset      the asset name from the card
+     * @param parameters the query parameters
+     * @param schema     the schema the asker named, with no digest
+     * @return the typed answer, or a refusal with {@link DataQueryEntries#UNKNOWN_SCHEMA}; never {@code null}
+     */
+    default ItemsResult queryItems(String asset, Map<String, String> parameters, DataQueryEntries.SchemaRef schema) {
+        java.util.Objects.requireNonNull(schema, "schema");
+        ItemsResult typed = queryItems(asset, parameters);
+        if (typed != null && typed.schema().iri().equals(schema.iri()) && typed.schema().version().equals(schema.version())) {
+            return typed;
+        }
+        return ItemsResult.failed(schema, DataQueryEntries.UNKNOWN_SCHEMA, "the asset " + asset + " answers in "
+                + (typed == null ? "text rows only" : typed.schema().iri() + "@" + typed.schema().version())
+                + ", not in " + schema.iri() + "@" + schema.version());
     }
 
     /**
@@ -160,7 +186,7 @@ public interface AssetProvider {
         }
 
         /**
-         * Returns a successful result carrying the record as written (srad/a2ui-remix.md RMX-T-03),
+         * Returns a successful result carrying the record as written (SPEC §6.1a),
          * such as a create or an update with its new revision.
          */
         public static InvokeResult written(Map<String, String> result, DataQueryEntries.SchemaRef schema,
@@ -175,15 +201,15 @@ public interface AssetProvider {
     }
 
     /**
-     * One typed query's answer (srad/a2ui-remix.md §6.3.4).
+     * One typed query's answer (SPEC §6.1a).
      *
-     * @param schema    the data card the items follow
+     * @param schema    the schema the items follow (a schema card its data card names)
      * @param items     the items
      * @param page      the keyset paging, or {@code null} when the provider pages nothing
      * @param asOf      the source time the answer reflects, or {@code null} when unknown
      * @param error     an error message when the query could not be answered, else {@code null}
      * @param errorCode the error's code ({@code unknown-parameter}, {@code invalid-filter},
-     *                  {@code invalid}, {@code too-large}, ...), empty when none
+     *                  {@code invalid}, {@code too-large}, {@code unknown-schema}, ...), empty when none
      */
     record ItemsResult(DataQueryEntries.SchemaRef schema, List<DataQueryEntries.Item> items,
                        DataQueryEntries.Page page, Instant asOf, String error, String errorCode) {

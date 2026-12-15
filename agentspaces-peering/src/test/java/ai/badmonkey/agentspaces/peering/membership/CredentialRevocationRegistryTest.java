@@ -79,6 +79,25 @@ class CredentialRevocationRegistryTest {
         return sign(issuer, target, reason, clock.instant(), null);
     }
 
+    /** A listener taken off hears nothing more; the others still do (srad/authorization.md D64). */
+    @Test
+    void aRemovedListenerHearsNoLaterRevocation() {
+        CredentialRevocationRegistry registry = registry();
+        List<CredentialRevocation> removed = new ArrayList<>();
+        java.util.function.Consumer<CredentialRevocation> listener = removed::add;
+        registry.addListener(listener);
+        assertThat(registry.listenerCount()).isEqualTo(2);
+        registry.accept(sign(founder, CredentialRevocation.Target.joinCredential(Digests.sha256(new byte[] {5})),
+                CredentialRevocation.RETIRED));
+        assertThat(registry.removeListener(listener)).isTrue();
+        assertThat(registry.removeListener(listener)).as("removing twice is safe").isFalse();
+        assertThat(registry.listenerCount()).isEqualTo(1);
+        registry.accept(sign(founder, CredentialRevocation.Target.joinCredential(Digests.sha256(new byte[] {6})),
+                CredentialRevocation.RETIRED));
+        assertThat(removed).hasSize(1);
+        assertThat(fired).hasSize(2);
+    }
+
     @Test
     void anAgentIsRevocableByItsOwnPeerOrTheFounderAndNobodyElse() {
         CredentialRevocation.Target target = CredentialRevocation.Target.agent(agent);

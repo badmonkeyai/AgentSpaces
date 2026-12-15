@@ -33,6 +33,7 @@ import ai.badmonkey.agentspaces.connect.AssetInvocations.AssetInvocationResult;
 import ai.badmonkey.agentspaces.connect.DataQueryEntries.AssetChange;
 import ai.badmonkey.agentspaces.connect.DataQueryEntries.DataQuery;
 import ai.badmonkey.agentspaces.connect.DataQueryEntries.DataResult;
+import ai.badmonkey.agentspaces.connect.DataQueryEntries.SchemaRef;
 import ai.badmonkey.agentspaces.discovery.DiscoveryService;
 import ai.badmonkey.agentspaces.identity.AdvertisementSigner;
 import ai.badmonkey.agentspaces.identity.PeerIdentity;
@@ -152,6 +153,14 @@ public final class ConnectorRuntime implements AutoCloseable {
     public static final Duration FAILURE_RESULT_LEASE = Duration.ofSeconds(30);
     /** The take lease of a query this connector answers (srad/agentspaces-event-loop.md §3.11). */
     public static final Duration QUERY_TAKE_LEASE = Duration.ofMinutes(1);
+    /** How many times a query is answered again when its asset changed while it was answered (§10.22). */
+    private static final int ANSWER_RETRIES = 3;
+    /**
+     * srad/a2ui-remix.md §10.22: each asset's change count, bumped by {@link #withdrawResults(String)}. An answer notes
+     * it before it reads the source and looks again once its result is registered: a change that landed in between
+     * found nothing yet to withdraw, so the answer withdraws its own result and answers again.
+     */
+    private final Map<String, java.util.concurrent.atomic.AtomicLong> changesByAsset = new ConcurrentHashMap<>();
     private volatile Duration invokeLease = DEFAULT_INVOKE_LEASE;
     private volatile Duration invocationRetention = Duration.ofHours(24);
     private volatile boolean running = true;
@@ -350,6 +359,7 @@ public final class ConnectorRuntime implements AutoCloseable {
      * @return how many results were withdrawn
      */
     public int withdrawResults(String asset) {
+        changes(asset).incrementAndGet(); // before the removal: an answer registering meanwhile sees it (§10.22)
         List<Issued> held = resultsByAsset.remove(asset);
         if (held == null) {
             return 0;
@@ -456,7 +466,7 @@ public final class ConnectorRuntime implements AutoCloseable {
         return executed.get();
     }
 
-    /** Queries answered with typed items (srad/a2ui-remix.md RMX-T-02), a subset of {@link #executed()}. */
+    /** Queries answered with typed items (SPEC §6.1a), a subset of {@link #executed()}. */
     public int typedAnswers() {
         return typedAnswers.get();
     }
@@ -582,10 +592,26 @@ public final class ConnectorRuntime implements AutoCloseable {
                 dataSpace.complete(taken);
                 return;
             }
+            long seen = changes(query.asset()).get(); // before the read of the source (§10.22)
             DataResult answer = negotiate(query, hash);
             executed.incrementAndGet();
             EntryHandle handle = dataSpace.complete(taken, answer, Lease.of(freshness));
-            track(query.asset(), handle, freshness);
+            Issued issued = track(query.asset(), handle, freshness);
+            // srad/a2ui-remix.md §10.22: a change that landed between the read and the registration withdrew nothing
+            // of this answer, which would then serve every identical query for its whole lease. Withdraw it and
+            // answer again, a bounded number of times.
+            for (int retry = 1; issued != null && changes(query.asset()).get() != seen; retry++) {
+                if (retry > ANSWER_RETRIES) {
+                    LOG.log(System.Logger.Level.WARNING, "asset " + query.asset() + " changed while each of its last "
+                            + (ANSWER_RETRIES + 1) + " answers was read; the last stands until the next change withdraws it");
+                    break;
+                }
+                untrack(query.asset(), issued);
+                seen = changes(query.asset()).get();
+                answer = negotiate(query, hash);
+                executed.incrementAndGet();
+                issued = track(query.asset(), dataSpace.write(answer, Lease.of(freshness)), freshness);
+            }
         } catch (RuntimeException e) {
             LOG.log(System.Logger.Level.WARNING,
                     "query failed for asset " + query.asset(), e);
@@ -600,12 +626,37 @@ public final class ConnectorRuntime implements AutoCloseable {
     }
 
     /**
-     * srad/a2ui-remix.md §6.3.4 (RMX-T-02): typed items when the asker accepts them and the provider
+     * SPEC §6.1a: typed items when the asker accepts them and the provider
      * answers typed, text rows otherwise. Rows are written only for an asker that accepts no other
      * form, so a typed answer carries none; an asker that accepts items from a provider that answers
      * only text gets the rows under its own hash.
      */
     private DataResult negotiate(DataQuery query, String hash) {
+        // srad/a2ui-remix.md §6.3.6 L4: accepts may name one of the data card's schemas as schema:<iri>@<version>. The
+        // answer is in that schema, or a refusal with unknown-schema; a schema the card does not list in conformsTo is
+        // refused before the provider runs. The entry asks for typed items, so it implies items.
+        java.util.Optional<SchemaRef> wanted;
+        try {
+            wanted = query.acceptedSchema();
+        } catch (IllegalArgumentException malformed) {
+            return refused(query, hash, new SchemaRef("", "", ""), malformed.getMessage());
+        }
+        if (wanted.isPresent()) {
+            SchemaRef schema = wanted.get();
+            AssetCard card = cardsByAsset.get(query.asset());
+            if (card != null && DataCard.of(card).conformsTo().stream()
+                    .noneMatch(r -> r.iri().equals(schema.iri()) && r.version().equals(schema.version()))) {
+                return refused(query, hash, schema, "the asset " + query.asset() + " conforms to "
+                        + DataCard.format(DataCard.of(card).conformsTo()) + ", not to " + schema.iri() + "@" + schema.version());
+            }
+            AssetProvider.ItemsResult typed = provider.queryItems(query.asset(), query.parameters(), schema);
+            if (typed == null) {
+                return refused(query, hash, schema, "the asset " + query.asset() + " answers no typed items");
+            }
+            typedAnswers.incrementAndGet();
+            return new DataResult(hash, query.asset(), java.util.List.of(), typed.error(), connectorName,
+                    typed.schema(), typed.items(), typed.page(), typed.asOf(), typed.errorCode());
+        }
         if (query.acceptsItems()) {
             AssetProvider.ItemsResult typed = provider.queryItems(query.asset(), query.parameters());
             if (typed != null) {
@@ -616,6 +667,13 @@ public final class ConnectorRuntime implements AutoCloseable {
         }
         AssetProvider.QueryResult result = provider.query(query.asset(), query.parameters());
         return new DataResult(hash, query.asset(), result.rows(), result.error(), connectorName);
+    }
+
+    /** A typed refusal with {@code unknown-schema} (L4), naming the schema the asker asked for. */
+    private DataResult refused(DataQuery query, String hash, SchemaRef schema, String why) {
+        typedAnswers.incrementAndGet();
+        return new DataResult(hash, query.asset(), java.util.List.of(), why, connectorName, schema, java.util.List.of(),
+                null, null, DataQueryEntries.UNKNOWN_SCHEMA);
     }
 
     /**
@@ -639,16 +697,38 @@ public final class ConnectorRuntime implements AutoCloseable {
         }
     }
 
-    private void track(String asset, EntryHandle handle, Duration lease) {
+    private Issued track(String asset, EntryHandle handle, Duration lease) {
         if (handle == null) {
-            return;
+            return null;
         }
         Instant now = clock.instant();
+        Issued mine = new Issued(handle, now.plus(lease));
         List<Issued> held = resultsByAsset.computeIfAbsent(asset, a -> new ArrayList<>());
         synchronized (held) {
             held.removeIf(issued -> !issued.until().isAfter(now));
-            held.add(new Issued(handle, now.plus(lease)));
+            held.add(mine);
         }
+        return mine;
+    }
+
+    /** Withdraws one result this connector registered, already withdrawn or not (cancel is idempotent). */
+    private void untrack(String asset, Issued issued) {
+        try {
+            issued.handle().cancel();
+        } catch (RuntimeException lapsed) {
+            // The lease lapsed meanwhile; nothing to withdraw.
+        }
+        List<Issued> held = resultsByAsset.get(asset);
+        if (held != null) {
+            synchronized (held) {
+                held.remove(issued);
+            }
+        }
+    }
+
+    /** The asset's change count (§10.22). */
+    private java.util.concurrent.atomic.AtomicLong changes(String asset) {
+        return changesByAsset.computeIfAbsent(asset, a -> new java.util.concurrent.atomic.AtomicLong());
     }
 
     private void completeQuietly(TakenEntry<DataQuery> taken) {

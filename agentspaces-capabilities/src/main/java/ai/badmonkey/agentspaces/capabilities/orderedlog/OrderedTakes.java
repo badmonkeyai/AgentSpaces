@@ -342,6 +342,25 @@ public final class OrderedTakes {
     }
 
     /**
+     * Refuses a take whose claims this coordinator could never adopt (owner-approved, 2026-12-14): a coordinator
+     * built with an agent name adopts a decided claim as the space's writer, so a name other than the writer's
+     * commits claims that nobody adopts and holds each entry for its whole lease. It fails here, before any claim
+     * reaches the log. A coordinator that only applies the log never takes, so it is not refused.
+     */
+    private void requireAdoptable() {
+        if (holderIdentity != null) {
+            return; // adopts as the holder it signs as
+        }
+        Optional<ai.badmonkey.agentspaces.common.id.AgentId> writer = space.writer();
+        if (writer.isPresent() && !writer.get().equals(issuer)) {
+            throw new IllegalStateException("this ordered-take coordinator claims as " + issuer.encoded()
+                    + " but the space " + space.name() + " writes as " + writer.get().encoded()
+                    + ", so a decided claim could never be adopted; build it with the writer's local name, or"
+                    + " with the holder's identity (OrderedTakes.over(..., agentIdentity, ...)) on that agent's view");
+        }
+    }
+
+    /**
      * Takes one matching entry with exactly-once semantics: submit a signed claim
      * through the log, wait for commitment, and adopt the entry when this agent's
      * claim was the first committed for the entry's current generation.
@@ -363,6 +382,7 @@ public final class OrderedTakes {
                                             Duration timeout) {
         Objects.requireNonNull(template, "template");
         Objects.requireNonNull(takeLease, "takeLease");
+        requireAdoptable();
         // Every wait on the space's time source (EL-W-01, decision 12): the deadline, the attempt window and the
         // wait between scans, so a virtual source releases them on its advance and the scenarios get hard bounds.
         ai.badmonkey.agentspaces.common.time.TimeSource waits = ai.badmonkey.agentspaces.common.time.Waits.base(clock);

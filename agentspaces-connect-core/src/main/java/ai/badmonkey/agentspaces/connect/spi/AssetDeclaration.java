@@ -80,9 +80,16 @@ public record AssetDeclaration(Source source, List<Query> queries, List<Operatio
         }
     }
 
-    /** A static asset and the method that answers it; empty strings and a null freshness take the binder's defaults. */
+    /**
+     * A static asset and the method that answers it; empty strings and a null freshness take the binder's defaults.
+     *
+     * @param typed  whether it answers typed items (SPEC §6.1a); a named schema or a method returning an
+     *               {@code ItemsResult} answers typed without it
+     * @param schema the items' schema, {@code <iri>} or {@code <iri>@<version>}; empty for the card's URI
+     * @param key    the field that keys each item; empty for {@code key}, else {@code id}, else the position
+     */
     public record Query(Method method, String name, String description, String shape, String uri, Duration freshness,
-                        int maxRows, List<Parameter> parameters) {
+                        int maxRows, List<Parameter> parameters, boolean typed, String schema, String key) {
         public Query {
             Objects.requireNonNull(method, "method");
             Objects.requireNonNull(name, "name");
@@ -90,6 +97,14 @@ public record AssetDeclaration(Source source, List<Query> queries, List<Operatio
             shape = shape == null ? "" : shape;
             uri = uri == null ? "" : uri;
             parameters = List.copyOf(parameters);
+            schema = schema == null ? "" : schema.strip();
+            key = key == null ? "" : key.strip();
+        }
+
+        /** A query that answers text rows only, the form before typed results. */
+        public Query(Method method, String name, String description, String shape, String uri, Duration freshness,
+                     int maxRows, List<Parameter> parameters) {
+            this(method, name, description, shape, uri, freshness, maxRows, parameters, false, "", "");
         }
     }
 

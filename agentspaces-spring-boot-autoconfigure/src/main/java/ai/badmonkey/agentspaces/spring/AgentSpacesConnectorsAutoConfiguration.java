@@ -18,7 +18,9 @@ package ai.badmonkey.agentspaces.spring;
 import ai.badmonkey.agentspaces.agent.AgentSpaces;
 import ai.badmonkey.agentspaces.api.space.Space;
 import ai.badmonkey.agentspaces.connect.ConnectorBinder;
+import ai.badmonkey.agentspaces.connect.AssetProvider;
 import ai.badmonkey.agentspaces.connect.ConnectorRuntime;
+import ai.badmonkey.agentspaces.connect.SchemaCards;
 import ai.badmonkey.agentspaces.connect.DataSpaces;
 import ai.badmonkey.agentspaces.connect.annotation.AssetSource;
 import ai.badmonkey.agentspaces.identity.PeerIdentity;
@@ -74,6 +76,8 @@ public class AgentSpacesConnectorsAutoConfiguration {
         private final Supplier<InstantSource> clock;
         private final Map<String, Object> sources = new LinkedHashMap<>();
         private final List<ConnectorRuntime> runtimes = new ArrayList<>();
+        /** srad/a2ui-remix.md D23 (§10.17): the schema cards of the sources' typed assets, a runtime per typed source. */
+        private final List<ConnectorRuntime> schemaCards = new ArrayList<>();
         private volatile boolean running;
 
         DeclaredConnectors(Supplier<AgentSpacesProperties> properties, Supplier<AgentSpaces> spaces, Supplier<PeerIdentity> identity,
@@ -114,10 +118,22 @@ public class AgentSpacesConnectorsAutoConfiguration {
             for (Map.Entry<String, Object> e : sources.entrySet()) {
                 AssetSource source = source(e.getValue().getClass());
                 AgentSpaces.GroupContext group = group(e.getKey(), source.group());
-                ConnectorRuntime runtime = new ConnectorRuntime(data(group, settings.getDataSpace(), source.name()), group.discovery(), identity.get(),
-                        source.name(), ConnectorBinder.bind(e.getValue()), group.runtime().id(), clock.get(), settings.getRefresh());
+                Space data = data(group, settings.getDataSpace(), source.name());
+                AssetProvider provider = ConnectorBinder.bind(e.getValue());
+                ConnectorRuntime runtime = new ConnectorRuntime(data, group.discovery(), identity.get(),
+                        source.name(), provider, group.runtime().id(), clock.get(), settings.getRefresh());
                 runtime.start();
                 runtimes.add(runtime);
+                // srad/a2ui-remix.md D23 (§10.17), as a platform connector host does: the schemas the source's typed assets
+                // conform to are published and answered as schema cards by a runtime beside the source's, on the same
+                // peer and data space, so a reader resolves the data card's conformsTo by query
+                if (!SchemaCards.Source.of(provider).isEmpty()) {
+                    ConnectorRuntime schemas = new ConnectorRuntime(data, group.discovery(), identity.get(), source.name() + "-schemas",
+                            SchemaCards.Server.of((SchemaCards.Source) provider, settings.getRefresh().multipliedBy(3)),
+                            group.runtime().id(), clock.get(), settings.getRefresh());
+                    schemas.start();
+                    schemaCards.add(schemas);
+                }
             }
             running = true;
         }
@@ -153,12 +169,21 @@ public class AgentSpacesConnectorsAutoConfiguration {
             return List.copyOf(runtimes);
         }
 
+        /** The runtimes that serve the typed sources' schema cards (D23), one per source with a typed asset. */
+        public synchronized List<ConnectorRuntime> schemaCards() {
+            return List.copyOf(schemaCards);
+        }
+
         @Override
         public synchronized void stop() {
             for (ConnectorRuntime r : runtimes) {
                 r.close();
             }
             runtimes.clear();
+            for (ConnectorRuntime r : schemaCards) {
+                r.close();
+            }
+            schemaCards.clear();
             running = false;
         }
 

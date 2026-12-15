@@ -34,7 +34,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * An {@code orders} asset that answers typed (srad/a2ui-remix.md §6.3.4): a decimal amount, a date,
+ * An {@code orders} asset that answers typed (SPEC §6.1a): a decimal amount, a date,
  * an integer quantity and a boolean, under a data card's schema; text rows for askers that accept
  * nothing else. Shared by the typed-result tests and the cross-language tests.
  */
@@ -44,14 +44,14 @@ final class TypedOrders implements AssetProvider {
     static final String VERSION = "1";
 
     /** The canonical JSON Schema 2020-12 document of an order. */
-    static final Map<String, Object> SCHEMA = DataCards.parse("""
+    static final Map<String, Object> SCHEMA = SchemaCards.parse("""
             {"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://example.com/schemas/Order",
              "title":"Order","type":"object","required":["id","region","amount"],
              "properties":{"id":{"type":"string"},"region":{"type":"string"},
                "amount":{"type":"string","format":"decimal"},"placed":{"type":"string","format":"date"},
                "qty":{"type":"integer"},"paid":{"type":"boolean"}}}""");
 
-    static final SchemaRef REF = new SchemaRef(IRI, VERSION, DataCards.digest(SCHEMA));
+    static final SchemaRef REF = new SchemaRef(IRI, VERSION, SchemaCards.digest(SCHEMA));
 
     record Order(String id, String region, BigDecimal amount, LocalDate placed, long qty, boolean paid) {
     }
@@ -76,7 +76,8 @@ final class TypedOrders implements AssetProvider {
         access.put("query", "aspace:cap/data-query");
         access.put("parameters", "where.region,limit");
         if (typed) {
-            access.put(DataQueryEntries.RESULTS, DataQueryEntries.ITEMS);
+            // the data card (D23): it answers items conforming to the order schema, named without a digest pin
+            DataCard.declare(access, new SchemaRef(IRI, VERSION, ""));
         }
         return List.of(new AssetCard("aspace://" + group.value() + "/asset/orders", issuer, group, now,
                 Duration.ofMinutes(15), "orders", "postgres://ops/public.orders", "Customer orders",

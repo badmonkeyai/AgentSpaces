@@ -174,6 +174,23 @@ public final class CredentialRevocationRegistry implements ReconcilableState {
     }
 
     /**
+     * Takes a listener off again, as {@code PeerNode.offCredentialHints} does for hint listeners: a layer that stops
+     * while the group lives on (a group's warrants, srad/authorization.md D64) must deregister what it registered, or
+     * the registry keeps it and everything it captured for the group's life.
+     *
+     * @param listener the listener given to {@link #addListener}
+     * @return true when the listener was registered and is now gone
+     */
+    public boolean removeListener(Consumer<CredentialRevocation> listener) {
+        return listeners.remove(Objects.requireNonNull(listener, "listener"));
+    }
+
+    /** The number of listeners registered, for lifecycle tests that count what a stopped layer leaves behind. */
+    public int listenerCount() {
+        return listeners.size();
+    }
+
+    /**
      * The record held for a target.
      *
      * @param target the target

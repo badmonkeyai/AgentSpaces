@@ -27,6 +27,14 @@ import java.lang.annotation.Target;
  * {@link Params} takes any parameter, and its card lists none. The method returns the rows: a {@code QueryResult}, or a
  * list, stream, iterable or array of maps, records or beans, each value rendered as text; one map, record or bean is
  * one row. An {@link IllegalArgumentException} it throws refuses the query with its message.
+ *
+ * <p><b>Typed results</b> (SPEC §6.1a). A query that is {@link #typed()}, names a {@link #schema()}, or returns an
+ * {@code AssetProvider.ItemsResult} also answers typed items to an asker that accepts them. Its card then lists
+ * {@code results=items}, and {@code schema=<iri>@<version>} when the schema is known before a query runs. Each map,
+ * record or bean becomes one item whose values keep their types under the value rules ({@code TypedValues}); an
+ * {@code Item} the method returns is kept as is. The schema is derived from the element type the method declares
+ * (a record's components, a bean's getters), unless the method returns an {@code ItemsResult}, which names its own.
+ * Text askers get the same rows as before.
  */
 @Documented
 @Retention(RetentionPolicy.RUNTIME)
@@ -49,4 +57,23 @@ public @interface AssetQuery {
 
     /** The most rows one query returns: a larger {@code limit} is capped to it, as the JDBC connector caps. */
     int maxRows() default 1000;
+
+    /**
+     * Whether the asset answers typed items to an asker that accepts them (SPEC §6.1a). A query that names a
+     * {@link #schema()} or returns an {@code ItemsResult} answers typed without it.
+     */
+    boolean typed() default false;
+
+    /**
+     * The schema of the items, as {@code <iri>} or {@code <iri>@<version>}; implies {@link #typed()}. The binder derives
+     * the schema document from the element type under this IRI; the version is the one named here, or the first 12 hex
+     * digits of the document's digest. Empty: the card's URI is the IRI.
+     */
+    String schema() default "";
+
+    /**
+     * The field whose value keys each item, as its identity. Empty: the field {@code key}, else {@code id}, else the
+     * item's position in the answer.
+     */
+    String key() default "";
 }

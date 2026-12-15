@@ -43,9 +43,9 @@ public interface MaterializingAssetProvider extends AssetProvider {
      *              document id, a message offset); free-form
      * @param row   the changed record, normalized to the shape the card
      *              declares; column name to value
-     * @param schema the data card the item follows, or {@code null} for a text-only change
+     * @param schema the schema the item follows (its schema card), or {@code null} for a text-only change
      * @param item   the changed record as a typed item, a tombstone for a delete, or
-     *               {@code null} for a text-only change (srad/a2ui-remix.md RMX-T-03)
+     *               {@code null} for a text-only change (SPEC §6.1a)
      * @param op     {@code upsert} or {@code delete}; empty for a text-only change
      */
     record Change(String asset, String key, Map<String, String> row,

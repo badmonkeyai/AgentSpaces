@@ -53,7 +53,7 @@ class ProvedDelegationBoundsTest {
     /** The delegation subjects the group revoked. */
     private final Set<String> revoked = new HashSet<>();
     private final WarrantsIndex index = new WarrantsIndex(f.group, f.founder.peerId(), peer -> false,
-            present::contains, revoked::contains);
+            present::contains, proof -> revoked.contains(proof.subject()));
     private final String delegation = WarrantRules.delegationSubject(hash(42));
 
     ProvedDelegationBoundsTest() {

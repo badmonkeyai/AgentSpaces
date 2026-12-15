@@ -55,7 +55,7 @@ import static ai.badmonkey.agentspaces.api.space.Matchers.eq;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Mixed fleets degrade to text (srad/a2ui-remix.md RMX-Q-REL-07): a peer of the previous release
+ * Mixed fleets degrade to text (SPEC §6.1a): a peer of the previous release
  * runs the records as they were, through a schema registry that names its own record classes by the
  * wire names of {@link DataQueryEntries}, so its bytes are a 0.7.0 peer's bytes. A typed asker served
  * by an old provider, and an old asker served by a typed provider, both get text rows, with no error.

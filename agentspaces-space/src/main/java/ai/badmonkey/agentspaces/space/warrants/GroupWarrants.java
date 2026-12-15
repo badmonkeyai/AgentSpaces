@@ -16,6 +16,7 @@
 
 package ai.badmonkey.agentspaces.space.warrants;
 
+import ai.badmonkey.agentspaces.api.ad.CredentialRevocation;
 import ai.badmonkey.agentspaces.api.ad.GroupAdvertisement;
 import ai.badmonkey.agentspaces.api.space.Lease;
 import ai.badmonkey.agentspaces.api.space.Template;
@@ -46,6 +47,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 
 /**
  * One warranted group on one node (srad/authorization.md §3.7, §6.2; AZ-J-01 to J-09, J-06, AZ-M-13): the group's
@@ -81,6 +83,9 @@ public final class GroupWarrants implements AutoCloseable {
     private final List<RoleGrant> sourced;
     private final List<String> credentialHints;
     private final BiConsumer<PeerId, Map<String, String>> hintListener = this::onHints;
+    private final Consumer<CredentialRevocation> revocationListener = this::onRevocation;
+    private volatile AutoCloseable leaveListener;
+    private volatile boolean closed;
     private final AutoCloseable indexListener;
     private volatile ReplicatedSpace space;
     private volatile String publishedHint;
@@ -96,7 +101,7 @@ public final class GroupWarrants implements AutoCloseable {
         this.clock = clock;
         GroupAdvertisement ad = runtime.advertisement();
         this.index = new WarrantsIndex(runtime.id(), ad.issuer(), peer -> runtime.revocations().revoked(peer),
-                this::inView, this::delegationRevoked);
+                this::inView, this::proofRevoked);
         this.sourced = List.copyOf(sourced);
         long now = clock.millis();
         index.offerHint(this.sourced, now);
@@ -110,17 +115,36 @@ public final class GroupWarrants implements AutoCloseable {
         return peer.equals(identity.peerId()) || runtime.membership().member(peer).isPresent();
     }
 
-    /** Whether the group revoked the delegation a {@code delegation:<hash>} subject names (D64: never kept). */
-    private boolean delegationRevoked(String subject) {
-        if (subject == null || !subject.startsWith(WarrantRules.DELEGATION_PREFIX)) {
+    /**
+     * Whether the group revoked what a proof stands on (D64: never kept): the delegation its {@code delegation:<hash>}
+     * subject names, or the delegated credential that proved it.
+     */
+    private boolean proofRevoked(WarrantsIndex.ProvedDelegation proof) {
+        return revokedHex(proof.subject().startsWith(WarrantRules.DELEGATION_PREFIX)
+                ? proof.subject().substring(WarrantRules.DELEGATION_PREFIX.length()) : null)
+                || revokedHex(proof.credentialHex());
+    }
+
+    private boolean revokedHex(String hex) {
+        if (hex == null) {
             return false;
         }
         try {
-            return runtime.credentialRevocations().joinCredentialRevoked(
-                    HexFormat.of().parseHex(subject.substring(WarrantRules.DELEGATION_PREFIX.length())));
+            return runtime.credentialRevocations().joinCredentialRevoked(HexFormat.of().parseHex(hex));
         } catch (IllegalArgumentException notHex) {
             return false;
         }
+    }
+
+    /**
+     * A join credential or a delegation was revoked (D64): the proofs it ends go at once, and the view's move re-judges
+     * what was admitted or refused under them (AZ-J-07), with no wait for a hint, a grant change or the tick.
+     */
+    private void onRevocation(CredentialRevocation revocation) {
+        if (closed || !CredentialRevocation.Target.JOIN_CREDENTIAL.equals(revocation.target().kind())) {
+            return;
+        }
+        index.sweepDelegations(clock.millis());
     }
 
     /**
@@ -223,6 +247,8 @@ public final class GroupWarrants implements AutoCloseable {
         GroupWarrants warrants = new GroupWarrants(node, runtime, identity, clock,
                 sourced == null ? List.of() : sourced, List.copyOf(hints));
         node.onCredentialHints(warrants.hintListener); // hears every member already held, then each change
+        runtime.credentialRevocations().addListener(warrants.revocationListener); // D64: a revocation drops at once
+        warrants.leaveListener = runtime.onClose(warrants::close); // leaving the group closes its warrants
         return warrants;
     }
 
@@ -523,9 +549,13 @@ public final class GroupWarrants implements AutoCloseable {
             if (proof == null || runtime.credentialRevocations().joinCredentialRevoked(proof.hash())) {
                 continue;
             }
+            byte[] credentialHash = JoinCredentials.hash(credential);
+            if (runtime.credentialRevocations().joinCredentialRevoked(credentialHash)) {
+                continue; // D64: the credential itself revoked proves nothing either
+            }
             out.add(new WarrantsIndex.ProvedDelegation(
                     WarrantRules.DELEGATION_PREFIX + HexFormat.of().formatHex(proof.hash()), proof.notAfter(),
-                    proof.founder() ? null : proof.signerKeyHex()));
+                    proof.founder() ? null : proof.signerKeyHex(), HexFormat.of().formatHex(credentialHash)));
         }
         return out;
     }
@@ -610,9 +640,15 @@ public final class GroupWarrants implements AutoCloseable {
 
     @Override
     public void close() {
+        closed = true;
         node.offCredentialHints(hintListener);
+        runtime.credentialRevocations().removeListener(revocationListener); // D64: nothing left in the registry
         runtime.gossip().streamGate(null);
         try {
+            AutoCloseable leave = leaveListener;
+            if (leave != null) {
+                leave.close();
+            }
             indexListener.close();
             AutoCloseable r = renewer;
             if (r != null) {

@@ -92,6 +92,14 @@ class ContentRelaySitesTest {
             assertThat(fetch.progress().bytesBySource()).containsKey(b1.node().peerId());
 
             String kind = "PIPE_DATA:" + Content.TYPE;
+            // A relay counts a frame after its send returns (PeerNode's relay forward), so the last piece can reach kit-a1,
+            // and the fetch complete, before relay-b has counted it: the core gate of 2026-12-14 under load read relay-b
+            // exactly one frame short while relay-a and hq held the full count. Wait, bounded, for every relay's count.
+            long until = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (System.nanoTime() < until && List.of(ra, hq, rb).stream().anyMatch(relay ->
+                    relay.node().relayBytesByKind(relay.runtime().id()).getOrDefault(kind, 0L) < tiles.length)) {
+                Thread.sleep(20);
+            }
             StringBuilder carried = new StringBuilder();
             for (ContentSwarmFleet.Peer relay : List.of(ra, hq, rb)) {
                 Map<String, Long> byKind = relay.node().relayBytesByKind(relay.runtime().id());
@@ -102,7 +110,9 @@ class ContentRelaySitesTest {
             assertThat(a1.runtime().hopsTo(b1.node().peerId())).as("the path stayed pinned").isEqualTo(3);
             for (ContentSwarmFleet.Peer relay : List.of(ra, hq, rb)) {
                 assertThat(relay.node().relayBytesByKind(relay.runtime().id()).getOrDefault(kind, 0L))
-                        .as(relay.name() + " carried every piece").isGreaterThanOrEqualTo(tiles.length);
+                        .as(relay.name() + " carried every piece; content bytes relayed " + carried.toString().trim()
+                                + "; bytes by source " + fetch.progress().bytesBySource() + "; trace " + fetch.trace())
+                        .isGreaterThanOrEqualTo(tiles.length);
             }
         }
     }

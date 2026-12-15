@@ -636,24 +636,29 @@ public final class RaftLog implements ai.badmonkey.agentspaces.api.spi.DueCapabi
                 return;
             }
             if (votesGranted.size() > members.size() / 2) {
-                role = Role.LEADER;
-                leading = true;
-                leaderHint = self;
-                for (PeerId member : members) {
-                    nextIndex.put(member, (long) log.size() + 1);
-                    matchIndex.put(member, 0L);
-                }
-                matchIndex.put(self, (long) log.size());
-                for (PeerId member : members) {
-                    if (!member.equals(self)) {
-                        sends.add(appendFor(member));
-                    }
-                }
-                heartbeatSentLocked(mono()); // the heartbeat deadline is armed with the role (EL-T-14)
-                describeChanged();
+                becomeLeaderLocked(sends);
             }
         }
         sends.forEach(Runnable::run);
+    }
+
+    /** A candidate holding a majority of votes takes the lead: indexes reset, appends queued. Under the lock. */
+    private void becomeLeaderLocked(List<Runnable> sends) {
+        role = Role.LEADER;
+        leading = true;
+        leaderHint = self;
+        for (PeerId member : members) {
+            nextIndex.put(member, (long) log.size() + 1);
+            matchIndex.put(member, 0L);
+        }
+        matchIndex.put(self, (long) log.size());
+        for (PeerId member : members) {
+            if (!member.equals(self)) {
+                sends.add(appendFor(member));
+            }
+        }
+        heartbeatSentLocked(mono()); // the heartbeat deadline is armed with the role (EL-T-14)
+        describeChanged();
     }
 
     private void onAppendEntries(PeerId from, AppendEntries append) {
@@ -762,6 +767,12 @@ public final class RaftLog implements ai.badmonkey.agentspaces.api.spi.DueCapabi
         if (!persistTermVoteLocked(priorTerm, priorVote)) {
             role = Role.FOLLOWER;
             votesGranted.clear();
+            return;
+        }
+        // A candidate whose own vote is already a majority (a one-member log) wins at once: no reply will
+        // ever arrive to count, and without this it would stand for election every timeout and never lead.
+        if (votesGranted.size() > members.size() / 2) {
+            becomeLeaderLocked(sends);
             return;
         }
         RequestVote request = new RequestVote(term, self, log.size(), lastLogTerm());

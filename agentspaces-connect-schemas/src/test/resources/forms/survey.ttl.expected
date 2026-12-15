@@ -1,0 +1,78 @@
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+<urn:example:schema:Survey> a owl:Class ;
+    rdfs:label "Survey" .
+
+<urn:example:schema:Survey#id> a owl:DatatypeProperty ;
+    rdfs:domain <urn:example:schema:Survey> ;
+    rdfs:range xsd:string .
+
+<urn:example:schema:Survey#Shape-id> a sh:PropertyShape ;
+    sh:path <urn:example:schema:Survey#id> ;
+    sh:datatype xsd:string ;
+    sh:minCount 1 ;
+    sh:maxCount 1 .
+
+<urn:example:schema:Survey#tags> a owl:DatatypeProperty ;
+    rdfs:domain <urn:example:schema:Survey> ;
+    rdfs:range xsd:string .
+
+<urn:example:schema:Survey#Shape-tags> a sh:PropertyShape ;
+    sh:path <urn:example:schema:Survey#tags> ;
+    sh:datatype xsd:string ;
+    sh:maxCount 5 .
+
+<urn:example:schema:Survey#location> a owl:ObjectProperty ;
+    rdfs:domain <urn:example:schema:Survey> ;
+    rdfs:range <urn:example:schema:Survey#Class-location> .
+
+<urn:example:schema:Survey#Shape-location> a sh:PropertyShape ;
+    sh:path <urn:example:schema:Survey#location> ;
+    sh:class <urn:example:schema:Survey#Class-location> ;
+    sh:node <urn:example:schema:Survey#Shape-location-node> ;
+    sh:minCount 1 ;
+    sh:maxCount 1 .
+
+<urn:example:schema:Survey#photo> a owl:DatatypeProperty ;
+    rdfs:domain <urn:example:schema:Survey> ;
+    rdfs:range xsd:base64Binary .
+
+<urn:example:schema:Survey#Shape-photo> a sh:PropertyShape ;
+    sh:path <urn:example:schema:Survey#photo> ;
+    sh:datatype xsd:base64Binary ;
+    sh:maxCount 1 .
+
+<urn:example:schema:Survey#Shape> a sh:NodeShape ;
+    sh:targetClass <urn:example:schema:Survey> ;
+    sh:property <urn:example:schema:Survey#Shape-id>, <urn:example:schema:Survey#Shape-tags>, <urn:example:schema:Survey#Shape-location>, <urn:example:schema:Survey#Shape-photo> .
+
+<urn:example:schema:Survey#Class-location> a owl:Class ;
+    rdfs:label "location" .
+
+<urn:example:schema:Survey#location.lat> a owl:DatatypeProperty ;
+    rdfs:domain <urn:example:schema:Survey#Class-location> ;
+    rdfs:range xsd:double .
+
+<urn:example:schema:Survey#Shape-location.lat> a sh:PropertyShape ;
+    sh:path <urn:example:schema:Survey#location.lat> ;
+    sh:datatype xsd:double ;
+    sh:minCount 1 ;
+    sh:maxCount 1 .
+
+<urn:example:schema:Survey#location.lon> a owl:DatatypeProperty ;
+    rdfs:domain <urn:example:schema:Survey#Class-location> ;
+    rdfs:range xsd:double .
+
+<urn:example:schema:Survey#Shape-location.lon> a sh:PropertyShape ;
+    sh:path <urn:example:schema:Survey#location.lon> ;
+    sh:datatype xsd:double ;
+    sh:maxCount 1 .
+
+<urn:example:schema:Survey#Shape-location-node> a sh:NodeShape ;
+    sh:targetClass <urn:example:schema:Survey#Class-location> ;
+    sh:property <urn:example:schema:Survey#Shape-location.lat>, <urn:example:schema:Survey#Shape-location.lon> .
+

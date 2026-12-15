@@ -39,8 +39,8 @@ import java.util.Objects;
 import java.util.UUID;
 
 /**
- * The value rules of typed results (srad/a2ui-remix.md §6.3.4, RMX-T-04): the value model is
- * CBOR's, as {@link CborCodec} writes it, and the data card's schema says how to read a text.
+ * The value rules of typed results (SPEC §6.1a): the value model is
+ * CBOR's, as {@link CborCodec} writes it, and the schema its data card names (its schema card) says how to read a text.
  *
  * <ul>
  *   <li>{@code format: date}, {@code date-time}, {@code time}: RFC 3339 text; a date has no time

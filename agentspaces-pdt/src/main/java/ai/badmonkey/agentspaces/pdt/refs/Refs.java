@@ -112,7 +112,9 @@ import java.util.function.UnaryOperator;
  * delta with their retained roots as haves (S2). The writer pins and holds the
  * new root, releases the pin of the root it superseded, and cancels its own
  * superseded heads {@value #CANCEL_GRACE_MILLIS} ms later on the tick, two
- * gossip rounds, so a lagging reader still finds a base. An own head counts as
+ * gossip rounds, so a lagging reader still finds a base, and not while a version
+ * it supersedes is still live, whoever owns it, so a parent goes before its child
+ * and never becomes a head again through a cancelled successor. An own head counts as
  * superseded only while it lies below the lowest common base of the held heads
  * (the base the merge picks): a head that only an unloadable successor lists
  * stays live, and every version on a path from a head to the common base stays
@@ -2731,6 +2733,9 @@ public final class Refs implements AutoCloseable {
         long halfLife = config.headLease().toMillis() / 2;
         synchronized (state.own) {
             for (Own own : state.own.values()) {
+                if (own.supersededAtMillis != null && supersedesLive(own, live, Set.of())) {
+                    continue; // it waits for a live version it supersedes; that version's cancel is a change signal
+                }
                 due = Math.min(due, own.supersededAtMillis != null
                         ? own.supersededAtMillis + config.cancelGrace().toMillis()
                         : Math.max(own.lastRenewMillis + halfLife, own.renewalRetryAt));
@@ -2852,6 +2857,13 @@ public final class Refs implements AutoCloseable {
         synchronized (state.own) {
             owned = new ArrayList<>(state.own.values());
         }
+        // oldest first, so an own chain goes in one tick: a version cancelled here is no longer live for the next
+        Map<EntryId, Long> seqs = new HashMap<>();
+        for (Heads.Head head : live) {
+            seqs.put(head.entryId(), head.seq());
+        }
+        owned.sort(java.util.Comparator.comparingLong(o -> seqs.getOrDefault(o.handle.entryId(), Long.MAX_VALUE)));
+        Set<EntryId> cancelledNow = new HashSet<>();
         // an own head is superseded while it lies below the lowest common base of the held heads: not while it is
         // a head itself (its only successors unloadable), and not while a fork still walks through it (PD-R-03, PD-R-06)
         Set<String> cancellable = cancellable(state, live);
@@ -2865,7 +2877,10 @@ public final class Refs implements AutoCloseable {
                 own.supersededAtMillis = null;
             }
             if (own.supersededAtMillis != null) {
-                if (local - own.supersededAtMillis >= config.cancelGrace().toMillis()) {
+                // after the grace, and once no version it supersedes is live, whoever owns it: cancelled first, it
+                // would leave that version superseded through no live entry, a head again on every peer (PD-R-06)
+                if (local - own.supersededAtMillis >= config.cancelGrace().toMillis() && !supersedesLive(own, live, cancelledNow)) {
+                    cancelledNow.add(own.handle.entryId());
                     try {
                         trace("cancel-superseded", state, own.root);
                         own.handle.cancel();
@@ -2937,6 +2952,31 @@ public final class Refs implements AutoCloseable {
             }
         }
         return live;
+    }
+
+    /**
+     * Whether a version this own entry supersedes is still live: a live entry whose root the own entry names as a
+     * base, with a lower seq (a later entry for the same root, a revert, supersedes nothing of it). The own entry
+     * stays until it is gone, so a parent and its child owned by different writers go parent first, and the parent
+     * never becomes a head again because its only successor went before it (PD-R-03, PD-R-06). The displaced rule
+     * above is the same guard for an own entry a later own entry for its root replaced.
+     *
+     * @param gone the entries this tick cancelled already, no longer live
+     */
+    private static boolean supersedesLive(Own own, List<Heads.Head> live, Set<EntryId> gone) {
+        long seq = Long.MAX_VALUE;
+        for (Heads.Head head : live) {
+            if (head.entryId().equals(own.handle.entryId())) {
+                seq = head.seq();
+                break;
+            }
+        }
+        for (Heads.Head head : live) {
+            if (head.seq() < seq && own.base.contains(head.root()) && !gone.contains(head.entryId())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

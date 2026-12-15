@@ -1,0 +1,11 @@
+message Claim {
+  required binary claimId (STRING);
+  required binary amount (DECIMAL(12,2));
+  required int32 reported (DATE);
+  optional int64 updated (TIMESTAMP(MICROS,true));
+  optional int64 qty;
+  optional double score;
+  optional boolean open;
+  optional binary status (ENUM);
+  optional binary note (STRING);
+}

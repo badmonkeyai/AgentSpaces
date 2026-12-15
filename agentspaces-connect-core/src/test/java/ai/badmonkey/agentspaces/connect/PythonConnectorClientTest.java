@@ -116,7 +116,7 @@ class PythonConnectorClientTest {
             return table.query(asset, parameters);
         }
 
-        /** srad/a2ui-remix.md RMX-Q-INT-05: typed items for an asker that accepts them. */
+        /** SPEC §6.1a: typed items for an asker that accepts them. */
         @Override
         public ItemsResult queryItems(String asset, Map<String, String> parameters) {
             return typed.queryItems(asset, parameters);
@@ -207,10 +207,10 @@ class PythonConnectorClientTest {
                 Clock.systemUTC(), Duration.ofMinutes(1));
         connector.start();
         // the data card of the orders schema, so the Python agent checks the typed result's reference against it
-        DataCards.Bundle bundle = DataCards.bundle(TypedOrders.IRI, TypedOrders.VERSION, TypedOrders.SCHEMA, Map.of());
-        discovery.publish(new ai.badmonkey.agentspaces.identity.AdvertisementSigner().sign(DataCards.card(groupId,
+        SchemaCards.Bundle bundle = SchemaCards.bundle(TypedOrders.IRI, TypedOrders.VERSION, TypedOrders.SCHEMA, Map.of());
+        discovery.publish(new ai.badmonkey.agentspaces.identity.AdvertisementSigner().sign(SchemaCard.card(groupId,
                 identity.peerId(), Instant.now(), Duration.ofHours(1), "Order", "An order", TypedOrders.REF, "",
-                bundle.toBytes().length, List.of(), List.of("id"), Map.of()), identity));
+                bundle.toBytes().length, List.of(), List.of("id"), true, Map.of()), identity));   // a card served by query (D23)
         node.startTicking(Duration.ofMillis(250));
 
         worker = new ProcessBuilder(PYTHON, WORKER.toString(), "127.0.0.1", String.valueOf(port), FOUNDING, "90")
@@ -240,7 +240,7 @@ class PythonConnectorClientTest {
         assertThat(field(report, "connector")).isEqualTo(identity.peerId().value());
         assertThat(provider.table.executions()).as("one execution for two fetches").isEqualTo(1);
 
-        // srad/a2ui-remix.md RMX-Q-INT-05: the typed query through the card, read by the Python client with the
+        // SPEC §6.1a: the typed query through the card, read by the Python client with the
         // values keeping their types, its schema reference equal to the data card the agent found in the ads
         assertThat(report).contains("\"typedKeys\":[\"1\",\"3\"]").contains("\"typedRows\":0")
                 .contains("\"qty\":[2,5]").contains("\"amount\":[\"120.00\",\"45.50\"]")

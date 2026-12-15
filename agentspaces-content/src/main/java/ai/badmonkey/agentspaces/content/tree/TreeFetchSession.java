@@ -56,7 +56,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * {@link #ENDGAME_LATE_MILLIS} or twice its source's smoothed round trip) the late
  * requests are duplicated to another source once and nothing is cancelled. This includes
  * an unanswered subtree walk: a departed holder's advertisement can outlive it, and must not block
- * a live holder until the full request timeout. Walks keep the same bounded budget.
+ * a live holder until the full request timeout. A walk cannot be cancelled and a holder that is
+ * only slow (a narrow link, a loaded machine, a first {@code NODES} of 4 MiB) still sends all of
+ * it, so the hedge of a walk is a probe of {@link #HEDGE_BUDGET} bytes, not a second walk: what it
+ * brings counts, and where it stops the original walk carries on; the rest is asked elsewhere
+ * only when the original walk times out or ends (srad/authorization.md §10.27.2).
  * The fetch is complete when {@link TreeStore#complete} says so.
  *
  * <p>Verification (PD-X-04). A {@code NODES} is accepted only for a request this
@@ -113,6 +117,12 @@ public final class TreeFetchSession implements TreeFetch {
     static final int SUBTREE_SOURCES = 2;
     /** A batch outstanding this long (or twice its source's smoothed round trip) is late enough to duplicate. */
     static final long ENDGAME_LATE_MILLIS = 1_000;
+    /**
+     * The budget of an endgame hedge of a subtree walk: a probe, at least two of the largest PDT
+     * chunks (256 KiB), so a small subtree completes from it and a large one is not shipped twice
+     * by a holder that is only slow (srad/authorization.md §10.27.2).
+     */
+    static final long HEDGE_BUDGET = 512 * 1024;
     /** The first bench of a source that answered {@code missing} for a CID; each later such answer doubles it (swarm retries). */
     static final long MISSING_BENCH_MILLIS = 1_000;
     /** The longest bench of a source for one CID (swarm retries). */
@@ -229,6 +239,8 @@ public final class TreeFetchSession implements TreeFetch {
         int matched;
         boolean duplicated;
         boolean progressed;
+        /** The walk this one hedges, for an endgame probe of a subtree walk; null otherwise. */
+        Request hedgeOf;
 
         Request(int req, Source source, int kind, List<String> cids, String subtree, int generation, long now) {
             this.req = req;
@@ -731,9 +743,20 @@ public final class TreeFetchSession implements TreeFetch {
                 return true;
             }
             outstanding.remove(end.req());
-            inFlightSubtrees.remove(request.subtree);
             Source source = request.source;
             long now = fabric.nowMillis();
+            Request original = request.hedgeOf;
+            if (original != null && outstanding.containsKey(original.req) && !store.complete(request.subtree)) {
+                // an endgame probe ended while the walk it hedges is still out: that walk carries on, and the
+                // rest of the subtree is asked elsewhere only when it times out or ends (§10.27.2)
+                source.answered(now - request.lastActivityMillis, 0);
+                note("subtree " + request.subtree + " probe " + request.req + " from " + source.id.display() + " ended ("
+                        + end.reason() + "); the rest waits for walk " + original.req + " from " + original.source.id.display());
+                checkComplete();
+                schedule();
+                return true;
+            }
+            inFlightSubtrees.remove(request.subtree);
             source.answered(now - request.lastActivityMillis, 0);
             int added = admitFrontier(request, end.frontier(), "frontier");
             boolean struck = added < 0;
@@ -1273,8 +1296,11 @@ public final class TreeFetchSession implements TreeFetch {
                         continue;
                     }
                     r.duplicated = true;
-                    note("endgame: subtree " + r.req + " duplicated to " + s.id.display());
-                    send(s, Messages.TREE_WANT, null, r.subtree, now).duplicated = true;
+                    note("endgame: subtree " + r.req + " duplicated to " + s.id.display() + " as a probe of "
+                            + HEDGE_BUDGET + " bytes");
+                    Request probe = send(s, Messages.TREE_WANT, null, r.subtree, now, HEDGE_BUDGET);
+                    probe.duplicated = true;
+                    probe.hedgeOf = r;
                     break;
                 }
                 List<String> batch = new ArrayList<>();
@@ -1295,6 +1321,10 @@ public final class TreeFetchSession implements TreeFetch {
     }
 
     private Request send(Source source, int kind, List<String> cids, String subtree, long now) {
+        return send(source, kind, cids, subtree, now, TREE_BUDGET);
+    }
+
+    private Request send(Source source, int kind, List<String> cids, String subtree, long now, long budget) {
         int req = fabric.nextRequestId();
         int generation = 1;
         if (kind == Messages.TREE_WANT) {
@@ -1314,7 +1344,7 @@ public final class TreeFetchSession implements TreeFetch {
             fabric.send(source.id, new Messages.NodeWant(req, cids));
         } else {
             note("TREE_WANT " + req + " to " + source.id.display() + ": subtree " + subtree + ", " + haves.size() + " haves");
-            fabric.send(source.id, new Messages.TreeWant(req, subtree, haves, TREE_BUDGET));
+            fabric.send(source.id, new Messages.TreeWant(req, subtree, haves, budget));
         }
         return request;
     }

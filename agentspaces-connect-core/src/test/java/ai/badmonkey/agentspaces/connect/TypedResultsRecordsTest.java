@@ -37,7 +37,7 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The typed-result records (srad/a2ui-remix.md §6.3.4, RMX-T-01 to T-04, T-09): the hash rule, the
+ * The typed-result records (SPEC §6.1a): the hash rule, the
  * previous release's bytes decoding into the new records, an old reader of the new bytes, and the
  * value rules.
  */

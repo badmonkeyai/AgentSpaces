@@ -76,7 +76,8 @@ public final class AnnotationAssetReader implements AssetDeclarationReader {
             }
             if (q != null) {
                 queries.add(new AssetDeclaration.Query(m, q.name(), q.description(), q.shape(), q.uri(),
-                        q.freshness().isBlank() ? null : duration(q.freshness(), "@AssetQuery freshness of " + where(m)), q.maxRows(), parameters(m)));
+                        q.freshness().isBlank() ? null : duration(q.freshness(), "@AssetQuery freshness of " + where(m)), q.maxRows(), parameters(m),
+                        q.typed(), q.schema(), q.key()));
             } else if (o != null) {
                 operations.add(new AssetDeclaration.Operation(m, o.asset(), o.name(), o.description(), o.effects(), o.hitl(), parameters(m)));
             } else if (a) {

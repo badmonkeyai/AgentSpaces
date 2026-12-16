@@ -73,7 +73,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * unlisted one with {@code unknown-schema}, and read the Malli and JSON-LD renderings the Java host derives. The reverse:
  * a Python host and a TypeScript host serve the same two schemas, and a Java reader verifies their cards, finds their
  * digests equal to the ones Java computes, chooses a schema, is refused an unlisted one, and reads renderings byte-equal
- * to {@link SchemaRenderings}'. Needs the Python client's virtualenv ({@code PYTHON}, or {@code /tmp/aspace-venv4/bin/python})
+ * to {@link SchemaRenderings}'. And with no network, each port's canonical EDN, its Malli to JSON Schema mapping and
+ * its Malli rendering of whole double bounds are Java's bytes (srad/a2ui-remix.md §6.8). Needs the Python client's virtualenv ({@code PYTHON}, or {@code /tmp/aspace-venv4/bin/python})
  * and Node with the built connect package; skipped otherwise unless {@code -Dtsclient.required=true}. No sleeps: the
  * cards are awaited on the discovery cache's change signal and the workers' lines on a condition.
  */
@@ -302,6 +303,70 @@ class SchemaCardsCrossLanguageTest {
         List<String> out = new ArrayList<>();
         array.forEach(n -> out.add(n.asText()));
         return out;
+    }
+
+    // ------------------------------------------------------------------ canonical EDN and Malli, no network
+
+    /** A JSON Schema whose bounds are whole doubles, which Java's Malli writes as {@code 1.0} (§6.8, item 5). */
+    static final String BOUNDS = """
+            {"$id": "urn:example:Bounds", "type": "object", "required": ["n"],
+             "properties": {"n": {"type": "number", "minimum": 1.0, "maximum": 2.5},
+                            "i": {"type": "integer", "minimum": 0, "maximum": 10},
+                            "w": {"type": "number", "minimum": 0, "maximum": 100.0},
+                            "e": {"enum": [1.0, 2, "x"]}, "c": {"const": 3.0}, "big": {"type": "number", "maximum": 1e10}}}""";
+
+    /**
+     * srad/a2ui-remix.md §6.8 (release 2 deferred items): Python and TypeScript hold Malli as a canonical form, with
+     * Java's canonical EDN and Java's JSON Schema mapping, and render a whole double bound in Malli as Java does
+     * ({@code 1.0}). Each worker, in its {@code forms} mode, reads the documents Java writes and prints what it computes.
+     */
+    @Test
+    @Timeout(120)
+    void pythonAndTypeScriptCanonicalEdnAndMalliAreJavasBytes(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        boolean python = Files.exists(PYTHON_WORKER) && runs(List.of(PYTHON, "-c", "import cryptography"), PYTHON_DIR);
+        require(python, "the python schema worker and " + PYTHON + " with the cryptography package");
+        require(Files.exists(NODE_WORKER), "the typescript connect package built (npm run build in packages/connect)");
+        Path fixtures = Path.of("src/test/resources/schema-forms");
+        Map<String, String> vectors = new LinkedHashMap<>();
+        vectors.put("claim.malli.edn", SchemaCard.MALLI);
+        vectors.put("values.edn", SchemaCard.MALLI);
+        vectors.put("bounds.schema.json", SchemaCard.CANONICAL);
+        vectors.put("order.schema.json", SchemaCard.CANONICAL);
+        Files.copy(fixtures.resolve("claim.malli.edn"), dir.resolve("claim.malli.edn"));
+        Files.copy(fixtures.resolve("values.edn"), dir.resolve("values.edn"));
+        Files.writeString(dir.resolve("bounds.schema.json"), BOUNDS);
+        Files.writeString(dir.resolve("order.schema.json"), SchemaCards.canonicalJson(ORDER));
+        List<Map<String, String>> listed = new ArrayList<>();
+        vectors.forEach((file, form) -> listed.add(Map.of("file", file, "form", form)));
+        Files.writeString(dir.resolve("request.json"), JSON.writeValueAsString(Map.of("vectors", listed)));
+        String[][] ports = {{"python", PYTHON, PYTHON_WORKER.toString()}, {"node", "node", NODE_WORKER.toString()}};
+        for (String[] port : ports) {
+            Process worker = start(List.of(port[1], port[2], "forms", dir.toString()), port[0].equals("python") ? PYTHON_DIR : NODE_DIR);
+            Output output = new Output(worker, port[0] + " forms");
+            output.await(n -> "done".equals(n.path("event").asText()), Duration.ofSeconds(60));
+            for (Map.Entry<String, String> v : vectors.entrySet()) {
+                JsonNode line = output.await(n -> v.getKey().equals(n.path("file").asText()), Duration.ofSeconds(5));
+                String text = Files.readString(dir.resolve(v.getKey()));
+                String why = port[0] + " " + v.getKey() + ": " + line;
+                assertThat(line.path("digest").asText()).as(why).isEqualTo(SchemaForms.digest(v.getValue(), text));
+                assertThat(line.path("canonical").asText()).as(why).isEqualTo(SchemaForms.canonicalText(v.getValue(), text));
+                String mapped;
+                try {
+                    mapped = SchemaCards.canonicalJson(SchemaForms.canonical(v.getValue()).jsonSchema(text).orElseThrow());
+                } catch (IllegalArgumentException none) {
+                    mapped = null;   // values.edn is EDN, not a Malli schema
+                }
+                assertThat(line.path("jsonSchema").isNull() ? null : line.path("jsonSchema").asText()).as(why).isEqualTo(mapped);
+                if (v.getValue().equals(SchemaCard.CANONICAL)) {
+                    assertThat(line.path("malli").asText()).as("Java's Malli bytes: " + why)
+                            .isEqualTo(SchemaRenderings.malli(SchemaCards.parse(text)));
+                }
+            }
+            assertThat(worker.waitFor(30, TimeUnit.SECONDS)).isTrue();
+            assertThat(worker.exitValue()).isZero();
+        }
+        assertThat(SchemaRenderings.malli(SchemaCards.parse(BOUNDS))).as("the vector holds whole doubles")
+                .contains("{:min 1.0, :max 2.5}").contains(":max 100.0").contains("[:= 3.0]");
     }
 
     // ------------------------------------------------------------------ Java host, Python and TypeScript readers

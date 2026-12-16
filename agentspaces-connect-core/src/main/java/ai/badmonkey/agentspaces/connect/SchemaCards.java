@@ -232,8 +232,11 @@ public final class SchemaCards {
     private final Querier querier;
     private final Consumer<Finding> findings;
     private final Predicate<PeerId> trustedIssuer;
+    /**
+     * The verified cards, by IRI, version and digest (the adversarial review's T5: one digest under another IRI or version
+     * is never reused for this one).
+     */
     private final Map<String, Resolved> byDigest = new ConcurrentHashMap<>();
-    private final Map<String, Set<String>> digestsById = new ConcurrentHashMap<>();
     private final Map<String, String> renderingsByDigest = new ConcurrentHashMap<>();
     private final Set<String> reported = ConcurrentHashMap.newKeySet();
     private final List<Finding> seen = Collections.synchronizedList(new ArrayList<>());
@@ -291,7 +294,7 @@ public final class SchemaCards {
         if (ref.digest().isEmpty()) {
             return resolve(ref.iri(), ref.version(), null);
         }
-        Resolved cached = byDigest.get(ref.digest());
+        Resolved cached = byDigest.get(cacheKey(ref.iri(), ref.version(), ref.digest()));
         if (cached != null && cached.ref().iri().equals(ref.iri()) && cached.ref().version().equals(ref.version())) {
             return Optional.of(cached);
         }
@@ -363,19 +366,58 @@ public final class SchemaCards {
     /**
      * The cards to try: those of the reference's digest, or, with no digest named, all of them unless the group publishes
      * the IRI and version under two digests (a conflict, reported once; then {@code null}, as no card is picked).
+     *
+     * <p>The adversarial review's T2: the digests counted are those of the cards live now (the ones {@link Cards} lists,
+     * which lapse with their leases), and only the digests whose card verifies, judged again on each resolve. A conflict
+     * clears once the stale card lapses, and an unreadable or forged card of a trusted issuer raises no conflict of its own.
      */
     private List<AssetCard> choose(List<AssetCard> found, String iri, String version, String digest) {
         String id = iri + "@" + version;
-        Set<String> known = digestsById.computeIfAbsent(id, k -> ConcurrentHashMap.newKeySet());
-        found.forEach(card -> known.add(digestOf(card)));
-        if (known.size() > 1 && reported.add("conflict:" + id + ":" + String.join(",", new java.util.TreeSet<>(known)))) {
-            report(new Finding("conflict", iri, version, "the schema " + id + " is published with "
-                    + known.size() + " digests", List.copyOf(new java.util.TreeSet<>(known)), ""));
-        }
         if (digest != null) {
             return found.stream().filter(c -> digest.equals(digestOf(c))).toList();
         }
-        return known.size() > 1 ? null : found;
+        Map<String, List<AssetCard>> byDigestOf = new LinkedHashMap<>();
+        found.forEach(card -> byDigestOf.computeIfAbsent(digestOf(card), k -> new ArrayList<>()).add(card));
+        if (byDigestOf.size() <= 1) {
+            reported.removeIf(k -> k.startsWith("conflict:" + id + ":"));   // a conflict that cleared is reported again if it comes back
+            return found;
+        }
+        Map<String, String> tried = new LinkedHashMap<>();
+        java.util.TreeSet<String> verified = new java.util.TreeSet<>();
+        List<AssetCard> chosen = null;
+        for (Map.Entry<String, List<AssetCard>> e : byDigestOf.entrySet()) {
+            if (firstVerified(e.getValue(), tried).isPresent()) {
+                verified.add(e.getKey());
+                chosen = e.getValue();
+            }
+        }
+        if (verified.size() > 1) {
+            if (reported.add("conflict:" + id + ":" + String.join(",", verified))) {
+                report(new Finding("conflict", iri, version, "the schema " + id + " is published with "
+                        + verified.size() + " digests", List.copyOf(verified), ""));
+            }
+            return null;
+        }
+        reported.removeIf(k -> k.startsWith("conflict:" + id + ":"));
+        return chosen != null ? chosen : found;
+    }
+
+    /**
+     * The digests of the IRI and version that a trusted card live now publishes and verifies (T2): what a result's
+     * digest is judged against when it resolves to none of them.
+     */
+    private Set<String> verifiedDigests(String iri, String version) {
+        String shape = SchemaCard.SHAPE_PREFIX + iri + "@" + version;
+        Map<String, List<AssetCard>> byDigestOf = new LinkedHashMap<>();
+        candidates(cards.local(shape), iri, version).forEach(card -> byDigestOf.computeIfAbsent(digestOf(card), k -> new ArrayList<>()).add(card));
+        Set<String> out = new java.util.TreeSet<>();
+        Map<String, String> tried = new LinkedHashMap<>();
+        byDigestOf.forEach((d, list) -> {
+            if (firstVerified(list, tried).isPresent()) {
+                out.add(d);
+            }
+        });
+        return out;
     }
 
     /** The first card that verifies; every card tried is noted with its issuer. */
@@ -445,8 +487,10 @@ public final class SchemaCards {
         String digest = card.digest();
         String iri = card.iri();
         String version = card.version();
-        Resolved cached = byDigest.get(digest);
-        if (cached != null) {
+        // T5: a document verified for another IRI or version, or in another form, is never this card's
+        Resolved cached = byDigest.get(cacheKey(iri, version, digest));
+        if (cached != null && cached.ref().iri().equals(iri) && cached.ref().version().equals(version)
+                && formOf(cached.card()).equals(formOf(card))) {
             return Optional.of(new Resolved(card, cached.ref(), cached.schema(), cached.renderings()));
         }
         if (!card.servedByQuery() && !card.bundled()) {
@@ -582,10 +626,18 @@ public final class SchemaCards {
     }
 
     private Resolved remember(Resolved resolved) {
-        byDigest.put(resolved.ref().digest(), resolved);
-        digestsById.computeIfAbsent(resolved.ref().iri() + "@" + resolved.ref().version(),
-                k -> ConcurrentHashMap.newKeySet()).add(resolved.ref().digest());
+        byDigest.put(cacheKey(resolved.ref().iri(), resolved.ref().version(), resolved.ref().digest()), resolved);
         return resolved;
+    }
+
+    /** The key of a verified card: its IRI, version and digest (T5). */
+    private static String cacheKey(String iri, String version, String digest) {
+        return iri + "@" + version + "#" + digest;
+    }
+
+    /** A card's canonical form, JSON Schema when it names none. */
+    private static String formOf(SchemaCard card) {
+        return card.form().isBlank() ? SchemaCard.CANONICAL : card.form();
     }
 
     /**
@@ -680,7 +732,7 @@ public final class SchemaCards {
             // published one, and the result does not hold. No card at all, or one whose document cannot be
             // read now, is another matter: nothing contradicts the result, which came from the card's
             // issuer, so it stands unchecked against its schema, as an untyped result would (unresolved).
-            Set<String> published = digestsById.getOrDefault(ref.iri() + "@" + ref.version(), Set.of());
+            Set<String> published = verifiedDigests(ref.iri(), ref.version());
             if (!published.isEmpty() && !published.contains(ref.digest())) {
                 out.add(new Finding("digest", ref.iri(), ref.version(), "no verified schema card has the result's digest "
                         + ref.digest() + "; the schema is published with " + new java.util.TreeSet<>(published),

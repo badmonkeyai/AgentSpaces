@@ -40,6 +40,7 @@
     <parquet.version>1.15.2</parquet.version>
     <titanium-rdfc.version>2.0.0</titanium-rdfc.version>
     <titanium-rdf-api.version>1.0.0</titanium-rdf-api.version>
+    <!-- Keep these three in step with agentspaces-dependencies. -->
     <titanium-rdf-n-quads.version>1.0.2</titanium-rdf-n-quads.version>
   </properties>
 
@@ -73,6 +74,16 @@
       <groupId>com.apicatalog</groupId>
       <artifactId>titanium-rdfc</artifactId>
       <version>${titanium-rdfc.version}</version>
+      <!-- titanium-rdfc 2.0.0 asks for titanium-rdf-n-quads 1.0.0; this module (and jena-arq's
+           titanium-json-ld 1.7.0) use 1.0.2, so the direct dependency below is the one version.
+           Without the exclusion a consumer's dependency-convergence enforcer fails (task 8a4159af).
+           agentspaces-dependencies pins the same three versions. -->
+      <exclusions>
+        <exclusion>
+          <groupId>com.apicatalog</groupId>
+          <artifactId>titanium-rdf-n-quads</artifactId>
+        </exclusion>
+      </exclusions>
     </dependency>
     <dependency>
       <groupId>com.apicatalog</groupId>

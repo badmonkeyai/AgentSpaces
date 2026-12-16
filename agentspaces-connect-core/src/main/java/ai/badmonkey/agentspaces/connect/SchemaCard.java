@@ -73,7 +73,7 @@ public record SchemaCard(AssetCard card, String iri, String version, String dige
     public static final String TYPESCRIPT = "typescript";
     /** The XML Schema rendering's name. */
     public static final String XSD = "xsd";
-    /** The Avro form's media type; canonical as the Avro Parsing Canonical Form (release 2). */
+    /** The Avro form's media type; canonical as the Avro Parsing Canonical Form with logical types kept (release 2, L10). */
     public static final String AVRO = "application/vnd.apache.avro+json";
     /** The Iceberg schema form's media type; canonical as canonical JSON (release 2). */
     public static final String ICEBERG = "application/vnd.apache.iceberg.schema+json";

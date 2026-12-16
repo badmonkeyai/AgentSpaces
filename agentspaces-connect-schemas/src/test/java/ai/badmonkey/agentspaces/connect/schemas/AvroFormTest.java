@@ -28,8 +28,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * The Avro form (srad/a2ui-remix.md §6.3.6 L2, L3): its canonical bytes are the Avro Parsing Canonical Form (golden
- * fixture {@code order.avsc.canonical}, written by hand from the Avro specification's rules), its items are checked through
+ * The Avro form (srad/a2ui-remix.md §6.3.6 L2, L3, §6.8 L10): its canonical bytes are the Avro Parsing Canonical Form
+ * with logical types kept (golden fixtures {@code order.avsc.canonical} and {@code policy.avsc.canonical}, written by hand
+ * from the Avro specification's rules and L10's), its items are checked through
  * the JSON Schema of the document, and its rendering from JSON Schema reads back to the same structure.
  */
 class AvroFormTest {
@@ -48,6 +49,37 @@ class AvroFormTest {
         assertThat(SchemaForms.digest(SchemaCard.AVRO, restyled)).isEqualTo(Fixtures.sha256(canonical));
         assertThat(SchemaForms.digest(SchemaCard.AVRO, Fixtures.text("order.avsc").replace("\"name\": \"qty\", \"type\": \"int\"",
                 "\"name\": \"qty\", \"type\": \"long\""))).isNotEqualTo(Fixtures.sha256(canonical));
+    }
+
+    @Test
+    void theCanonicalBytesKeepLogicalTypesSoTheyReachTheDigest() {
+        // L10: the Parsing Canonical Form keeps logicalType, and a decimal's precision and scale (0 when absent)
+        String canonical = Fixtures.text("policy.avsc.canonical");
+        assertThat(new String(avro.canonicalBytes(Fixtures.text("policy.avsc")), StandardCharsets.UTF_8)).isEqualTo(canonical);
+        // not a fixed point, as in the Avro specification's own form: the record Plain, of no namespace, is written
+        // "Plain" inside org.acme.Policy, which a parser reads as org.acme.Plain
+        assertThat(new String(avro.canonicalBytes(canonical), StandardCharsets.UTF_8)).contains("\"name\":\"org.acme.Plain\"");
+        String order = Fixtures.text("order.avsc");
+        String digest = SchemaForms.digest(SchemaCard.AVRO, order);
+        // two schemas that differ only in a logical type, or a decimal's precision or scale, have different digests
+        for (String other : List.of(
+                order.replace("\"logicalType\": \"date\"", "\"logicalType\": \"time-millis\""),
+                order.replace("{\"type\": \"int\", \"logicalType\": \"date\"}", "\"int\""),
+                order.replace("\"precision\": 9", "\"precision\": 10"),
+                order.replace("\"scale\": 2", "\"scale\": 3"))) {
+            assertThat(other).isNotEqualTo(order);
+            assertThat(SchemaForms.digest(SchemaCard.AVRO, other)).as(other).isNotEqualTo(digest);
+        }
+        // an absent scale is scale 0
+        assertThat(SchemaForms.digest(SchemaCard.AVRO, order.replace(", \"scale\": 2", "")))
+                .isEqualTo(SchemaForms.digest(SchemaCard.AVRO, order.replace("\"scale\": 2", "\"scale\": 0")));
+        // a decimal whose precision or scale cannot be read is refused, not digested without them
+        for (String bad : List.of(order.replace("\"precision\": 9", "\"precision\": 0"),
+                order.replace("\"precision\": 9", "\"precision\": \"9\""),
+                order.replace("\"scale\": 2", "\"scale\": 10"),
+                order.replace("\"precision\": 9, ", ""))) {
+            assertThatThrownBy(() -> avro.canonicalBytes(bad)).as(bad).isInstanceOf(IllegalArgumentException.class);
+        }
     }
 
     @Test

@@ -659,7 +659,9 @@ public final class WarrantsIndex {
     private static boolean anyGranted(Set<String> subjects, Map<String, RoleGrant> newest, java.time.Instant at) {
         for (String subject : subjects) {
             RoleGrant g = newest.get(subject);
-            if (g != null && !g.revokes() && at.isBefore(g.notAfter())) {
+            // D65: a grant that names roles keeps counting for the acts stamped in its span, which can still arrive up to a
+            // grant's longest span after it ended, so the proof that links the peer to the subject stays that long
+            if (g != null && !g.revokes() && at.isBefore(g.notAfter().plus(WarrantRules.MAX_GRANT_LIFETIME))) {
                 return true;
             }
         }
@@ -1223,11 +1225,21 @@ public final class WarrantsIndex {
     }
 
     private Set<String> granted(AgentId agent, View v, long nowMillis) {
+        return granted(agent, v, nowMillis, 0);
+    }
+
+    /**
+     * The roles an agent holds for an act (srad/authorization.md D65): of each of its subjects' counted grants, one live
+     * on the judge's clock, or one that names roles and was live at the act's own time ({@code actMillis}, at most the
+     * judge's clock; 0 for an act judged as it happens). A grant that names no role, a revocation, counts for no act.
+     */
+    private Set<String> granted(AgentId agent, View v, long nowMillis, long actMillis) {
         java.time.Instant at = java.time.Instant.ofEpochMilli(nowMillis);
+        java.time.Instant act = actMillis <= 0 ? null : java.time.Instant.ofEpochMilli(actMillis);
         Set<String> roles = new TreeSet<>();
         for (String subject : subjectsOf(agent, nowMillis, v)) {
             RoleGrant g = v.newest().get(subject);
-            if (g != null && g.liveAt(at)) {
+            if (g != null && WarrantRules.countsFor(g, at, act)) {
                 roles.addAll(g.roles());
             }
         }
@@ -1258,6 +1270,19 @@ public final class WarrantsIndex {
      */
     public Decision judge(AgentId agent, String verb, String space, String kind, boolean own, Map<String, String> tags,
                           long nowMillis) {
+        return judge(agent, verb, space, kind, own, tags, nowMillis, 0);
+    }
+
+    /**
+     * As above, for an act stamped at {@code actMillis} (srad/authorization.md D65): a merged entry's write, renewal or
+     * completion, or a merged take claim. A grant that names roles and was live at the act's time counts for it even
+     * after it ended, so what a party did while it held the role still merges here after the party retired; a
+     * revocation, a grant that names no role, counts for no act. 0 judges the act as it happens.
+     *
+     * @param actMillis the act's own time, or 0
+     */
+    public Decision judge(AgentId agent, String verb, String space, String kind, boolean own, Map<String, String> tags,
+                          long nowMillis, long actMillis) {
         Objects.requireNonNull(agent, "agent");
         Objects.requireNonNull(verb, "verb");
         Objects.requireNonNull(space, "space");
@@ -1266,7 +1291,7 @@ public final class WarrantsIndex {
         if (isOfficer(agent, v)) {
             return Decision.allow("officer: every right", true);
         }
-        Set<String> granted = granted(agent, v, nowMillis);
+        Set<String> granted = granted(agent, v, nowMillis, actMillis);
         boolean member = !observerOnly(granted);
         RoleBook book = v.book();
         Posture posture = postureOf(book, space);

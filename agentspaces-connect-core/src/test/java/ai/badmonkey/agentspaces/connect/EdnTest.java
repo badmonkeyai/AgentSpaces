@@ -137,4 +137,49 @@ class EdnTest {
         assertThat(b).isEqualTo(a);
         assertThat(Edn.canonical(Edn.read("[:map [:a :int] [:b {:optional true} :int]]"))).isNotEqualTo(a);
     }
+    /**
+     * The reader's bounds (srad/a2ui-remix.md §10.37, the adversarial review's S5; SPEC §6.1a): a 10,000-deep vector, a
+     * chain of discards as deep, and a document past 1 MiB are refused with {@link IllegalArgumentException}, never a
+     * {@link StackOverflowError}; 64 levels read, 65 do not. The Python and TypeScript ports hold the same two limits.
+     */
+    @Test
+    void aDocumentTooDeepOrTooLongIsRefusedCleanly() {
+        assertThat(Edn.MAX_DEPTH).isEqualTo(64);
+        assertThat(Edn.MAX_BYTES).isEqualTo(1_048_576);
+        String deep = "[".repeat(10_000) + "]".repeat(10_000);
+        assertThatThrownBy(() -> Edn.read(deep)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith("EDN: nesting deeper than 64 levels");
+        assertThatThrownBy(() -> Edn.read("#_".repeat(10_000) + "1 2")).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith("EDN: nesting deeper than 64 levels");
+        assertThatThrownBy(() -> Edn.read("#t ".repeat(10_000) + "1")).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith("EDN: nesting deeper than 64 levels");
+        assertThat(Edn.canonical(Edn.read("[".repeat(64) + "]".repeat(64)))).isEqualTo("[".repeat(64) + "]".repeat(64));
+        assertThatThrownBy(() -> Edn.read("[".repeat(65) + "]".repeat(65))).hasMessageStartingWith("EDN: nesting deeper");
+        assertThatThrownBy(() -> Edn.read("{:a " + "(".repeat(64) + ")".repeat(64) + "}")).hasMessageStartingWith("EDN: nesting deeper");
+
+        String longest = "\"" + "a".repeat(Edn.MAX_BYTES - 2) + "\"";
+        assertThat(Edn.read(longest)).isInstanceOf(String.class);
+        assertThatThrownBy(() -> Edn.read(longest + " ")).isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("EDN: the document is longer than 1048576 bytes");
+        String wide = "\"" + "\u00e9".repeat(Edn.MAX_BYTES / 2) + "\"";   // 2 bytes each in UTF-8
+        assertThatThrownBy(() -> Edn.read(wide)).hasMessage("EDN: the document is longer than 1048576 bytes");
+
+        Object value = 1L;
+        for (int i = 0; i < 10_000; i++) {
+            value = List.of(value);
+        }
+        Object tooDeep = value;
+        assertThatThrownBy(() -> Edn.canonical(tooDeep)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("EDN: nested deeper than 64 levels");
+        assertThatThrownBy(() -> SchemaRenderings.jsonSchemaOfMalli(tooDeep)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Malli: nested deeper than 64 levels");
+        assertThatThrownBy(() -> SchemaRenderings.edn(tooDeep)).hasMessage("EDN: nested deeper than 64 levels");
+        Map<String, Object> schema = Map.of("type", "string");
+        for (int i = 0; i < 10_000; i++) {
+            schema = Map.of("type", "array", "items", schema);
+        }
+        Map<String, Object> deepSchema = schema;
+        assertThatThrownBy(() -> SchemaRenderings.malli(deepSchema)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Malli: nested deeper than 64 levels");
+    }
 }

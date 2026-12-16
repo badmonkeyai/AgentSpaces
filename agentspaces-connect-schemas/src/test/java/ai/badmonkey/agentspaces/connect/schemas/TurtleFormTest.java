@@ -81,4 +81,16 @@ class TurtleFormTest {
                     .hasMessageStartingWith("Turtle:");
         }
     }
+
+    /** S5 (srad/a2ui-remix.md §10.37): nesting 10,000 deep is refused with the reader's bound, never a stack overflow. */
+    @Test
+    void aDocumentNestedTooDeepIsRefusedCleanly() {
+        String lists = "<urn:s> <urn:p> " + "(".repeat(10_000) + ")".repeat(10_000) + " .";
+        String blanks = "<urn:s> <urn:p> " + "[ <urn:p> ".repeat(10_000) + "]".repeat(10_000) + " .";
+        for (String deep : java.util.List.of(lists, blanks)) {
+            assertThatThrownBy(() -> turtle.canonicalBytes(deep)).isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("nesting deeper than 64 levels");
+        }
+        assertThat(turtle.canonicalBytes("<urn:s> <urn:p> " + "(".repeat(64) + ")".repeat(64) + " .")).isNotEmpty();
+    }
 }

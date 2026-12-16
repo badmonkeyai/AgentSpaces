@@ -25,6 +25,39 @@ SPI and protocol stay Apache 2 so anyone can build a connector.
 | `MaterializingAssetProvider` | Pushes source changes into a space as leased entries. |
 | `DataSpaces` | Wires the block exchange so bulk results travel content-addressed. |
 
+## Typed declared queries
+
+A declared connector answers typed items (SPEC §6.1a) when its `@AssetQuery` asks for it. Text askers
+still get the same rows; an asker that accepts items gets one `Item` per row, its values typed under the
+value rules (`TypedValues`: decimals and dates as text, files as content references).
+
+```java
+@AssetSource(name = "claims", description = "Insurance claims")
+public class ClaimsSource {
+    public record Claim(String id, BigDecimal amount, LocalDate filed, boolean urgent) { }
+
+    @AssetQuery(name = "claims.open", typed = true)                       // schema derived, IRI = the card's URI
+    public List<Claim> open(@Limit int limit) { ... }
+
+    @AssetQuery(name = "claims.all", schema = "https://example.org/schema/claim@3", key = "id")
+    public Claim[] all() { ... }
+
+    @AssetQuery(name = "claims.own", schema = "https://example.org/schema/claim@7")
+    public AssetProvider.ItemsResult own() { ... }                          // names its own schema and items
+}
+```
+
+- `typed = true`, a `schema`, or a method returning `ItemsResult` makes the asset typed. Its card is the asset's
+  data card: it lists `results=items` and names the schema in `conformsTo` when the schema is known before a query runs.
+- `schema` is `<iri>` or `<iri>@<version>`. The binder derives the JSON Schema from the element type the method
+  declares (a record's components, a bean's getters); the version is the one named, or the first 12 hex digits of
+  the document's digest. Empty: the card's URI is the IRI. `DeclaredAssetProvider.schemas()` hands the derived
+  schemas to a host, which serves their schema cards (`SchemaCards.Server`).
+- `key` names the field whose value keys each item. Empty: the field `key`, else `id`, else the item's position.
+- A declared asset answers in one schema. An asker that names another one of a data card's schemas in `accepts`
+  (`schema:<iri>@<version>`) is refused with `unknown-schema`; an asset with several schemas implements
+  `AssetProvider.queryItems(asset, params, schema)` itself (srad/a2ui-remix.md §10.19, L4).
+
 ## Key dependencies
 
 `agentspaces-api`, `agentspaces-common`, `agentspaces-identity`, `agentspaces-discovery`,

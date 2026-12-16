@@ -143,7 +143,7 @@ public final class WarrantsAdmission implements SpaceAdmission {
             return admitsWarrants(agent, scope, verb, facts, nowMillis);
         }
         boolean own = scope == Scope.WRITE || facts.ownedBy(agent);
-        WarrantsIndex.Decision decision = index.judge(agent, verb, space, facts.kind(), own, facts.tags(), nowMillis);
+        WarrantsIndex.Decision decision = index.judge(agent, verb, space, facts.kind(), own, facts.tags(), nowMillis, facts.actMillis());
         if (!decision.permitted()) {
             index.refusals().refused(agent, space, verb, decision.reason(), decision.explain(), nowMillis);
             return false;
@@ -213,7 +213,7 @@ public final class WarrantsAdmission implements SpaceAdmission {
             return Optional.of((own.permitted() ? any : own).explain());
         }
         boolean own = scope == Scope.WRITE || facts.ownedBy(agent);
-        return Optional.of(index.judge(agent, verb, space, facts.kind(), own, facts.tags(), nowMillis).explain());
+        return Optional.of(index.judge(agent, verb, space, facts.kind(), own, facts.tags(), nowMillis, facts.actMillis()).explain());
     }
 
     /**

@@ -66,8 +66,18 @@ import java.util.regex.Pattern;
  *   <li>{@code nil}, {@code true}, {@code false}, keywords ({@code :name}, {@code :ns/name}) and symbols as read.</li>
  * </ul>
  * The canonical text of a document is the canonical text of its one value, in UTF-8, with no newline after it.
+ *
+ * <p><b>Bounds</b> (srad/a2ui-remix.md §10.37, the adversarial review's S5): {@link #read} refuses a document longer than
+ * {@link #MAX_BYTES} bytes of UTF-8, or nested deeper than {@link #MAX_DEPTH} levels, where each list, vector, map, set,
+ * tagged element and {@code #_} discard is one level; {@link #canonical} refuses a value nested deeper. Both refuse with
+ * {@link IllegalArgumentException}, so no document a peer serves can exhaust a reader's stack. The ports read the same bounds.
  */
 public final class Edn {
+
+    /** The deepest nesting a document or value may hold: each list, vector, map, set, tagged element and discard is a level. */
+    public static final int MAX_DEPTH = 64;
+    /** The longest document {@link #read} reads, in bytes of UTF-8: 1 MiB. */
+    public static final int MAX_BYTES = 1 << 20;
 
     private static final Pattern INTEGER = Pattern.compile("[+-]?(0|[1-9][0-9]*)N?");
     private static final Pattern FLOAT = Pattern.compile("[+-]?(0|[1-9][0-9]*)(\\.[0-9]*)?([eE][+-]?[0-9]+)?M?");
@@ -101,6 +111,7 @@ public final class Edn {
      * @throws IllegalArgumentException for a value EDN cannot carry (NaN, infinity, a duplicate key) or an unknown kind
      */
     public static String canonical(Object value) {
+        within(value, "EDN");
         StringBuilder out = new StringBuilder();
         write(value, out);
         return out.toString();
@@ -296,10 +307,14 @@ public final class Edn {
      *
      * @param text the EDN text, holding exactly one value (comments, whitespace and discards around it allowed)
      * @return the value
-     * @throws IllegalArgumentException naming the offset of the first thing that is not EDN, or a second value
+     * @throws IllegalArgumentException naming the offset of the first thing that is not EDN, or a second value, or for a
+     *                                  document past {@link #MAX_BYTES} or {@link #MAX_DEPTH}
      */
     public static Object read(String text) {
         Objects.requireNonNull(text, "text");
+        if (utf8Length(text) > MAX_BYTES) {
+            throw new IllegalArgumentException("EDN: the document is longer than " + MAX_BYTES + " bytes");
+        }
         Reader r = new Reader(text);
         r.skip();
         if (r.done()) {
@@ -313,9 +328,78 @@ public final class Edn {
         return value;
     }
 
+    /** The UTF-8 length of a text, counted no further than one past {@link #MAX_BYTES}. */
+    private static long utf8Length(String text) {
+        if (text.length() > MAX_BYTES) {
+            return text.length();
+        }
+        long n = 0;
+        for (int i = 0; i < text.length() && n <= MAX_BYTES; i++) {
+            char c = text.charAt(i);
+            if (c < 0x80) {
+                n += 1;
+            } else if (c < 0x800) {
+                n += 2;
+            } else if (Character.isHighSurrogate(c) && i + 1 < text.length() && Character.isLowSurrogate(text.charAt(i + 1))) {
+                n += 4;
+                i++;
+            } else {
+                n += 3;
+            }
+        }
+        return n;
+    }
+
+    /**
+     * Refuses a value nested deeper than {@link #MAX_DEPTH}, walked without recursion: maps, collections, lists and tagged
+     * elements are levels. The schema forms check what they walk with it (SchemaRenderings).
+     *
+     * @param value the value
+     * @param what  the form named in the refusal
+     * @throws IllegalArgumentException when the value is nested deeper than {@link #MAX_DEPTH}
+     */
+    static void within(Object value, String what) {
+        java.util.ArrayDeque<Object> values = new java.util.ArrayDeque<>();
+        java.util.ArrayDeque<Integer> depths = new java.util.ArrayDeque<>();
+        values.push(value == null ? Boolean.FALSE : value);
+        depths.push(0);
+        while (!values.isEmpty()) {
+            Object v = values.pop();
+            int d = depths.pop();
+            Collection<?> children;
+            if (v instanceof Map<?, ?> m) {
+                List<Object> both = new ArrayList<>(m.size() * 2);
+                m.forEach((k, x) -> {
+                    both.add(k);
+                    both.add(x);
+                });
+                children = both;
+            } else if (v instanceof Collection<?> c) {
+                children = c;
+            } else if (v instanceof EdnList l) {
+                children = l.elements();
+            } else if (v instanceof Tagged t) {
+                children = Collections.singletonList(t.value());
+            } else {
+                continue;
+            }
+            if (d + 1 > MAX_DEPTH) {
+                throw new IllegalArgumentException(what + ": nested deeper than " + MAX_DEPTH + " levels");
+            }
+            for (Object child : children) {
+                if (child != null) {
+                    values.push(child);
+                    depths.push(d + 1);
+                }
+            }
+        }
+    }
+
     private static final class Reader {
         private final String s;
         private int pos;
+        /** The levels open at {@link #pos}: collections, tagged elements and discards. */
+        private int depth;
 
         Reader(String s) {
             this.s = s;
@@ -329,6 +413,13 @@ public final class Edn {
             return new IllegalArgumentException("EDN: " + what + " at offset " + pos);
         }
 
+        /** Opens one level, refusing one past {@link #MAX_DEPTH}. */
+        void enter() {
+            if (++depth > MAX_DEPTH) {
+                throw error("nesting deeper than " + MAX_DEPTH + " levels");
+            }
+        }
+
         /** Skips whitespace, commas, comments and {@code #_} discards. */
         void skip() {
             while (pos < s.length()) {
@@ -340,12 +431,17 @@ public final class Edn {
                         pos++;
                     }
                 } else if (c == '#' && pos + 1 < s.length() && s.charAt(pos + 1) == '_') {
-                    pos += 2;
-                    skip();
-                    if (done()) {
-                        throw error("a discard with nothing after it");
+                    enter();   // a discard nests: #_#_#_... recurses as deep as a vector would
+                    try {
+                        pos += 2;
+                        skip();
+                        if (done()) {
+                            throw error("a discard with nothing after it");
+                        }
+                        value();
+                    } finally {
+                        depth--;
                     }
-                    value();
                 } else {
                     return;
                 }
@@ -354,6 +450,19 @@ public final class Edn {
 
         Object value() {
             char c = s.charAt(pos);
+            boolean nests = c == '[' || c == '(' || c == '{' || c == '#';
+            if (!nests) {
+                return form(c);
+            }
+            enter();
+            try {
+                return form(c);
+            } finally {
+                depth--;
+            }
+        }
+
+        private Object form(char c) {
             switch (c) {
                 case '"':
                     return string();

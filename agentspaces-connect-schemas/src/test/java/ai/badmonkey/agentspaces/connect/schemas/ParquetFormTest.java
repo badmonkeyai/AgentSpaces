@@ -71,4 +71,15 @@ class ParquetFormTest {
         assertThatThrownBy(() -> parquet.render(SchemaCards.parse("{\"type\":\"object\",\"properties\":{\"a b\":{\"type\":\"string\"}}}")))
                 .hasMessageContaining("Parquet: #/properties/a b");
     }
+
+    /** S5 (srad/a2ui-remix.md §10.37): groups nested 10,000 deep are refused before Parquet's parser recurses. */
+    @Test
+    void aMessageNestedTooDeepIsRefusedCleanly() {
+        String deep = "message m { " + "required group g { ".repeat(10_000) + "required int32 x; " + "} ".repeat(10_000) + "}";
+        assertThatThrownBy(() -> parquet.canonicalBytes(deep)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("groups nested deeper than 64 levels");
+        assertThatThrownBy(() -> parquet.jsonSchema(deep)).isInstanceOf(IllegalArgumentException.class);
+        String fine = "message m { " + "required group g { ".repeat(63) + "required int32 x; " + "} ".repeat(63) + "}";
+        assertThat(parquet.canonicalBytes(fine)).isNotEmpty();
+    }
 }

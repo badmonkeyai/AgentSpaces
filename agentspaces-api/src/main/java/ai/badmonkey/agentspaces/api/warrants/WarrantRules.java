@@ -62,6 +62,24 @@ public final class WarrantRules {
     public static final Duration DEFAULT_GRANT_LIFETIME = Duration.ofDays(7);
     /** The longest lifetime a grant may have. */
     public static final Duration MAX_GRANT_LIFETIME = Duration.ofDays(30);
+
+    /**
+     * Whether a grant counts for an act (srad/authorization.md D65; SPEC §7.5a, draft): when it is live on the judge's
+     * clock, or when it names at least one role and was live at the act's own time, an instant before {@code now}. A
+     * grant that names no role, a revocation, counts for no act whenever stamped; an act with no stamp of its own is
+     * judged as it happens ({@code act} null).
+     *
+     * @param grant the counted grant of a subject
+     * @param now   the judge's clock
+     * @param act   the act's own time (a merged entry's {@code issued}, a merged claim's {@code stamp}), or null
+     * @return whether the grant's roles count for the act
+     */
+    public static boolean countsFor(RoleGrant grant, java.time.Instant now, java.time.Instant act) {
+        if (grant.liveAt(now)) {
+            return true;
+        }
+        return act != null && act.isBefore(now) && !grant.revokes() && grant.liveAt(act);
+    }
     /** The write lease of a role book entry; renewed at two thirds. */
     public static final Duration BOOK_LEASE = Duration.ofDays(365);
     /** The longest chain of grants from the founder that gives standing. */

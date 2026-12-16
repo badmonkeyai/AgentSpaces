@@ -424,6 +424,31 @@ public final class GroupWarrants implements AutoCloseable {
     }
 
     /**
+     * Ends a subject's roles without disowning its past acts (srad/authorization.md D65): a newer grant naming the same
+     * roles, from {@link WarrantRules#MAX_GRANT_LIFETIME} ago until now. It counts for no act from now on, and for every
+     * act stamped in its span, so what the party did while it held the roles still merges at a replica that hears it
+     * late. It is written for the grant's longest span, so it outlives the grant it ends and stays while such acts can
+     * arrive. A subject with no counted grant naming roles has nothing to end. Revoke ({@link #revoke}) for cause.
+     *
+     * @param subject the subject
+     * @return the ending grant written, or empty when there was nothing to end
+     */
+    public Optional<RoleGrant> end(String subject) {
+        ReplicatedSpace target = requireSpace();
+        long now = clock.millis();
+        RoleGrant current = index.grant(subject, now).orElse(null);
+        if (current == null || current.revokes()) {
+            return Optional.empty();
+        }
+        Instant until = Instant.ofEpochMilli(now);
+        RoleGrant unsigned = new RoleGrant(1, runtime.id(), subject, current.roles(), index.bookVersion(now), current.version() + 1,
+                stamp(now), until.minus(WarrantRules.MAX_GRANT_LIFETIME), until, identity.peerId(), identity.rawPublicKey(), null);
+        RoleGrant ended = unsigned.withSig(identity.sign(unsigned.signingBytes()));
+        target.write(ended, Lease.of(WarrantRules.MAX_GRANT_LIFETIME));
+        return Optional.of(ended);
+    }
+
+    /**
      * Signs a grant without writing it, for a hint or an invite (AZ-J-02).
      *
      * @param subject  the subject

@@ -4041,7 +4041,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             }
         }
         if (runtime.revocationView().refuses(displaced.holder(), claimKey(proof), stateSigningTime(dto, null))
-                || !admitsEntry(displaced.holder(), SpaceAdmission.Scope.TAKE, factsOf(dto.record()), nowMillis())
+                || !admitsEntry(displaced.holder(), SpaceAdmission.Scope.TAKE, factsOf(dto.record()).at(displaced.stamp().physical()), nowMillis())
                 || !id.equals(dto.record().spaceId())
                 || !verifyState(dto, proof, true)) {
             return;
@@ -4790,6 +4790,8 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         AgentId actor = record.issuer();
         SpaceAdmission.Scope scope = SpaceAdmission.Scope.WRITE;
         EntryRecord judged = record;
+        // D65: the act's own time, a new entry's write stamp; a renewal's and a completion's below
+        long actMillis = record.issued() == null ? 0 : record.issued().physical();
         synchronized (lock) {
             EntryState local = crdt.state(record.entryId()).orElse(null);
             if (local != null) {
@@ -4801,14 +4803,17 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
                     actor = claim.claim().holder();
                     scope = SpaceAdmission.Scope.TAKE;
                     judged = local.record(); // the entry the holder took, as this replica holds it
+                    actMillis = claim.claim().stamp().physical();
                 } else if (dto.completed()
                         || dto.leaseStamp().compareTo(local.lease().stamp()) <= 0) {
                     return true; // already-known state, or a withdrawal: no privilege
+                } else {
+                    // Otherwise a renewal: the issuer must still be admitted to write, at the renewal's stamp.
+                    actMillis = dto.leaseStamp().physical();
                 }
-                // Otherwise a renewal: the issuer must still be admitted to write.
             }
         }
-        SpaceAdmission.EntryFacts facts = admission.judgesEntries() ? factsOf(judged) : null;
+        SpaceAdmission.EntryFacts facts = admission.judgesEntries() ? factsOf(judged).at(actMillis) : null;
         if (admitsEntry(actor, scope, facts, nowMillis())) {
             return true;
         }
@@ -5102,8 +5107,8 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
             }
         }
         boolean admitted = admission.judgesEntries()
-                ? admission.admitsEntry(claim.claim().holder(), SpaceAdmission.Scope.TAKE, factsOf(judgedRecord),
-                        nowMillis())
+                ? admission.admitsEntry(claim.claim().holder(), SpaceAdmission.Scope.TAKE,
+                        factsOf(judgedRecord).at(claim.claim().stamp().physical()), nowMillis())
                 : admits(claim.claim().holder(), SpaceAdmission.Scope.TAKE, nowMillis());
         if (!admitted && !admission.strikesOnRefusal()) {
             if (admission.judgesEntries()) {

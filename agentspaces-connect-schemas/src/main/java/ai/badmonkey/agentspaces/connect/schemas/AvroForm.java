@@ -21,7 +21,6 @@ import ai.badmonkey.agentspaces.connect.spi.SchemaForm;
 import org.apache.avro.LogicalType;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
-import org.apache.avro.SchemaNormalization;
 import org.apache.avro.SchemaParseException;
 
 import java.nio.charset.StandardCharsets;
@@ -46,12 +45,14 @@ import java.util.Optional;
  *       are left out. A decimal without a precision, a non-text enum, a free value ({@code {}}) or a name Avro does not
  *       allow is refused, naming its path.</li>
  *   <li><b>Canonical form.</b> The Avro Parsing Canonical Form (Avro specification, "Parsing Canonical Form for
- *       Schemas"), in UTF-8: the digest is its SHA-256. It keeps names, types, fields, symbols, items, values and sizes,
- *       and drops docs, defaults, aliases and logical types.</li>
+ *       Schemas") with logical types kept (srad/a2ui-remix.md §6.8 L10), in UTF-8: the digest is its SHA-256. It keeps
+ *       names, types, fields, symbols, items, values and sizes, then {@code logicalType}, and a decimal's
+ *       {@code precision} and {@code scale}; it drops docs, defaults, aliases and every other property
+ *       ({@link #parsingFormWithLogicalTypes}).</li>
  *   <li><b>Checks.</b> The JSON Schema of the document: records as objects whose non-null fields are required, the
  *       logical types as the value rules' formats ({@code date} as text, a decimal as decimal text), {@code bytes} and
  *       {@code fixed} as binary, enums as text choices, maps as objects, other unions as {@code anyOf}. Logical types are
- *       read from the document the digest verified; the Parsing Canonical Form does not cover them.</li>
+ *       read from the document the digest verified, which covers them.</li>
  * </ul>
  */
 public final class AvroForm implements SchemaForm {
@@ -185,7 +186,125 @@ public final class AvroForm implements SchemaForm {
 
     @Override
     public byte[] canonicalBytes(String document) {
-        return SchemaNormalization.toParsingForm(parse(document)).getBytes(StandardCharsets.UTF_8);
+        return parsingFormWithLogicalTypes(parse(document)).getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * srad/a2ui-remix.md §6.8 L10, SPEC §6.1a: the Avro Parsing Canonical Form (Avro specification, as
+     * {@code SchemaNormalization.toParsingForm} writes it) with each schema's {@code logicalType} kept, and a decimal's
+     * {@code precision} and {@code scale} (0 when absent), after the attributes the form keeps. A schema with a logical type
+     * is therefore never written in its primitive's simple form. Two schemas that differ only in a logical type have
+     * different bytes. Logical types are read as the document writes them (Avro's {@code logicalType} property), known
+     * or not; a {@code decimal} whose precision is not a positive integer, or whose scale is not an integer from 0 to the
+     * precision, is refused.
+     *
+     * @param schema the parsed schema
+     * @return the canonical text
+     */
+    static String parsingFormWithLogicalTypes(Schema schema) {
+        StringBuilder out = new StringBuilder();
+        build(new java.util.HashSet<>(), schema, out);
+        return out.toString();
+    }
+
+    private static void build(java.util.Set<String> named, Schema s, StringBuilder o) {
+        Schema.Type st = s.getType();
+        switch (st) {
+            case UNION -> {
+                o.append('[');
+                boolean first = true;
+                for (Schema branch : s.getTypes()) {
+                    if (!first) {
+                        o.append(',');
+                    }
+                    first = false;
+                    build(named, branch, o);
+                }
+                o.append(']');
+            }
+            case ARRAY, MAP -> {
+                o.append("{\"type\":\"").append(st.getName()).append('"');
+                if (st == Schema.Type.ARRAY) {
+                    build(named, s.getElementType(), o.append(",\"items\":"));
+                } else {
+                    build(named, s.getValueType(), o.append(",\"values\":"));
+                }
+                logical(s, o);
+                o.append('}');
+            }
+            case ENUM, FIXED, RECORD -> {
+                String name = s.getFullName();
+                if (!named.add(name)) {
+                    o.append('"').append(name).append('"');
+                    return;
+                }
+                o.append("{\"name\":\"").append(name).append("\",\"type\":\"").append(st.getName()).append('"');
+                if (st == Schema.Type.ENUM) {
+                    o.append(",\"symbols\":[");
+                    boolean first = true;
+                    for (String symbol : s.getEnumSymbols()) {
+                        if (!first) {
+                            o.append(',');
+                        }
+                        first = false;
+                        o.append('"').append(symbol).append('"');
+                    }
+                    o.append(']');
+                } else if (st == Schema.Type.FIXED) {
+                    o.append(",\"size\":").append(s.getFixedSize());
+                } else {
+                    o.append(",\"fields\":[");
+                    boolean first = true;
+                    for (Schema.Field f : s.getFields()) {
+                        if (!first) {
+                            o.append(',');
+                        }
+                        first = false;
+                        o.append("{\"name\":\"").append(f.name()).append('"');
+                        build(named, f.schema(), o.append(",\"type\":"));
+                        o.append('}');
+                    }
+                    o.append(']');
+                }
+                logical(s, o);
+                o.append('}');
+            }
+            default -> {
+                if (s.getProp(LogicalType.LOGICAL_TYPE_PROP) == null) {
+                    o.append('"').append(st.getName()).append('"');
+                } else {
+                    o.append("{\"type\":\"").append(st.getName()).append('"');
+                    logical(s, o);
+                    o.append('}');
+                }
+            }
+        }
+    }
+
+    /** Appends a schema's logical type, and a decimal's precision and scale (L10). */
+    private static void logical(Schema s, StringBuilder o) {
+        String logicalType = s.getProp(LogicalType.LOGICAL_TYPE_PROP);
+        if (logicalType == null) {
+            return;
+        }
+        o.append(",\"logicalType\":").append(SchemaCards.canonicalJson(logicalType));
+        if ("decimal".equals(logicalType)) {
+            long precision = whole(s.getObjectProp("precision"), "precision");
+            Object scaleProp = s.getObjectProp("scale");
+            long scale = scaleProp == null ? 0 : whole(scaleProp, "scale");
+            if (precision < 1 || scale < 0 || scale > precision) {
+                throw new IllegalArgumentException("not an Avro schema: the decimal " + s + " has precision " + precision
+                        + " and scale " + scale + "; the precision must be positive and the scale from 0 to it");
+            }
+            o.append(",\"precision\":").append(precision).append(",\"scale\":").append(scale);
+        }
+    }
+
+    private static long whole(Object value, String what) {
+        if (value instanceof Integer || value instanceof Long) {
+            return ((Number) value).longValue();
+        }
+        throw new IllegalArgumentException("not an Avro schema: a decimal's " + what + " must be an integer, not " + value);
     }
 
     private static Schema parse(String document) {

@@ -255,7 +255,28 @@ final class Turtle {
                 || s.charAt(at) == '-');
     }
 
+    /**
+     * The blank-node property lists and collections open at {@code pos}; past {@link ai.badmonkey.agentspaces.connect.Edn#MAX_DEPTH}
+     * the document is refused, so no answer exhausts the reader's stack (srad/a2ui-remix.md §10.37, S5).
+     */
+    private int depth;
+
+    private void enter() {
+        if (++depth > ai.badmonkey.agentspaces.connect.Edn.MAX_DEPTH) {
+            throw error("nesting deeper than " + ai.badmonkey.agentspaces.connect.Edn.MAX_DEPTH + " levels");
+        }
+    }
+
     private Term blankPropertyList() {
+        enter();
+        try {
+            return blankPropertyListWithin();
+        } finally {
+            depth--;
+        }
+    }
+
+    private Term blankPropertyListWithin() {
         expect('[');
         Term node = fresh();
         ws();
@@ -270,6 +291,15 @@ final class Turtle {
     }
 
     private Term collection() {
+        enter();
+        try {
+            return collectionWithin();
+        } finally {
+            depth--;
+        }
+    }
+
+    private Term collectionWithin() {
         expect('(');
         List<Term> items = new ArrayList<>();
         while (true) {

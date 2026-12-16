@@ -84,7 +84,7 @@ class ConnectorAnswerRaceTest {
     enum Path { TEXT, ITEMS, SCHEMA }
 
     /** An asset of row ids whose next read can be held on a latch after it has read the source. */
-    static final class GatedCounts implements AssetProvider {
+    static class GatedCounts implements AssetProvider {
         final ConcurrentSkipListSet<String> ids = new ConcurrentSkipListSet<>();
         final AtomicInteger reads = new AtomicInteger();
         final CountDownLatch held = new CountDownLatch(1);
@@ -139,6 +139,42 @@ class ConnectorAnswerRaceTest {
         }
     }
 
+    /**
+     * L12: an asset that changes on every read of it, as a burst of changes does: each read takes its snapshot, then
+     * adds a row and withdraws, as a records provider does on every change. A read with parameters (the test's barrier)
+     * changes nothing.
+     */
+    static final class RestlessCounts extends GatedCounts {
+        volatile ConnectorRuntime connector;
+        final AtomicInteger restless = new AtomicInteger();
+        private final AtomicInteger next = new AtomicInteger(1);
+
+        RestlessCounts() {
+            ids.add(String.valueOf(next.getAndIncrement()));
+        }
+
+        private List<String> readAndChange(Map<String, String> parameters) {
+            List<String> snapshot = List.copyOf(ids);
+            if (parameters.isEmpty()) {
+                restless.incrementAndGet();
+                ids.add(String.valueOf(next.getAndIncrement()));
+                connector.withdrawResults(ASSET);
+            }
+            return snapshot;
+        }
+
+        @Override
+        public QueryResult query(String asset, Map<String, String> parameters) {
+            return QueryResult.of(readAndChange(parameters).stream().map(id -> Map.of("id", id)).toList());
+        }
+
+        @Override
+        public ItemsResult queryItems(String asset, Map<String, String> parameters) {
+            return ItemsResult.of(REF, readAndChange(parameters).stream()
+                    .map(id -> Item.of(id, Map.<String, Object>of("id", id))).toList(), null, null);
+        }
+    }
+
     @AfterEach
     void tearDown() {
         if (connector != null) {
@@ -150,10 +186,15 @@ class ConnectorAnswerRaceTest {
     }
 
     private Optional<DataQueryClient.Fetched> ask(DataQueryClient client, AssetCard card, Path path) {
+        return ask(client, card, path, Map.of());
+    }
+
+    private Optional<DataQueryClient.Fetched> ask(DataQueryClient client, AssetCard card, Path path,
+                                                  Map<String, String> params) {
         return switch (path) {
-            case TEXT -> client.fetch(ASSET, Map.of(), WAIT);
-            case ITEMS -> client.items(ASSET, Map.of(), WAIT);
-            case SCHEMA -> client.items(card, Map.of(), new SchemaRef(REF.iri(), REF.version(), ""), WAIT);
+            case TEXT -> client.fetch(ASSET, params, WAIT);
+            case ITEMS -> client.items(ASSET, params, WAIT);
+            case SCHEMA -> client.items(card, params, new SchemaRef(REF.iri(), REF.version(), ""), WAIT);
         };
     }
 
@@ -193,5 +234,47 @@ class ConnectorAnswerRaceTest {
         DataQueryClient.Fetched next = ask(client, card, path).orElseThrow();
         assertThat(next.items()).as("the next identical query sees the change (%s)", path).hasSize(2);
         assertThat(readAgain).as("the connector read the source again").isTrue();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    @Timeout(60)
+    void anAssetThatChangesOnEveryReadLeavesItsLastAnswerForAtMostTwoSeconds(Path path) throws Exception {
+        PeerIdentity identity = PeerIdentity.generate();
+        node = PeerNode.builder(identity).clock(clock).randomSeed(1).build();
+        node.listen(network.register("conn"), "conn");
+        GroupRuntime runtime = node.joinGroup(groupAd, GroupMembership.Config.defaults(), List.of());
+        DiscoveryService discovery = new DiscoveryService(runtime, new AdCache(codec, clock), codec, identity.peerId());
+        ReplicatedSpace data = DataSpaces.builder(runtime, DataSpaces.DEFAULT_NAME, identity, "conn",
+                new BlockExchange(runtime, codec)).clock(clock).settleWindow(Duration.ZERO).build();
+        RestlessCounts provider = new RestlessCounts();
+        connector = new ConnectorRuntime(data, discovery, identity, "counts-connector", provider, GROUP, clock,
+                Duration.ofMinutes(5));
+        provider.connector = connector;
+        connector.start();
+        AssetCard card = provider.describeAssets(GROUP, identity.peerId(), clock.instant()).get(0);
+        DataQueryClient client = new DataQueryClient(data, "reader");
+
+        // every read changes the asset, so the connector answers four times (the §10.22 cap) and the fourth stands
+        assertThat(ask(client, card, path)).as("the asker is answered").isPresent();
+        // the serve loop answers one query at a time, so once a second query is answered the first one's retries and
+        // its standing answer are done
+        assertThat(ask(client, card, path, Map.of("barrier", "1"))).as("the barrier query is answered").isPresent();
+        assertThat(provider.restless.get()).as("one read and the three retries of the cap").isEqualTo(4);
+        DataQueryClient.Fetched standing = ask(client, card, path).orElseThrow();
+        assertThat(rows(standing)).as("the last answer stands, read before the fifth row was added").isEqualTo(4);
+        assertThat(provider.restless.get()).as("the standing answer served the identical query").isEqualTo(4);
+
+        // L12: it stands for at most two seconds, not for the asset's five-minute freshness window
+        clock.advance(ConnectorRuntime.CAPPED_ANSWER_LEASE);
+        DataQueryClient.Fetched fresh = ask(client, card, path).orElseThrow();
+        assertThat(rows(fresh)).as("the next identical query after two seconds reaches the source (%s)", path)
+                .isGreaterThanOrEqualTo(5);
+        assertThat(provider.restless.get()).isGreaterThan(4);
+    }
+
+    /** The rows of a text answer, or the items of a typed one ({@link DataQueryClient.Fetched#items()} reads both). */
+    private static int rows(DataQueryClient.Fetched fetched) {
+        return fetched.items().size();
     }
 }

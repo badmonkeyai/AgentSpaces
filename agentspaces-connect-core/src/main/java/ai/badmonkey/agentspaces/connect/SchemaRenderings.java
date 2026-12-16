@@ -80,9 +80,11 @@ public final class SchemaRenderings {
      *
      * @param schema the canonical document
      * @return the Malli schema as EDN text
-     * @throws IllegalArgumentException naming the path of the first part it cannot map
+     * @throws IllegalArgumentException naming the path of the first part it cannot map, or for a document nested deeper
+     *                                  than {@link Edn#MAX_DEPTH}
      */
     public static String malli(Map<String, Object> schema) {
+        Edn.within(schema, "Malli");   // S5: the walk below recurses once per level
         return edn(toMalli(schema, "#"));
     }
 
@@ -210,9 +212,11 @@ public final class SchemaRenderings {
      *
      * @param malli the Malli schema as {@link Edn#read} reads it
      * @return the JSON Schema document
-     * @throws IllegalArgumentException naming the path of the first part it cannot map
+     * @throws IllegalArgumentException naming the path of the first part it cannot map, or for a schema nested deeper
+     *                                  than {@link Edn#MAX_DEPTH}
      */
     public static Map<String, Object> jsonSchemaOfMalli(Object malli) {
+        Edn.within(malli, "Malli");   // S5: the walk below recurses once per level
         Object out = fromMalli(malli, "#");
         @SuppressWarnings("unchecked")
         Map<String, Object> schema = (Map<String, Object>) out;
@@ -563,6 +567,7 @@ public final class SchemaRenderings {
      * @return the EDN text
      */
     public static String edn(Object value) {
+        Edn.within(value, "EDN");
         StringBuilder out = new StringBuilder();
         writeEdn(value, out);
         return out.toString();

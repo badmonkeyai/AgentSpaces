@@ -100,8 +100,8 @@ class WarrantsVectorsTest {
         JsonNode book = null;
         List<String> verdicts = new ArrayList<>();
         for (JsonNode c : golden.get("warrants_cases")) {
-            if ("kind".equals(c.get("record").asText()) || "replace".equals(c.get("record").asText())) {
-                continue; // D36 kind cases and D46 replace cases have their own tests
+            if ("kind".equals(c.get("record").asText()) || "replace".equals(c.get("record").asText()) || "act".equals(c.get("record").asText())) {
+                continue; // D36 kind cases, D46 replace cases and D65 act cases have their own tests
             }
             String name = c.get("vector").asText();
             byte[] wire = bytes(golden, name);
@@ -209,5 +209,27 @@ class WarrantsVectorsTest {
         List<RoleGrant> grants = WarrantRules.readHint(golden.get("warrants_roles_hint").asText());
         assertThat(grants).containsExactly(RoleGrant.read(bytes(golden, "warrants_role_grant_cbor")));
         assertThat(WarrantRules.hint(grants)).isEqualTo(golden.get("warrants_roles_hint").asText());
+    }
+
+    /**
+     * srad/authorization.md D65: whether a counted grant counts for an act, judged at the act's own time
+     * ({@link WarrantRules#countsFor}): an ended grant that names roles for an act stamped while it was live, a revocation
+     * for no act, a live grant for any act.
+     */
+    @org.junit.jupiter.api.Test
+    void eachActCaseCountsTheGrantByTheActsOwnTime() throws Exception {
+        JsonNode golden = golden();
+        List<String> verdicts = new ArrayList<>();
+        for (JsonNode c : golden.get("warrants_cases")) {
+            if (!"act".equals(c.get("record").asText())) {
+                continue;
+            }
+            RoleGrant g = RoleGrant.read(bytes(golden, c.get("vector").asText()));
+            Instant act = c.hasNonNull("act") ? Instant.parse(c.get("act").asText()) : null;
+            String got = WarrantRules.countsFor(g, Instant.parse(c.get("now").asText()), act) ? "counts" : "not-counted";
+            assertThat(got).as(c.get("vector").asText() + ": " + c.get("why").asText()).isEqualTo(c.get("verdict").asText());
+            verdicts.add(got);
+        }
+        assertThat(verdicts).contains("counts", "not-counted");
     }
 }

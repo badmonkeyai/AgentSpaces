@@ -156,6 +156,11 @@ public final class ConnectorRuntime implements AutoCloseable {
     /** How many times a query is answered again when its asset changed while it was answered (§10.22). */
     private static final int ANSWER_RETRIES = 3;
     /**
+     * srad/a2ui-remix.md §6.8 L12: the longest lease of the answer that stands after {@link #ANSWER_RETRIES}, when its
+     * asset changed while each answer was read. A burst of changes then leaves no stale answer beyond it.
+     */
+    public static final Duration CAPPED_ANSWER_LEASE = Duration.ofSeconds(2);
+    /**
      * srad/a2ui-remix.md §10.22: each asset's change count, bumped by {@link #withdrawResults(String)}. An answer notes
      * it before it reads the source and looks again once its result is registered: a change that landed in between
      * found nothing yet to withdraw, so the answer withdraws its own result and answers again.
@@ -602,8 +607,14 @@ public final class ConnectorRuntime implements AutoCloseable {
             // answer again, a bounded number of times.
             for (int retry = 1; issued != null && changes(query.asset()).get() != seen; retry++) {
                 if (retry > ANSWER_RETRIES) {
+                    // L12: the last answer stands, but for at most CAPPED_ANSWER_LEASE, so a change that kept coming
+                    // while it was read is seen by the next identical query after that, change or no change
+                    Duration capped = freshness.compareTo(CAPPED_ANSWER_LEASE) < 0 ? freshness : CAPPED_ANSWER_LEASE;
+                    untrack(query.asset(), issued);
+                    track(query.asset(), dataSpace.write(answer, Lease.of(capped)), capped);
                     LOG.log(System.Logger.Level.WARNING, "asset " + query.asset() + " changed while each of its last "
-                            + (ANSWER_RETRIES + 1) + " answers was read; the last stands until the next change withdraws it");
+                            + (ANSWER_RETRIES + 1) + " answers was read; the last stands for " + capped.toMillis()
+                            + " ms, or until the next change withdraws it");
                     break;
                 }
                 untrack(query.asset(), issued);

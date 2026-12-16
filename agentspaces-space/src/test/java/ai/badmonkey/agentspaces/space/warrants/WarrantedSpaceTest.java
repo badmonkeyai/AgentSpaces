@@ -717,6 +717,66 @@ class WarrantedSpaceTest {
         assertThat(takesRefused(o)).as("a matching entry it may not take is refused and counted").isPositive();
     }
 
+    /**
+     * srad/authorization.md D65 (the full mock FIT of 2026-12-14): ending a grant keeps what the party did while it held
+     * the role, revoking does not. A door writes a stamped person line, then the founder ends its grant; a second door
+     * writes one and is revoked. A replica that joins only afterwards, and so judges both lines late, merges the line
+     * written before the end and refuses the revoked door's. The ended door's own replica refuses its write after the end,
+     * and the late replica's judge, asked for an act stamped before and after the end, answers by the stamp.
+     */
+    @Test
+    void anEndedGrantStillCountsForWhatItsHolderDidWhileItHeldTheRoleAndARevocationForNothing() throws Exception {
+        Node f = node("f", 1, founderId);
+        Node ended = node("e", 2, WarrantsFixtures.id("d65-ended"), "f");
+        Node revoked = node("r", 3, WarrantsFixtures.id("d65-revoked"), "f");
+        Map<String, RoleBook.CustomRole> roles = new LinkedHashMap<>(WarrantsFixtures.roles());
+        roles.put("scribe", new RoleBook.CustomRole("Writes person lines of any kind",
+                List.of(ai.badmonkey.agentspaces.api.warrants.Permission.parse("write chat own stamp subject"))));
+        f.warrants().writeBook("guarded", List.of(), roles, WarrantsFixtures.spaces());
+        f.warrants().grant(subject(ended.id()), List.of("scribe"), WarrantRules.DEFAULT_GRANT_LIFETIME);
+        f.warrants().grant(subject(revoked.id()), List.of("scribe"), WarrantRules.DEFAULT_GRANT_LIFETIME);
+        assertThat(tickUntil(60, () -> List.of(ended, revoked).stream().allMatch(n -> n.warrants().book().isPresent()
+                && n.warrants().roles().contains("scribe")))).as("the book and both grants reach the doors").isNotNegative();
+
+        ended.space("chat").write(new TaskEntry("before the end", 1), HOUR, Map.of("subject", "person:ana"));
+        revoked.space("chat").write(new TaskEntry("before the revocation", 2), HOUR, Map.of("subject", "person:bo"));
+        long before = now();
+        assertThat(tickUntil(30, () -> f.space("chat").readAll(Template.of(TaskEntry.class), 10).size() == 2))
+                .as("the founder merges both lines while their writers hold the role").isNotNegative();
+
+        clock.advance(Duration.ofMinutes(1));
+        long endedAt = now();
+        assertThat(f.warrants().end(subject(ended.id()))).as("the ending grant").isPresent()
+                .get().satisfies(g -> assertThat(g.roles()).containsExactly("scribe"));
+        f.warrants().revoke(subject(revoked.id()));
+        assertThat(tickUntil(60, () -> !ended.warrants().roles().contains("scribe") && !revoked.warrants().roles().contains("scribe")))
+                .as("the end and the revocation reach the doors").isNotNegative();
+        clock.advance(Duration.ofMinutes(1));
+        assertThatThrownBy(() -> ended.space("chat").write(new TaskEntry("after the end", 3), HOUR, Map.of("subject", "person:ana")))
+                .as("the ended door's own replica refuses its write after the end").isInstanceOf(SpaceAdmissionException.class);
+
+        Node late = node("l", 4, WarrantsFixtures.id("d65-late"), "f");
+        assertThat(tickUntil(90, () -> late.warrants().book().isPresent()
+                && late.warrants().index().grant(subject(ended.id()), now()).isPresent()
+                && late.space("chat").knownEntries() + late.warrants().index().refusals().countReason("stamp") >= 2))
+                .as("the late replica hears the warrants and both lines").isNotNegative();
+        tickUntil(20, () -> false);
+        assertThat(late.space("chat").readAll(Template.of(TaskEntry.class), 10)).extracting(TaskEntry::topic)
+                .as("the ended door's line, written while it held the role; not the revoked door's").containsExactly("before the end");
+        assertThat(late.warrants().index().refusals().countReason("stamp")).as("the revoked door's line").isPositive();
+
+        WarrantsIndex index = late.warrants().index();
+        Map<String, String> person = Map.of("subject", "person:ana");
+        assertThat(index.judge(ended.id().agent("app"), "write", "chat", null, true, person, now(), before).permitted())
+                .as("an act stamped before the end").isTrue();
+        assertThat(index.judge(ended.id().agent("app"), "write", "chat", null, true, person, now(), endedAt + 1).permitted())
+                .as("an act stamped after the end").isFalse();
+        assertThat(index.judge(ended.id().agent("app"), "write", "chat", null, true, person, now()).permitted())
+                .as("an act judged now").isFalse();
+        assertThat(index.judge(revoked.id().agent("app"), "write", "chat", null, true, person, now(), before).permitted())
+                .as("a revocation counts for no act, whenever stamped").isFalse();
+    }
+
     /** Partitions exactly the given pairs ({@code a|b}), healing every other. */
     private void cut(List<String> pairs) {
         network.heal();

@@ -220,6 +220,25 @@ class SchemaFormsTest {
         assertThat(garbled.findings()).singleElement().satisfies(f -> assertThat(f.detail()).contains("not a application/edn;profile=malli document"));
     }
 
+    /**
+     * S5 (srad/a2ui-remix.md §10.37): a Malli card whose answer nests 10,000 deep is a finding, never a
+     * {@link StackOverflowError} out of {@code verify}.
+     */
+    @Test
+    void aMalliCardWhoseAnswerNestsTooDeepIsAFindingNotAStackOverflow() {
+        SchemaCards.Schema schema = SchemaCards.Schema.of("Claim", IRI, "1", SchemaCard.MALLI,
+                EdnTest.fixture("claim.malli.edn"), List.of(), "");
+        AssetCard card = SchemaCards.Server.of(() -> List.of(schema), Duration.ofHours(1)).describeAssets(group, publisher, now).get(0);
+        local.add(card);
+        String deep = "[:vector ".repeat(10_000) + ":int" + "]".repeat(10_000);
+        SchemaCards cards = reader((c, f) -> Optional.of(deep));
+        assertThat(cards.verify(card)).isEmpty();
+        assertThat(cards.findings()).singleElement().satisfies(f -> {
+            assertThat(f.kind()).isEqualTo("digest");
+            assertThat(f.detail()).contains("not a application/edn;profile=malli document").contains("nesting deeper than 64 levels");
+        });
+    }
+
     @Test
     void aCardOfAFormTheReaderDoesNotHoldOrABundledOtherFormStandsUnresolved() {
         Map<String, String> access = new LinkedHashMap<>(SchemaCard.card(group, publisher, now, Duration.ofHours(1), "Claim", "", IRI, "1",

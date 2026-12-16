@@ -54,14 +54,24 @@ public final class DataQueryClient {
     /**
      * One fetch's answer.
      *
-     * @param result    the result entry
-     * @param fromCache whether a live space result answered with no new query
+     * @param result       the result entry
+     * @param fromCache    whether a live space result answered with no new query
+     * @param confirmation whether the result stands (PT-Q-03)
+     * @param writer       who wrote the result entry, as the space verified it (its signer), so a reader checks the issuer
+     *                     of a typed result against its data card with the entry's own writer (srad/a2ui-remix.md D23,
+     *                     RMX-Q-SEC-09); null when the answer was made without a space entry
      */
-    public record Fetched(DataResult result, boolean fromCache, java.util.concurrent.CompletionStage<Confirmation> confirmation) {
+    public record Fetched(DataResult result, boolean fromCache, java.util.concurrent.CompletionStage<Confirmation> confirmation,
+                          AgentId writer) {
 
         /** A result that needs no confirmation: written by a guarded take, or read before provisional takes. */
         public Fetched(DataResult result, boolean fromCache) {
             this(result, fromCache, CompletableFuture.completedFuture(Confirmation.CONFIRMED));
+        }
+
+        /** A result whose writer is not known to the caller. */
+        public Fetched(DataResult result, boolean fromCache, java.util.concurrent.CompletionStage<Confirmation> confirmation) {
+            this(result, fromCache, confirmation, null);
         }
 
         /**
@@ -241,7 +251,11 @@ public final class DataQueryClient {
     /**
      * Fetches one asset query in one of the schemas its data card lists (SPEC §6.1a, srad/a2ui-remix.md §6.3.6 L4): the
      * query names {@code items} and {@code schema:<iri>@<version>} in {@code accepts}, so the provider answers in that
-     * schema or refuses with {@code unknown-schema}; and the answer is accepted from the card's issuer only.
+     * schema or refuses with {@code unknown-schema}; and the answer is accepted from the card's issuer only. A card whose
+     * {@code results} key does not list {@code items} answers no typed results, so it is asked as
+     * {@link #items(AssetCard, Map, Duration)} asks it, for text rows, whose result names no schema (T3 of the 2026-12-15
+     * review: a provider that predates typed results drops a query whose hash covers {@code accepts}, so the asker waited
+     * out its timeout for nothing).
      *
      * @param card       the asset's data card
      * @param parameters the query parameters
@@ -252,6 +266,9 @@ public final class DataQueryClient {
     public Optional<Fetched> items(AssetCard card, Map<String, String> parameters, DataQueryEntries.SchemaRef schema,
                                    Duration timeout) {
         Objects.requireNonNull(card, "card");
+        if (!answersItems(card)) {
+            return items(card, parameters, timeout);   // the results gate: text rows, never a hash the provider drops
+        }
         List<String> accepts = List.of(DataQueryEntries.ITEMS, DataQueryEntries.acceptSchema(schema));
         return fetch(card.asset(), parameters, accepts, card.issuer(), timeout);
     }
@@ -277,7 +294,7 @@ public final class DataQueryClient {
         Optional<Space.Entry<DataResult>> live = readTrustedEntry(results, from);
         if (live.isPresent()) {
             cacheHits.incrementAndGet();
-            return Optional.of(new Fetched(live.get().value(), true, confirmationOf(live.get(), results)));
+            return Optional.of(new Fetched(live.get().value(), true, confirmationOf(live.get(), results), live.get().issuer()));
         }
         // Subscribe before writing the query so the answer cannot slip between
         // the write and the wait; the listener applies the same issuer filter.
@@ -295,7 +312,7 @@ public final class DataQueryClient {
             // subscription; re-check once now that we are subscribed.
             readTrustedEntry(results, from).ifPresent(answer::complete);
             Space.Entry<DataResult> got = await(answer, results, from, timeout);
-            return Optional.of(new Fetched(got.value(), false, confirmationOf(got, results)));
+            return Optional.of(new Fetched(got.value(), false, confirmationOf(got, results), got.issuer()));
         } catch (TimeoutException e) {
             return Optional.empty();
         } catch (InterruptedException e) {

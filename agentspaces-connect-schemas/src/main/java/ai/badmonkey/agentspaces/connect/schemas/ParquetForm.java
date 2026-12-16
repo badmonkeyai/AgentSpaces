@@ -161,6 +161,18 @@ public final class ParquetForm implements SchemaForm {
     }
 
     private static MessageType parse(String document) {
+        // S5 (srad/a2ui-remix.md §10.37): Parquet's parser recurses once per group, so a document nested past the reader's
+        // bound is refused before it runs
+        int depth = 0;
+        for (int i = 0; i < document.length(); i++) {
+            char c = document.charAt(i);
+            if (c == '{' && ++depth > ai.badmonkey.agentspaces.connect.Edn.MAX_DEPTH) {
+                throw new IllegalArgumentException("not a Parquet message type: groups nested deeper than "
+                        + ai.badmonkey.agentspaces.connect.Edn.MAX_DEPTH + " levels");
+            } else if (c == '}') {
+                depth--;
+            }
+        }
         try {
             return MessageTypeParser.parseMessageType(document);
         } catch (RuntimeException e) {

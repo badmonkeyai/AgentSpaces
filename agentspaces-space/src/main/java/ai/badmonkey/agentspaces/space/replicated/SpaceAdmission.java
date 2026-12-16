@@ -103,12 +103,27 @@ public interface SpaceAdmission {
      *              that arrived before the record)
      * @param tags  the entry's tags, never null
      * @param value the entry's decoded value, read only when a rule needs it; may answer null (undecodable here)
+     * @param actMillis the act's own time, the physical part of its stamp (a merged record's {@code issued}, a merged
+     *              claim's {@code stamp}), or 0 for an act this replica judges as it happens (srad/authorization.md
+     *              D65: a grant that names roles counts for an act it was live at)
      */
     record EntryFacts(String kind, AgentId owner, java.util.Map<String, String> tags,
-                      java.util.function.Supplier<Object> value) {
+                      java.util.function.Supplier<Object> value, long actMillis) {
         public EntryFacts {
             tags = tags == null ? java.util.Map.of() : tags;
             value = value == null ? () -> null : value;
+            actMillis = Math.max(0, actMillis);
+        }
+
+        /** The facts of an act judged as it happens: no stamp of its own. */
+        public EntryFacts(String kind, AgentId owner, java.util.Map<String, String> tags,
+                          java.util.function.Supplier<Object> value) {
+            this(kind, owner, tags, value, 0);
+        }
+
+        /** These facts for an act stamped at {@code millis} (D65). */
+        public EntryFacts at(long millis) {
+            return new EntryFacts(kind, owner, tags, value, millis);
         }
 
         /** Whether the acting agent wrote the entry; an unknown writer counts as another's. */

@@ -53,7 +53,11 @@ public final class SchemaRenderings {
     /**
      * The renderings a connector host serves, by media type: JSON-LD and Malli, then every other form its classpath holds
      * ({@link SchemaForms}, srad/a2ui-remix.md §6.3.6 L1), such as those of {@code agentspaces-connect-schemas}.
+     *
+     * @deprecated the same map as {@link SchemaForms#renderers()}, the one name to use (srad/a2ui-remix.md Phase D part 4);
+     *             this alias goes in the next release
      */
+    @Deprecated(since = "0.8.0", forRemoval = true)
     public static Map<String, Function<Map<String, Object>, String>> standard() {
         return SchemaForms.renderers();
     }

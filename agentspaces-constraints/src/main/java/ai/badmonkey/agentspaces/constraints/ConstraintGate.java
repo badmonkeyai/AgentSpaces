@@ -36,8 +36,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -171,6 +173,10 @@ public final class ConstraintGate implements AutoCloseable {
     private final java.util.concurrent.atomic.AtomicLong dryChecks = new java.util.concurrent.atomic.AtomicLong();
     /** Checks the bound approvals of units that name a desk (SCU-R-04); null refuses every bound B. */
     private volatile ApprovalVerifier approvals;
+    /** The roles an agent holds, from the group's warrants (SCU-R-08 to R-10); null when the group proves none. */
+    private volatile Function<AgentId, Optional<Set<String>>> roles;
+    /** The agent this peer writes as, for its own roles (SCU-R-08). */
+    private volatile AgentId self;
 
     private ConstraintGate(Space constraints, Authorizer authorizer, String scope, InstantSource clock, String by, int cacheKeys) {
         this.constraints = constraints;
@@ -746,6 +752,43 @@ public final class ConstraintGate implements AutoCloseable {
         return approvals;
     }
 
+    /**
+     * Installs where roles come from (srad/springai-callback-updates.md §10.16): the group's warrants, as the roles an
+     * agent holds now. A B under a unit whose approver is a role this peer holds is admitted with no approval, because
+     * the authorized user performs it (SCU-R-08); role approvals are judged by whether their decider holds the role
+     * (SCU-R-09). A function that answers empty, or none installed, proves no role (SCU-R-10).
+     *
+     * @param roles the roles an agent holds, empty when the group cannot prove roles (no warrants)
+     * @param self  the agent this peer writes as
+     * @return this gate
+     */
+    public ConstraintGate roles(Function<AgentId, Optional<Set<String>>> roles, AgentId self) {
+        this.roles = roles;
+        this.self = self;
+        signalChange();
+        return this;
+    }
+
+    /** The roles an agent holds now, or empty when this gate can prove no roles (the group has no warrants). */
+    public Optional<Set<String>> rolesOf(AgentId agent) {
+        Function<AgentId, Optional<Set<String>>> r = roles;
+        if (r == null || agent == null) {
+            return Optional.empty();
+        }
+        try {
+            Optional<Set<String>> held = r.apply(agent);
+            return held == null ? Optional.empty() : held;
+        } catch (RuntimeException e) {
+            warn("cannot read the roles of " + agent + ": " + e);
+            return Optional.empty();
+        }
+    }
+
+    /** The space this gate reads its rule books from, where role approvals are written too (D13). */
+    public Space space() {
+        return constraints;
+    }
+
     /** The books this peer requires, each with the simple names of its types. */
     public Map<String, Set<String>> required() {
         return Map.copyOf(required);
@@ -933,14 +976,25 @@ public final class ConstraintGate implements AutoCloseable {
      */
     private Decision bound(Version v, Constraint c, Event e, String entryId, String eventKind, boolean record, boolean consume) {
         String key = Objects.requireNonNullElse(e.keyValue(c.key()), "");
+        String role = Constraint.roleOf(c.desk());
+        // SCU-R-08: an entry this peer writes, under a unit whose approver is a role it holds, is the authorized user
+        // performing the action: no approval. Only a real write (record); a dry check cannot know who will write
+        Optional<Set<String>> mine = role.isEmpty() ? Optional.empty() : rolesOf(self);
+        if (record && mine.isPresent() && mine.get().contains(role)) {
+            return Decision.ADMIT;
+        }
         String id = ApprovalBinding.approvalOf(e);
         String kind;
         String reason;
         ApprovalVerifier verifier = approvals;
         if (id.isEmpty()) {
             kind = Decision.APPROVAL_REQUIRED;
-            reason = e.type() + " needs an approval of " + c.desk() + " bound to it: ask the desk for this entry and carry "
-                    + ApprovalBinding.FIELD + "=<the ask's invocation id>";
+            reason = role.isEmpty()
+                    ? e.type() + " needs an approval of " + c.desk() + " bound to it: ask the desk for this entry and carry "
+                    + ApprovalBinding.FIELD + "=<the ask's invocation id>"
+                    : e.type() + " needs a holder of role " + role + ": one writes it, or approves this entry and it carries "
+                    + ApprovalBinding.FIELD + "=<the approval's id>"
+                    + (roles == null || rolesOf(self).isEmpty() ? " (this group has no warrants to prove the role)" : "");
         } else if (verifier == null) {
             kind = Decision.APPROVAL_REQUIRED;
             reason = "no approval verifier on this peer for " + c.desk();

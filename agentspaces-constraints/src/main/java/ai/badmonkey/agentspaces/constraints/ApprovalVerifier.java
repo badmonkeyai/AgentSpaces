@@ -66,4 +66,35 @@ public interface ApprovalVerifier {
      * @return the finding
      */
     Result verify(String desk, String approvalId, String argsHash, boolean consume);
+
+    /**
+     * One verifier for both kinds of approver (srad/springai-callback-updates.md §10.16): a unit that names a role
+     * ({@code role:<name>}) goes to {@code roles}, and any other to {@code desks}. Either may be null, and then its kind
+     * of approval is refused.
+     *
+     * @param desks the verifier of desks' decisions
+     * @param roles the verifier of role holders' decisions
+     * @return the verifier
+     */
+    static ByApprover byApprover(ApprovalVerifier desks, ApprovalVerifier roles) {
+        return new ByApprover(desks, roles);
+    }
+
+    /**
+     * The verifier {@link #byApprover} gives: desks' decisions for units that name a desk, role holders' for units that
+     * name a role.
+     *
+     * @param desks the verifier of desks' decisions, or null
+     * @param roles the verifier of role holders' decisions, or null
+     */
+    record ByApprover(ApprovalVerifier desks, ApprovalVerifier roles) implements ApprovalVerifier {
+        @Override
+        public Result verify(String approver, String approvalId, String argsHash, boolean consume) {
+            ApprovalVerifier v = Constraint.namesRole(approver) ? roles : desks;
+            if (v == null) {
+                return new Result(Outcome.REFUSED, "no verifier on this peer for approvals of " + approver);
+            }
+            return v.verify(approver, approvalId, argsHash, consume);
+        }
+    }
 }

@@ -178,6 +178,10 @@ class SchemaCardsCrossLanguageTest {
         if (Boolean.getBoolean("tsclient.required")) {
             assertThat(condition).as(why).isTrue();
         }
+        if (!condition) {
+            // r4 item 15: a skip is said out loud; the gate (verify-all.sh) passes -Dtsclient.required=true to fail instead
+            System.err.println("[SKIPPED] SchemaCardsCrossLanguageTest: needs " + why + " (pass -Dtsclient.required=true to fail instead)");
+        }
         Assumptions.assumeTrue(condition, why);
     }
 

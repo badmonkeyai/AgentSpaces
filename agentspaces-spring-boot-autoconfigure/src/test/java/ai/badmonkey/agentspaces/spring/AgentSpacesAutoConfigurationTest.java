@@ -169,8 +169,12 @@ class AgentSpacesAutoConfigurationTest {
         assertThat(gates.gate("fleet").loaded()).as("nothing published yet").isEmpty();
         assertThat(spaces.group("fleet").binder().constraintGate()).isSameAs(gates.gate("fleet"));
         assertThat(gates.gate("fleet").required()).containsOnlyKeys("refunds");
-        assertThat(gates.gate("fleet").approvalVerifier()).as("SCU-R-04: desk-bound units are judged by the desks")
-                .isInstanceOf(ai.badmonkey.agentspaces.connect.hitl.HitlApprovalVerifier.class);
+        // SCU-R-04 and §10.16: desk-bound units are judged by the desks, role-bound ones by the role's holders
+        assertThat(gates.gate("fleet").approvalVerifier()).isInstanceOfSatisfying(
+                ai.badmonkey.agentspaces.constraints.ApprovalVerifier.ByApprover.class, v -> {
+                    assertThat(v.desks()).isInstanceOf(ai.badmonkey.agentspaces.connect.hitl.HitlApprovalVerifier.class);
+                    assertThat(v.roles()).isInstanceOf(ai.badmonkey.agentspaces.connect.hitl.RoleApprovalVerifier.class);
+                });
         assertThat(gates.gate("fleet").required().get("refunds")).containsExactlyInAnyOrder("Refund", "Payout");
         // 2026-12-08: the gate's hour-long subscriptions are renewed by the node's loop, or the gate went deaf after an hour
         assertThat(node.loopParticipants()).as("the gate's renewal runs on the node's loop")

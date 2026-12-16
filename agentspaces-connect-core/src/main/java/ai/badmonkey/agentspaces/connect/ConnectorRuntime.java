@@ -806,6 +806,7 @@ public final class ConnectorRuntime implements AutoCloseable {
      * the take completed.
      */
     private void handle(Space space, TakenEntry<AssetInvocation> taken, Map<String, PeerId> requesters) {
+        long arrived = System.nanoTime();   // RMX-Q-MNT-03: a refusal carries its measured time from the take
         AssetInvocation invocation = taken.entry();
         String id = invocation.invocationId();
         Answered remembered = answered.get(id);
@@ -869,6 +870,11 @@ public final class ConnectorRuntime implements AutoCloseable {
             result = AssetInvocationResult.refused(invocation, colon > 0 ? approvalWhy.substring(0, colon) : "approval-required",
                     ai.badmonkey.agentspaces.connect.hitl.ApprovalGate.KEY + invocation.operation(), approvalWhy);
         } else {
+            result = null;
+        }
+        if (result != null) {
+            result = timed(result, arrived);
+        } else {
             AssetInvocationResult fromReplica = replicaResult(space, id);
             if (fromReplica != null) {
                 repeated.incrementAndGet();
@@ -892,6 +898,33 @@ public final class ConnectorRuntime implements AutoCloseable {
         }
         remember(id, result);
         finish(space, taken, result);
+    }
+
+    /** The result key of a refusal's measured duration in milliseconds (RMX-Q-MNT-03), as the records provider's. */
+    public static final String REFUSAL_MS = "ms";
+
+    /**
+     * RMX-Q-MNT-03 (the adversarial review of 2026-12-15, r3 S4): a refusal of this runtime (the card's {@code invoke-ops},
+     * the invoke scope, the source gate's {@code hitl.<operation>}) carries {@link #REFUSAL_MS}, the time from the take to
+     * the refusal, measured, beside its rule; and it is logged as one trace line ({@link #refusalTrace}). The result's
+     * map gains one key: no frame, record or field changes.
+     */
+    static AssetInvocationResult timed(AssetInvocationResult refused, long arrivedNanos) {
+        Map<String, String> result = new java.util.LinkedHashMap<>(refused.result());
+        result.put(REFUSAL_MS, String.format(java.util.Locale.ROOT, "%.3f", (System.nanoTime() - arrivedNanos) / 1e6));
+        AssetInvocationResult out = new AssetInvocationResult(refused.v(), refused.invocationId(), refused.asset(),
+                refused.operation(), false, result, refused.error(), refused.schema(), refused.item());
+        LOG.log(System.Logger.Level.INFO, () -> refusalTrace(out));
+        return out;
+    }
+
+    /**
+     * The trace line of a refusal: {@code connector refused asset=<a> op=<op> invocation=<id> code=<c> rule=<r> ms=<t>}.
+     */
+    static String refusalTrace(AssetInvocationResult r) {
+        return "connector refused asset=" + r.asset() + " op=" + r.operation() + " invocation=" + r.invocationId()
+                + " code=" + r.error() + " rule=" + r.result().getOrDefault("rule", "") + " ms="
+                + r.result().getOrDefault(REFUSAL_MS, "");
     }
 
     /** Why the source gate refuses the call, or null when no gate is set, the asset is not this connector's, or it passes. */

@@ -175,11 +175,6 @@ public final class TypedValues {
         return Objects.requireNonNull(value, "value").toPlainString();
     }
 
-    /** A date-time as UTC RFC 3339 text. */
-    public static String dateTime(Instant value) {
-        return Objects.requireNonNull(value, "value").toString();
-    }
-
     /** A date-time with no zone, read as UTC, as RFC 3339 text. */
     public static String dateTimeUtc(LocalDateTime value) {
         return Objects.requireNonNull(value, "value").toInstant(ZoneOffset.UTC).toString();

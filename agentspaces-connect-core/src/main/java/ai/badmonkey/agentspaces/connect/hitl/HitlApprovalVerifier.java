@@ -78,9 +78,29 @@ public final class HitlApprovalVerifier implements ApprovalVerifier {
         if (decision.isEmpty()) {
             return new Result(Outcome.PENDING, desk + " has not decided " + approvalId);
         }
-        Hitl.Decision d = decision.get();
+        return judge(desk, decision.get(), approvalId, argsHash, consume, space, r.desk().issuer(), clock, takeWait);
+    }
+
+    /**
+     * What a decision proves for one entry, whoever decided it: it approves, binds to {@code argsHash}, is valid now and
+     * has a single-use ticket, which a consuming check takes. Shared by desks (the desk's issuer decides) and roles (a
+     * holder of the role decides, srad/springai-callback-updates.md SCU-R-09).
+     *
+     * @param approver   the desk or role, for the reasons
+     * @param d          the decision
+     * @param approvalId the approval
+     * @param argsHash   the entry's hash
+     * @param consume    whether to take the ticket
+     * @param space      the space the decision and its ticket are in
+     * @param decider    the peer whose decision and ticket count
+     * @param clock      the clock
+     * @param takeWait   how long a consuming check waits to take the ticket
+     * @return the finding
+     */
+    static Result judge(String approver, Hitl.Decision d, String approvalId, String argsHash, boolean consume, Space space,
+                        ai.badmonkey.agentspaces.common.id.PeerId decider, InstantSource clock, Duration takeWait) {
         if (!d.approves()) {
-            return new Result(Outcome.REFUSED, desk + " decided " + d.verdict() + (d.reason().isEmpty() ? "" : " (" + d.reason() + ")"));
+            return new Result(Outcome.REFUSED, approver + " decided " + d.verdict() + (d.reason().isEmpty() ? "" : " (" + d.reason() + ")"));
         }
         if (!d.argsHash().equals(argsHash)) {
             return new Result(Outcome.MISMATCH, "the approval " + approvalId + " was for another entry");
@@ -90,12 +110,12 @@ public final class HitlApprovalVerifier implements ApprovalVerifier {
             return new Result(Outcome.REFUSED, "the approval was valid until " + d.validUntil());
         }
         if (!d.ticketed()) {
-            return new Result(Outcome.REFUSED, desk + " wrote no single-use ticket for " + approvalId
+            return new Result(Outcome.REFUSED, approver + " wrote no single-use ticket for " + approvalId
                     + "; an approval a rule depends on needs one (" + Hitl.TICKET + "=true and an ApprovalTicket)");
         }
         boolean ticket = consume
-                ? HitlTickets.take(space, r.desk().issuer(), approvalId, argsHash, takeWait)
-                : HitlTickets.present(space, r.desk().issuer(), approvalId, argsHash);
+                ? HitlTickets.take(space, decider, approvalId, argsHash, takeWait)
+                : HitlTickets.present(space, decider, approvalId, argsHash);
         if (!ticket) {
             return new Result(Outcome.USED, "the approval " + approvalId + " ran an entry already; one approval runs one entry");
         }

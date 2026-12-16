@@ -137,7 +137,9 @@ public final class SchemaCards {
                 String canonical = card.access().getOrDefault(SchemaCard.ACCESS_FORM, SchemaCard.CANONICAL);
                 Map<String, String> parameters = format == null || format.isBlank() || canonical.equals(format)
                         ? Map.of() : Map.of(SchemaCard.FORMAT, format);
-                return client.items(card, parameters, wait)
+                // unchecked (Phase C decision 2's opt-out): a schema card's answer names the schema it serves, which its own
+                // card does not list in conformsTo, and checking it would resolve the very card being read
+                return client.items(card, parameters, wait, false)
                         .filter(f -> f.result().error() == null || f.result().error().isBlank())
                         .flatMap(f -> documentOf(f.items(), format));
             };
@@ -788,6 +790,74 @@ public final class SchemaCards {
         return out;
     }
 
+    /**
+     * The finding kinds that make a whole typed result untrusted (srad/a2ui-remix.md §6.8, Phase C decision 2): it came from
+     * another issuer than its data card's, it names a schema its data card does not declare, or its digest is not the one a
+     * verified schema card publishes.
+     */
+    public static final Set<String> UNTRUSTED = Set.of("issuer", "not-declared", "digest");
+
+    /** The error code of a typed result a reader refused ({@link #checked}); never written to a space. */
+    public static final String UNTRUSTED_RESULT = "untrusted-result";
+
+    /**
+     * A typed result as a reader's default check left it, and what the check found.
+     *
+     * @param result   the result to use: as it came, refused (no items, {@link #UNTRUSTED_RESULT}), or without the items that
+     *                 failed their schema
+     * @param findings the findings of {@link #check(DataResult, DataCard, PeerId, boolean)}, empty when it held
+     */
+    public record Checked(DataResult result, List<Finding> findings) {
+        public Checked {
+            Objects.requireNonNull(result, "result");
+            findings = findings == null ? List.of() : List.copyOf(findings);
+        }
+
+        /** Whether the check refused the whole result. */
+        public boolean refused() {
+            return UNTRUSTED_RESULT.equals(result.errorCode());
+        }
+    }
+
+    /**
+     * The default check of a reader of typed results (srad/a2ui-remix.md §6.8, Phase C decision 2; the rule of the app feed):
+     * {@link #check(DataResult, DataCard, PeerId, boolean)} with the result entry's verified writer as the issuer and an
+     * aggregate's items ({@link #aggregate(Map)} of the query's parameters) not checked as records. A result with an
+     * {@code issuer}, {@code not-declared} or {@code digest} finding is refused whole: no items, its error saying why and its
+     * error code {@link #UNTRUSTED_RESULT}. An item with a {@code schema} finding is left out and the others stand. An
+     * {@code unresolved} result stands, unchecked against its schema. A text-row or failed result passes as it came.
+     *
+     * @param result     the result read
+     * @param dataCard   the data card of the asset queried, or null when the read named an asset only (no issuer or
+     *                   declaration check)
+     * @param writer     the peer that wrote the result entry, as the space verified it, or null when not known (no issuer
+     *                   check)
+     * @param parameters the query's parameters
+     * @return the result to use, with the findings
+     */
+    public Checked checked(DataResult result, DataCard dataCard, PeerId writer, Map<String, String> parameters) {
+        Objects.requireNonNull(result, "result");
+        if (!result.typed() || result.error() != null && !result.error().isBlank()) {
+            return new Checked(result, List.of());
+        }
+        List<Finding> found = check(result, dataCard, writer, aggregate(parameters));
+        for (Finding f : found) {
+            if (UNTRUSTED.contains(f.kind())) {
+                return new Checked(new DataResult(result.queryHash(), result.asset(), List.of(),
+                        "the result of " + result.asset() + " does not hold: " + f.detail(), result.servedBy(), result.schema(),
+                        List.of(), null, result.asOf(), UNTRUSTED_RESULT), found);
+            }
+        }
+        Set<String> bad = new java.util.HashSet<>();
+        found.stream().filter(f -> "schema".equals(f.kind())).forEach(f -> bad.add(f.key()));
+        if (bad.isEmpty()) {
+            return new Checked(result, found);
+        }
+        return new Checked(new DataResult(result.queryHash(), result.asset(), result.rows(), result.error(), result.servedBy(),
+                result.schema(), result.items().stream().filter(i -> !bad.contains(i.key())).toList(), result.page(),
+                result.asOf(), result.errorCode()), found);
+    }
+
     private Finding report(Finding finding) {
         seen.add(finding);
         findings.accept(finding);
@@ -1140,10 +1210,10 @@ public final class SchemaCards {
             this.renderers = renderers == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(renderers));   // in order: the card lists them so
         }
 
-        /** A server of a source's schemas with the renderings of {@link SchemaRenderings#standard()}. */
+        /** A server of a source's schemas with the renderings of {@link SchemaForms#renderers()}. */
         public static Server of(Source source, Duration ttl) {
             Objects.requireNonNull(source, "source");
-            return new Server(source::schemas, ttl, SchemaRenderings.standard());
+            return new Server(source::schemas, ttl, SchemaForms.renderers());
         }
 
         /** The distinct schemas now, the first name of each reference kept. */

@@ -85,6 +85,7 @@ class PythonConnectorClientTest {
     private PeerNode node;
     private ReplicatedSpace data;
     private ConnectorRuntime connector;
+    private ConnectorRuntime schemas;
     private Process worker;
 
     /** The orders table with one allowlisted operation, {@code reserve}, recording every run by invocation id. */
@@ -104,7 +105,9 @@ class PythonConnectorClientTest {
                 access.put("mode", "read-only,invoke");
                 access.put("invoke", AssetInvocations.CAPABILITY);
                 access.put(AssetInvocations.INVOKE_OPS, "reserve");
-                access.put(DataQueryEntries.RESULTS, DataQueryEntries.ITEMS);
+                // the data card (D23): typed items conforming to the order schema, which a reader's default check holds
+                // the result to (srad/a2ui-remix.md §6.8, Phase C decision 2)
+                DataCard.declare(access, new DataQueryEntries.SchemaRef(TypedOrders.IRI, TypedOrders.VERSION, ""));
                 return new AssetCard(card.id(), card.issuer(), card.group(), card.issued(), card.ttl(), card.asset(),
                         card.uri(), card.description(), card.shape(), card.freshness(), card.costHints(),
                         Map.copyOf(access));
@@ -144,6 +147,9 @@ class PythonConnectorClientTest {
         if (connector != null) {
             connector.close();
         }
+        if (schemas != null) {
+            schemas.close();
+        }
         if (data != null) {
             data.close();
         }
@@ -155,6 +161,10 @@ class PythonConnectorClientTest {
     private static void require(boolean condition, String why) {
         if (Boolean.getBoolean("tsclient.required")) {
             assertThat(condition).as(why).isTrue();
+        }
+        if (!condition) {
+            // r4 item 15: a skip is said out loud; the gate (verify-all.sh) passes -Dtsclient.required=true to fail instead
+            System.err.println("[SKIPPED] PythonConnectorClientTest: needs " + why + " (pass -Dtsclient.required=true to fail instead)");
         }
         Assumptions.assumeTrue(condition, why);
     }
@@ -206,11 +216,12 @@ class PythonConnectorClientTest {
         connector = new ConnectorRuntime(data, discovery, identity, "java-connector", provider, groupId,
                 Clock.systemUTC(), Duration.ofMinutes(1));
         connector.start();
-        // the data card of the orders schema, so the Python agent checks the typed result's reference against it
-        SchemaCards.Bundle bundle = SchemaCards.bundle(TypedOrders.IRI, TypedOrders.VERSION, TypedOrders.SCHEMA, Map.of());
-        discovery.publish(new ai.badmonkey.agentspaces.identity.AdvertisementSigner().sign(SchemaCard.card(groupId,
-                identity.peerId(), Instant.now(), Duration.ofHours(1), "Order", "An order", TypedOrders.REF, "",
-                bundle.toBytes().length, List.of(), List.of("id"), true, Map.of()), identity));   // a card served by query (D23)
+        // the schema card of the orders schema, served by query as a connector host serves it (D23), so the Python agent's
+        // default check (srad/a2ui-remix.md §6.8, Phase C decision 2) resolves it and checks the typed result against it
+        schemas = new ConnectorRuntime(data, discovery, identity, "java-connector-schemas", new SchemaCards.Server(
+                () -> List.of(new SchemaCards.Schema("Order", TypedOrders.REF, TypedOrders.SCHEMA, List.of("id"), "An order")),
+                Duration.ofHours(1), SchemaRenderings.standard()), groupId, Clock.systemUTC(), Duration.ofMinutes(1));
+        schemas.start();
         node.startTicking(Duration.ofMillis(250));
 
         worker = new ProcessBuilder(PYTHON, WORKER.toString(), "127.0.0.1", String.valueOf(port), FOUNDING, "90")
@@ -236,7 +247,8 @@ class PythonConnectorClientTest {
         // The query was answered by the Java runtime and the identical one served from the space.
         assertThat(report).contains("\"rows\":[\"1\",\"3\"]").contains("\"servedBy\":\"java-connector\"")
                 .contains("\"fromCache\":false").contains("\"cached\":true")
-                .contains("\"cacheHits\":1").contains("\"queriesSent\":2"); // the text query, then the typed one
+                // the text query, the typed one, and the default check's one query for the schema card's document
+                .contains("\"cacheHits\":1").contains("\"queriesSent\":3");
         assertThat(field(report, "connector")).isEqualTo(identity.peerId().value());
         assertThat(provider.table.executions()).as("one execution for two fetches").isEqualTo(1);
 

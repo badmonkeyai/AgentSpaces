@@ -25,8 +25,11 @@ import java.util.Map;
  * {@code b} (wire or simple names) narrowed by guards (field filter clauses), with {@code n} for cardinality,
  * {@code within} (an ISO duration) for response, the {@code key} ({@code field:<name>} or {@code tag:<name>})
  * that groups entries, and the enforcement list ({@code gate}, {@code monitor}, {@code jury}, {@code approval},
- * {@code planner}), and for a unit whose enforcement includes {@code approval}, the {@code desk} whose bound approval
- * admits its B (srad/springai-callback-updates.md D3; empty when none, and readers that predate it ignore it).
+ * {@code planner}), and for a unit whose enforcement includes {@code approval}, its approver in {@code desk}: a desk
+ * ({@code #name} or a desk card's id) whose bound approval admits its B (srad/springai-callback-updates.md D3), or a
+ * role, {@code role:<name>}, whose holders approve, edit or perform the B themselves (§10.16, SCU-R-07, D12); empty when
+ * none, and readers that predate it ignore it. A reader that predates roles looks for a desk named {@code role:...},
+ * finds none and refuses, so a role approver fails closed there.
  * Reserved entry type {@code ...constraints.Constraint#v1}; tagged {@code charter}, {@code charterVersion}, and
  * {@code unit}.
  */
@@ -45,6 +48,18 @@ public record Constraint(int v, String book, long version, String unit, String t
     public static final String JURY = "jury";
     /** A refusal of the unit's B is one a person's approval lifts (srad/springai-callback-updates.md SCU-R-03, R-04). */
     public static final String APPROVAL = "approval";
+    /** How a unit names a role as its approver, in {@code desk} (srad/springai-callback-updates.md SCU-R-07). */
+    public static final String ROLE_PREFIX = "role:";
+
+    /** Whether an approver names a role ({@code role:<name>}) rather than a desk. */
+    public static boolean namesRole(String approver) {
+        return approver != null && approver.startsWith(ROLE_PREFIX) && !approver.substring(ROLE_PREFIX.length()).isBlank();
+    }
+
+    /** The role an approver names, or empty when it names a desk. */
+    public static String roleOf(String approver) {
+        return namesRole(approver) ? approver.substring(ROLE_PREFIX.length()).strip() : "";
+    }
 
     public Constraint {
         aGuard = aGuard == null ? List.of() : List.copyOf(aGuard);

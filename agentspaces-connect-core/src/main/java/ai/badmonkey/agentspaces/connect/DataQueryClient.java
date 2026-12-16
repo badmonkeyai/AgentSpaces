@@ -60,9 +60,22 @@ public final class DataQueryClient {
      * @param writer       who wrote the result entry, as the space verified it (its signer), so a reader checks the issuer
      *                     of a typed result against its data card with the entry's own writer (srad/a2ui-remix.md D23,
      *                     RMX-Q-SEC-09); null when the answer was made without a space entry
+     * @param findings     what the default check of a typed result found ({@link SchemaCards#checked}, srad/a2ui-remix.md
+     *                     §6.8, Phase C decision 2): empty when it held, when the result is text rows, or when the read
+     *                     opted out of the check
      */
     public record Fetched(DataResult result, boolean fromCache, java.util.concurrent.CompletionStage<Confirmation> confirmation,
-                          AgentId writer) {
+                          AgentId writer, List<SchemaCards.Finding> findings) {
+
+        public Fetched {
+            findings = findings == null ? List.of() : List.copyOf(findings);
+        }
+
+        /** A fetch with its writer, before any check. */
+        public Fetched(DataResult result, boolean fromCache, java.util.concurrent.CompletionStage<Confirmation> confirmation,
+                       AgentId writer) {
+            this(result, fromCache, confirmation, writer, List.of());
+        }
 
         /** A result that needs no confirmation: written by a guarded take, or read before provisional takes. */
         public Fetched(DataResult result, boolean fromCache) {
@@ -125,6 +138,77 @@ public final class DataQueryClient {
     /** Sets the retraction window: the data space's settle window plus a margin. */
     public DataQueryClient retractionWindow(Duration window) {
         this.retractionWindow = Objects.requireNonNull(window, "window");
+        return this;
+    }
+
+    /** How long the default schema card resolver waits for a schema card's issuer to answer its query. */
+    public static final Duration DEFAULT_SCHEMA_WAIT = Duration.ofSeconds(5);
+    /** The resolver of the default check; null until set or first needed. */
+    private volatile SchemaCards schemaCards;
+    /** Whether typed results are checked by default (srad/a2ui-remix.md §6.8, Phase C decision 2). */
+    private volatile boolean checkSchemas = true;
+
+    /**
+     * Sets the schema card resolver the default check of typed results uses (srad/a2ui-remix.md §6.8, Phase C decision 2).
+     * A client given none resolves no schema card: it still checks a result's issuer and declaration, and every digest is
+     * {@code unresolved}, so the result stands unchecked against its schema. Give it one, or {@link #schemaCards(DiscoveryService)},
+     * to check digests and items too.
+     *
+     * @param resolver the resolver
+     * @return this client
+     */
+    public DataQueryClient schemaCards(SchemaCards resolver) {
+        this.schemaCards = Objects.requireNonNull(resolver, "resolver");
+        return this;
+    }
+
+    /**
+     * Sets the default check's resolver to one over a discovery service: every admitted peer's schema cards, local first,
+     * read by query through this client (unchecked, as a schema card's own answer is), waiting
+     * {@link #DEFAULT_SCHEMA_WAIT} for an issuer.
+     *
+     * @param discovery the group's discovery service
+     * @return this client
+     */
+    public DataQueryClient schemaCards(ai.badmonkey.agentspaces.discovery.DiscoveryService discovery) {
+        Objects.requireNonNull(discovery, "discovery");
+        return schemaCards(new SchemaCards(SchemaCards.Cards.of(discovery, Duration.ofSeconds(2)), null,
+                SchemaCards.Querier.of(this, DEFAULT_SCHEMA_WAIT), null, null));
+    }
+
+    /** The resolver of the default check: the one set, else one that resolves no card. */
+    public SchemaCards schemaCards() {
+        SchemaCards resolver = schemaCards;
+        if (resolver == null) {
+            synchronized (this) {
+                if (schemaCards == null) {
+                    schemaCards = new SchemaCards(new SchemaCards.Cards() {
+                        @Override
+                        public List<AssetCard> local(String shape) {
+                            return List.of();
+                        }
+
+                        @Override
+                        public List<AssetCard> remote(String shape) {
+                            return List.of();
+                        }
+                    }, null, null, null, null);
+                }
+                resolver = schemaCards;
+            }
+        }
+        return resolver;
+    }
+
+    /**
+     * Turns the default check of typed results off or on for every read of this client (the opt-out of srad/a2ui-remix.md
+     * §6.8, Phase C decision 2); a single read opts out with the {@code check} argument of {@code items}.
+     *
+     * @param check false to return typed results as they came
+     * @return this client
+     */
+    public DataQueryClient checkSchemas(boolean check) {
+        this.checkSchemas = check;
         return this;
     }
 
@@ -227,7 +311,18 @@ public final class DataQueryClient {
      * @return the answer, or empty when no connector answered in time
      */
     public Optional<Fetched> items(String asset, Map<String, String> parameters, Duration timeout) {
-        return fetch(asset, parameters, List.of(DataQueryEntries.ITEMS), null, timeout);
+        return items(asset, parameters, timeout, checkSchemas);
+    }
+
+    /**
+     * {@link #items(String, Map, Duration)}, checked or not. With no card there is no issuer or declaration check: the
+     * digest and the items are checked ({@link SchemaCards#checked}).
+     *
+     * @param check false to return the result as it came (the opt-out of srad/a2ui-remix.md §6.8, Phase C decision 2)
+     */
+    public Optional<Fetched> items(String asset, Map<String, String> parameters, Duration timeout, boolean check) {
+        Optional<Fetched> f = fetch(asset, parameters, List.of(DataQueryEntries.ITEMS), null, timeout);
+        return check ? f.map(got -> checked(got, null, parameters)) : f;
     }
 
     /**
@@ -237,15 +332,32 @@ public final class DataQueryClient {
      * from the card's issuer, on top of this client's own trust rule. Read the answer with
      * {@link Fetched#items()} or {@link Fetched#as(Class)}, which read both forms.
      *
+     * <p>A typed answer is checked by default (srad/a2ui-remix.md §6.8, Phase C decision 2; {@link SchemaCards#checked}):
+     * the result entry's verified writer against the card's issuer, the result's schema against the card's
+     * {@code conformsTo}, its digest against a verified schema card ({@link #schemaCards(SchemaCards)}), and each item
+     * against the schema, an aggregate's excepted. A result that fails is refused (no items, error code
+     * {@code untrusted-result}); an item that fails its schema is left out; {@link Fetched#findings()} says what was found.
+     * {@link #checkSchemas(boolean)} or {@link #items(AssetCard, Map, Duration, boolean)} opts out.
+     *
      * @param card       the asset's card
      * @param parameters the query parameters
      * @param timeout    how long to wait for a connector when the cache misses
      * @return the answer, or empty when no connector answered in time
      */
     public Optional<Fetched> items(AssetCard card, Map<String, String> parameters, Duration timeout) {
+        return items(card, parameters, timeout, checkSchemas);
+    }
+
+    /**
+     * {@link #items(AssetCard, Map, Duration)}, checked or not.
+     *
+     * @param check false to return the result as it came (the opt-out of srad/a2ui-remix.md §6.8, Phase C decision 2)
+     */
+    public Optional<Fetched> items(AssetCard card, Map<String, String> parameters, Duration timeout, boolean check) {
         Objects.requireNonNull(card, "card");
         List<String> accepts = answersItems(card) ? List.of(DataQueryEntries.ITEMS) : List.of();
-        return fetch(card.asset(), parameters, accepts, card.issuer(), timeout);
+        Optional<Fetched> f = fetch(card.asset(), parameters, accepts, card.issuer(), timeout);
+        return check ? f.map(got -> checked(got, card, parameters)) : f;
     }
 
     /**
@@ -265,12 +377,33 @@ public final class DataQueryClient {
      */
     public Optional<Fetched> items(AssetCard card, Map<String, String> parameters, DataQueryEntries.SchemaRef schema,
                                    Duration timeout) {
+        return items(card, parameters, schema, timeout, checkSchemas);
+    }
+
+    /**
+     * {@link #items(AssetCard, Map, DataQueryEntries.SchemaRef, Duration)}, checked or not.
+     *
+     * @param check false to return the result as it came (the opt-out of srad/a2ui-remix.md §6.8, Phase C decision 2)
+     */
+    public Optional<Fetched> items(AssetCard card, Map<String, String> parameters, DataQueryEntries.SchemaRef schema,
+                                   Duration timeout, boolean check) {
         Objects.requireNonNull(card, "card");
         if (!answersItems(card)) {
-            return items(card, parameters, timeout);   // the results gate: text rows, never a hash the provider drops
+            return items(card, parameters, timeout, check);   // the results gate: text rows, never a hash the provider drops
         }
         List<String> accepts = List.of(DataQueryEntries.ITEMS, DataQueryEntries.acceptSchema(schema));
-        return fetch(card.asset(), parameters, accepts, card.issuer(), timeout);
+        Optional<Fetched> f = fetch(card.asset(), parameters, accepts, card.issuer(), timeout);
+        return check ? f.map(got -> checked(got, card, parameters)) : f;
+    }
+
+    /** A fetch as the default check leaves it: the result to use and the findings (srad/a2ui-remix.md §6.8, decision 2). */
+    private Fetched checked(Fetched got, AssetCard card, Map<String, String> parameters) {
+        if (!got.result().typed()) {
+            return got;
+        }
+        SchemaCards.Checked c = schemaCards().checked(got.result(), card == null ? null : DataCard.of(card),
+                got.writer() == null ? null : got.writer().peer(), parameters);
+        return new Fetched(c.result(), got.fromCache(), got.confirmation(), got.writer(), c.findings());
     }
 
     /** Whether a card's {@code results} key lists typed items. */

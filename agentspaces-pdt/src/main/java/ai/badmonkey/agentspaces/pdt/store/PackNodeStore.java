@@ -20,6 +20,8 @@ import ai.badmonkey.agentspaces.peering.blocks.BlockStore;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedByInterruptException;
+import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
@@ -213,7 +215,8 @@ public final class PackNodeStore implements BlockStore, MetaStore, AutoCloseable
     private static final class Pack {
         final long id;
         final Path path;
-        FileChannel channel;
+        /** Shared by every thread; reopened when an interrupt closed it ({@link #reopen}). */
+        volatile FileChannel channel;
         long length;
         long dead;
 
@@ -224,6 +227,8 @@ public final class PackNodeStore implements BlockStore, MetaStore, AutoCloseable
             this.length = length;
         }
     }
+
+    private static final System.Logger LOG = System.getLogger(PackNodeStore.class.getName());
 
     private final Path dir;
     private final Options options;
@@ -380,7 +385,7 @@ public final class PackNodeStore implements BlockStore, MetaStore, AutoCloseable
             }
             Pack pack = packs.get(entry.pack);
             byte[] bytes = new byte[entry.length];
-            readFully(pack.channel, ByteBuffer.wrap(bytes), entry.payloadPosition());
+            read(pack, ByteBuffer.wrap(bytes), entry.payloadPosition());
             entry.lastAccess = nowMillis;
             return Optional.of(bytes);
         } catch (IOException e) {
@@ -406,7 +411,7 @@ public final class PackNodeStore implements BlockStore, MetaStore, AutoCloseable
             index.put(cid, entry);
             bytesUsed += bytes.length;
             if (options.syncEveryPut) {
-                current.channel.force(false);
+                force(current, false);
             }
             return true;
         } catch (IOException e) {
@@ -460,7 +465,7 @@ public final class PackNodeStore implements BlockStore, MetaStore, AutoCloseable
                 return Optional.empty();
             }
             byte[] bytes = new byte[entry.length];
-            readFully(packs.get(entry.pack).channel, ByteBuffer.wrap(bytes), entry.payloadPosition());
+            read(packs.get(entry.pack), ByteBuffer.wrap(bytes), entry.payloadPosition());
             return Optional.of(bytes);
         } catch (IOException e) {
             throw new UncheckedIOException("reading meta " + name, e);
@@ -481,7 +486,7 @@ public final class PackNodeStore implements BlockStore, MetaStore, AutoCloseable
             checkOpen();
             Entry entry = append(META_PREFIX + name, value, 0);
             if (options.syncEveryPut) {
-                current.channel.force(false);
+                force(current, false);
             }
             Entry previous = metaIndex.put(name, entry);
             if (previous != null) {
@@ -567,7 +572,7 @@ public final class PackNodeStore implements BlockStore, MetaStore, AutoCloseable
         try {
             checkOpen();
             for (Pack pack : packs.values()) {
-                pack.channel.force(true);
+                force(pack, true);
             }
         } catch (IOException e) {
             throw new UncheckedIOException("sync", e);
@@ -612,7 +617,7 @@ public final class PackNodeStore implements BlockStore, MetaStore, AutoCloseable
                 return;
             }
             for (Pack pack : packs.values()) {
-                pack.channel.force(true);
+                force(pack, true);
             }
             writeIndex();
             closeChannels();
@@ -689,13 +694,13 @@ public final class PackNodeStore implements BlockStore, MetaStore, AutoCloseable
         ByteBuffer prefix = ByteBuffer.allocate(4);
         while (offset + 4 <= pack.length) {
             prefix.clear();
-            readFully(pack.channel, prefix, offset);
+            read(pack, prefix, offset);
             int recordLength = prefix.getInt(0);
             if (recordLength < FIXED_OVERHEAD - 4 || offset + 4 + recordLength > pack.length) {
                 break;
             }
             ByteBuffer body = ByteBuffer.allocate(recordLength);
-            readFully(pack.channel, body, offset + 4);
+            read(pack, body, offset + 4);
             byte flag = body.get(0);
             int cidLength = body.getShort(1) & 0xFFFF;
             int payloadLength = recordLength - (FIXED_OVERHEAD - 4) - cidLength;
@@ -864,17 +869,17 @@ public final class PackNodeStore implements BlockStore, MetaStore, AutoCloseable
         out.putInt((int) crc.getValue());
         out.flip();
         long offset = current.length;
-        writeFully(current.channel, out, offset);
+        write(current, out, offset);
         current.length += recordBytes;
         return new Entry(current.id, offset, cidBytes.length, payload.length, lastAccess);
     }
 
     private void markDead(Pack pack, long offset) throws IOException {
-        writeFully(pack.channel, ByteBuffer.wrap(new byte[] {DEAD}), offset + 4);
+        write(pack, ByteBuffer.wrap(new byte[] {DEAD}), offset + 4);
     }
 
     private void roll() throws IOException {
-        current.channel.force(false);
+        force(current, false);
         current = newPack(packs.isEmpty() ? 1 : packs.lastKey() + 1);
     }
 
@@ -907,13 +912,13 @@ public final class PackNodeStore implements BlockStore, MetaStore, AutoCloseable
         ByteBuffer prefix = ByteBuffer.allocate(4);
         while (offset + 4 <= source.length) {
             prefix.clear();
-            readFully(source.channel, prefix, offset);
+            read(source, prefix, offset);
             int recordLength = prefix.getInt(0);
             if (recordLength < FIXED_OVERHEAD - 4 || offset + 4 + recordLength > source.length) {
                 break;
             }
             ByteBuffer body = ByteBuffer.allocate(recordLength);
-            readFully(source.channel, body, offset + 4);
+            read(source, body, offset + 4);
             byte flag = body.get(0);
             int cidLength = body.getShort(1) & 0xFFFF;
             int payloadLength = recordLength - (FIXED_OVERHEAD - 4) - cidLength;
@@ -936,7 +941,7 @@ public final class PackNodeStore implements BlockStore, MetaStore, AutoCloseable
             }
             offset += 4L + recordLength;
         }
-        current.channel.force(false);
+        force(current, false);
         hook.reached("compact.forced");
         source.channel.close();
         Files.deleteIfExists(source.path);
@@ -948,6 +953,61 @@ public final class PackNodeStore implements BlockStore, MetaStore, AutoCloseable
     private void checkOpen() {
         if (closed) {
             throw new IllegalStateException("store closed: " + dir);
+        }
+    }
+
+    /**
+     * A pack's channel is shared, and a {@code FileChannel} is interruptible: a thread interrupted inside a read or write
+     * closes it for every thread (found by the full core gate of 2026-12-16, example 33). These run the I/O and, when the
+     * channel was closed while the store is open, reopen it and try once more. The interrupted thread itself still
+     * fails, keeping its interrupt; every other thread goes on.
+     */
+    private void read(Pack pack, ByteBuffer buffer, long position) throws IOException {
+        try {
+            readFully(pack.channel, buffer, position);
+        } catch (ClosedByInterruptException interrupted) {
+            reopen(pack);
+            throw interrupted;
+        } catch (ClosedChannelException closed) {
+            reopen(pack);
+            buffer.clear();
+            readFully(pack.channel, buffer, position);
+        }
+    }
+
+    private void write(Pack pack, ByteBuffer buffer, long position) throws IOException {
+        try {
+            writeFully(pack.channel, buffer, position);
+        } catch (ClosedByInterruptException interrupted) {
+            reopen(pack);
+            throw interrupted;
+        } catch (ClosedChannelException closed) {
+            reopen(pack);
+            buffer.rewind();
+            writeFully(pack.channel, buffer, position);
+        }
+    }
+
+    private void force(Pack pack, boolean metaData) throws IOException {
+        try {
+            pack.channel.force(metaData);
+        } catch (ClosedByInterruptException interrupted) {
+            reopen(pack);
+            throw interrupted;
+        } catch (ClosedChannelException closed) {
+            reopen(pack);
+            pack.channel.force(metaData);
+        }
+    }
+
+    /** Opens a pack's channel again after an interrupt closed it; a closed store reopens nothing. */
+    private void reopen(Pack pack) throws IOException {
+        synchronized (pack) {
+            checkOpen();
+            if (!pack.channel.isOpen()) {
+                pack.channel = FileChannel.open(pack.path, StandardOpenOption.READ, StandardOpenOption.WRITE);
+                LOG.log(System.Logger.Level.INFO, "reopened pack " + pack.path.getFileName() + ", closed by an interrupted thread");
+            }
         }
     }
 

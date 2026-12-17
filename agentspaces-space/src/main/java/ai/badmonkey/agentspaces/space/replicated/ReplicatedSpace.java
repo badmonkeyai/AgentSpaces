@@ -196,6 +196,8 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
      * nor joins anti-entropy, so the group pays nothing for it (reviews/IDLE-WORK-2026-11-13.md item 15, 5a(f)).
      */
     private final boolean local;
+    /** The caught-up state (SPEC §7.3, srad/replica-caught-up.md §4): the rule, its evidence and its listeners. */
+    private final CatchUp catchUp;
 
     /** Bounds {@link #shardDroppedOrder} so a sharded replica offered a long stream
      * of out-of-shard entries does not accumulate acknowledgement lines forever. */
@@ -825,6 +827,10 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         // name that is already open fails here, loudly, instead of silently
         // stealing the first handle's replication.
         this.local = builder.local;
+        // Before the bus registration, whose callbacks feed it: local and writer-local spaces are caught up for good
+        this.catchUp = local ? CatchUp.local(builder.name, clock)
+                : CatchUp.replicated(builder.name, runtime, clock, builder.caughtUpSettings(),
+                        () -> instrumentation, () -> crdt.knownEntries(), this::wakeForCatchUp);
         if (!local) {
             // AZ-E-04 (SPEC §7.5a): a peer that may neither read nor write a closed space attaches no replica of it
             java.util.Optional<String> refused = admission.refusesAttach(identity.peerId(),
@@ -870,6 +876,27 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
                 @Override
                 public void matched(PeerId from) {
                     ReplicatedSpace.this.digestMatched(from);
+                }
+
+                // The caught-up evidence (srad/replica-caught-up.md §4): E1 to E5, never silence.
+                @Override
+                public boolean catchingUp() {
+                    return catchUp.catching();
+                }
+
+                @Override
+                public boolean caughtUpByFallback() {
+                    return catchUp.caughtUpByFallback();
+                }
+
+                @Override
+                public void held(PeerId from) {
+                    catchUp.held(from);
+                }
+
+                @Override
+                public void covered(PeerId from, ReconcilableState.Cover how) {
+                    catchUp.covered(from, how);
                 }
 
                 // Read secrecy (SPEC §7.5a, D29): whom this space is served to, by the admission's evidence.
@@ -979,6 +1006,20 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         // Spec §7.5: a member creates a space by publishing its advertisement. A writer-local space publishes none
         // (see refreshAdvertisement).
         refreshAdvertisement();
+        if (catchUp.catching()) {
+            runtime.wake(); // the catch-up pace (srad/replica-caught-up.md §3.4): out of any idle stretch now
+        }
+        if (!local) {
+            runtime.catchUpMoved(); // the node's space.catching hint names this space now (§3.5)
+        }
+    }
+
+    /** Wakes the space's participant, whose catch-up deadline a transition may have moved. */
+    private void wakeForCatchUp() {
+        ai.badmonkey.agentspaces.api.spi.DueWork.Registration registration = dueRegistration;
+        if (registration != null && dueRunner != Thread.currentThread()) {
+            registration.wake();
+        }
     }
 
     /**
@@ -1026,6 +1067,11 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         private final List<Class<?>> schemaHints = new ArrayList<>();
         private SpaceAdmission admission = SpaceAdmission.group();
         private Duration founderLease;
+        private Integer caughtUpPeers;
+        private Duration caughtUpAlone;
+        private Duration caughtUpCeiling;
+        private Duration caughtUpRearmAfter;
+        private Boolean caughtUpPreferKeeper;
 
         private Builder(GroupRuntime runtime, String name, PeerIdentity identity, String agentName) {
             this.runtime = Objects.requireNonNull(runtime, "runtime");
@@ -1394,6 +1440,89 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         }
 
         /**
+         * The holders whose covers the caught-up rule takes for this space (SPEC §7.3, srad/replica-caught-up.md
+         * §3.3): a space with durable meaning, whose loss a product could not repair, may ask 2. The node's setting by default
+         * ({@code agentspaces.space.caught-up.peers}, 1).
+         *
+         * @param peers from 1 to 8
+         * @return this builder
+         */
+        public Builder caughtUpPeers(int peers) {
+            this.caughtUpPeers = peers;
+            return this;
+        }
+
+        /**
+         * The lone bound of the caught-up rule for this space (SPEC §7.3, srad/replica-caught-up.md §3.3): how long no
+         * holder may be in view before this replica counts as the group's only one. The node's setting by default
+         * ({@code agentspaces.space.caught-up.alone}, 30 s).
+         *
+         * @param alone from 1 s to 10 min
+         * @return this builder
+         */
+        public Builder caughtUpAlone(Duration alone) {
+            this.caughtUpAlone = Objects.requireNonNull(alone, "alone");
+            return this;
+        }
+
+        /**
+         * The ceiling of the caught-up rule for this space: a catch-up that lasts this long ends, logged as a warning.
+         * The node's setting by default ({@code agentspaces.space.caught-up.ceiling}, 5 min).
+         *
+         * @param ceiling from 0 (none) to 1 h
+         * @return this builder
+         */
+        public Builder caughtUpCeiling(Duration ceiling) {
+            this.caughtUpCeiling = Objects.requireNonNull(ceiling, "ceiling");
+            return this;
+        }
+
+        /**
+         * How long the view must have been empty for the next member to re-arm this caught-up replica. The node's
+         * setting by default ({@code agentspaces.space.caught-up.rearm-after}, 2 min).
+         *
+         * @param rearmAfter from 0 (never) to 1 h
+         * @return this builder
+         */
+        public Builder caughtUpRearmAfter(Duration rearmAfter) {
+            this.caughtUpRearmAfter = Objects.requireNonNull(rearmAfter, "rearmAfter");
+            return this;
+        }
+
+        /**
+         * Whether a keeper holding this space must be among the covers while one is in view. The node's setting by
+         * default ({@code agentspaces.space.caught-up.prefer-keeper}, true).
+         *
+         * @param preferKeeper whether a keeper holder must cover
+         * @return this builder
+         */
+        public Builder caughtUpPreferKeeper(boolean preferKeeper) {
+            this.caughtUpPreferKeeper = preferKeeper;
+            return this;
+        }
+
+        /** The node's caught-up bounds with this builder's own over them; checked, naming one out of range. */
+        ai.badmonkey.agentspaces.peering.node.CaughtUpSettings caughtUpSettings() {
+            ai.badmonkey.agentspaces.peering.node.CaughtUpSettings settings = runtime.caughtUp();
+            if (caughtUpPeers != null) {
+                settings = settings.withPeers(caughtUpPeers);
+            }
+            if (caughtUpAlone != null) {
+                settings = settings.withAlone(caughtUpAlone);
+            }
+            if (caughtUpCeiling != null) {
+                settings = settings.withCeiling(caughtUpCeiling);
+            }
+            if (caughtUpRearmAfter != null) {
+                settings = settings.withRearmAfter(caughtUpRearmAfter);
+            }
+            if (caughtUpPreferKeeper != null) {
+                settings = settings.withPreferKeeper(caughtUpPreferKeeper);
+            }
+            return settings;
+        }
+
+        /**
          * Leases the space itself to its founders (spec §7.5): once this long
          * has passed on the space's clock the space becomes read-only, so
          * writes and takes throw {@link SpaceReadOnlyException} while reads keep
@@ -1494,6 +1623,32 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         @Override
         public AutoCloseable onChangeSignal(Runnable listener) {
             return ReplicatedSpace.this.onChangeSignal(listener);
+        }
+
+        @Override
+        public ai.badmonkey.agentspaces.api.space.ReplicaState replicaState() {
+            return ReplicatedSpace.this.replicaState();
+        }
+
+        @Override
+        public ai.badmonkey.agentspaces.api.space.ReplicaStatus replicaStatus() {
+            return ReplicatedSpace.this.replicaStatus();
+        }
+
+        @Override
+        public AutoCloseable onCaughtUp(Runnable listener) {
+            return ReplicatedSpace.this.onCaughtUp(listener);
+        }
+
+        @Override
+        public AutoCloseable onReplicaState(
+                java.util.function.Consumer<ai.badmonkey.agentspaces.api.space.ReplicaState> listener) {
+            return ReplicatedSpace.this.onReplicaState(listener);
+        }
+
+        @Override
+        public boolean awaitCaughtUp(Duration max) throws InterruptedException {
+            return ReplicatedSpace.this.awaitCaughtUp(max);
         }
 
         @Override
@@ -2093,8 +2248,10 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         }
         long pull = pullDue.get();
         long pullOnClock = pull == Long.MAX_VALUE ? Long.MAX_VALUE : nowMillis + Math.max(0, pull - localNow);
-        return Math.min(Math.min(Math.min(sweepDue.get(), retryDue.get()), Math.min(horizonDue.get(), pullOnClock)),
-                adDue.get());
+        // the caught-up rule reads the view and its deadlines here, so virtual time drives them (§4)
+        long caughtUp = catchUp.run(nowMillis);
+        return Math.min(Math.min(Math.min(Math.min(sweepDue.get(), retryDue.get()), Math.min(horizonDue.get(),
+                pullOnClock)), adDue.get()), caughtUp);
     }
 
     /**
@@ -3182,6 +3339,9 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         } catch (Exception e) {
             throw new IllegalStateException("failed deregistering space '" + name + "'", e);
         }
+        if (!local) {
+            runtime.catchUpMoved(); // the node's space.catching hint no longer names this space (§3.5)
+        }
         blockRetries.clear();
     }
 
@@ -3271,6 +3431,9 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
      */
     public boolean importState(byte[] state) {
         Objects.requireNonNull(state, "state");
+        if (state.length > 0) {
+            catchUp.imported(); // no state change: an imported replica still earns its cover (§2.5)
+        }
         return state.length > 0 && applySyncDelta(state);
     }
 
@@ -7837,6 +8000,33 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         Objects.requireNonNull(listener, "listener");
         changeListeners.add(listener);
         return () -> changeListeners.remove(listener);
+    }
+
+    // ---- the caught-up state (SPEC §7.3, srad/replica-caught-up.md §3.1)
+
+    @Override
+    public ai.badmonkey.agentspaces.api.space.ReplicaState replicaState() {
+        return catchUp.state();
+    }
+
+    @Override
+    public ai.badmonkey.agentspaces.api.space.ReplicaStatus replicaStatus() {
+        return catchUp.status();
+    }
+
+    @Override
+    public AutoCloseable onCaughtUp(Runnable listener) {
+        return catchUp.onCaughtUp(listener);
+    }
+
+    @Override
+    public AutoCloseable onReplicaState(java.util.function.Consumer<ai.badmonkey.agentspaces.api.space.ReplicaState> listener) {
+        return catchUp.onState(listener);
+    }
+
+    @Override
+    public boolean awaitCaughtUp(Duration max) throws InterruptedException {
+        return catchUp.await(max);
     }
 
     /**

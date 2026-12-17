@@ -261,6 +261,34 @@ final class TrieAudit {
         int exchanges;
     }
 
+    /**
+     * A descent's way to a cover (srad/replica-caught-up.md §4, E4), kept only for a state that catches up: the descent
+     * toward a partner ended with nothing pending, no answer of it was refused for a mismatch, none of its requests was
+     * dropped or capped, every id it found missing was queued, and every such id has since arrived. Then this replica
+     * holds every entry the partner held at the root's time that it lacked, and the partner covers it, once. A descent
+     * that fails one of these can never settle; the next round's root starts a new one. Under the monitor.
+     */
+    private static final class Settle {
+        final Descent descent;
+        /** False once a mismatch, a dropped or capped request, a full queue, or an id the partner left out spoils it. */
+        boolean clean = true;
+        /** Whether the descent ended with nothing pending and nothing in flight. */
+        boolean descended;
+        /** The ids the descent found this replica lacks that have not arrived yet. */
+        final Set<String> outstanding = new HashSet<>();
+        /** When it last moved: created, descended, or an id arrived. */
+        long lastMillis;
+
+        Settle(Descent descent, long now) {
+            this.descent = descent;
+            this.lastMillis = now;
+        }
+
+        boolean done() {
+            return descended && clean && outstanding.isEmpty();
+        }
+    }
+
     /** An entry id this member wants, and where it stands. Under the monitor. */
     private static final class Wanted {
         /** The member it is ready for or in flight at; null while it waits to be asked again. */
@@ -310,6 +338,8 @@ final class TrieAudit {
     private final Map<PeerId, Integer> rotation = lru();
     private final Map<PeerId, Map<String, Descent>> descents = lru();
     private final Map<PeerId, Opened> opened = lru();
+    /** Each partner's settling descents by stream (E4); only for states that catch up. */
+    private final Map<PeerId, Map<String, Settle>> settling = lru();
     // The fetch queue. These are not bounded by eviction, since an id whose partner were evicted would never be asked
     // again: they hold only members this member fetched from, and a member that leaves the view gives its ids back.
     private final Map<String, LinkedHashMap<String, Wanted>> wanted = new HashMap<>();
@@ -642,6 +672,15 @@ final class TrieAudit {
         descents.values().forEach(byStream -> byStream.values().removeIf(d -> now - d.lastMillis >= IDLE_MILLIS));
         descents.values().removeIf(Map::isEmpty);
         opened.values().removeIf(o -> now - o.at >= IDLE_MILLIS);
+        if (!settling.isEmpty()) {
+            for (Map.Entry<PeerId, Map<String, Settle>> e : settling.entrySet()) {
+                Map<String, Descent> current = descents.get(e.getKey());
+                e.getValue().entrySet().removeIf(s -> s.getValue().descended
+                        ? now - s.getValue().lastMillis >= PARKED_MILLIS // an id that never comes: give it up
+                        : current == null || current.get(s.getKey()) != s.getValue().descent); // the descent idled out
+            }
+            settling.values().removeIf(Map::isEmpty);
+        }
     }
 
     // ---- a body's tree
@@ -838,6 +877,7 @@ final class TrieAudit {
     private void descend(PeerId from, String stream, ReconcilableState state, List<Bodies.TreeNode> answered,
                          Map<String, List<Bodies.TreeNode>> requests, Map<String, List<String>> fetch) {
         long now = clock.getAsLong();
+        boolean catching = state.catchingUp(); // read outside the monitor: a volatile read in a space
         List<String> refused = new ArrayList<>();
         List<Bodies.TreeNode> accepted = new ArrayList<>();
         Descent descent;
@@ -861,6 +901,14 @@ final class TrieAudit {
                     descent = new Descent();
                     byStream.put(stream, descent);
                     exchanged = true;
+                    if (catching) {
+                        settling.computeIfAbsent(from, k -> new HashMap<>()).put(stream, new Settle(descent, now));
+                    } else {
+                        Map<String, Settle> stale = settling.get(from);
+                        if (stale != null) {
+                            stale.remove(stream);
+                        }
+                    }
                 } else {
                     Expected expected = descent == null ? null : descent.expected.get(path);
                     if (expected == null || !descent.inFlight.containsKey(path)) {
@@ -946,6 +994,7 @@ final class TrieAudit {
         // exchange, so a partner sending such bodies drew up to 256 request nodes per body for ever, past the
         // 64-exchange bound (the TypeScript adversarial review of 2026-11-15, ADV-TS-1, which Java shared).
         List<Bodies.TreeNode> next = new ArrayList<>();
+        boolean settled = false;
         synchronized (this) {
             Map<String, Descent> byStream = descents.get(from);
             if (exchanged && descent != null && byStream != null && byStream.get(stream) == descent) {
@@ -984,13 +1033,40 @@ final class TrieAudit {
                     descent.inFlight.put(ask.path(), ask.count());
                     next.add(Bodies.TreeNode.request(ask.path().nibbles(), ask.count()));
                 }
-                if (descent.pending.isEmpty() && descent.inFlight.isEmpty()) {
+                boolean ended = descent.pending.isEmpty() && descent.inFlight.isEmpty();
+                if (ended) {
                     byStream.remove(stream); // nothing left to ask: the stream is done for the round
                     if (byStream.isEmpty()) {
                         descents.remove(from);
                     }
                 }
+                Map<String, Settle> settles = settling.get(from);
+                Settle settle = settles == null ? null : settles.get(stream);
+                if (settle != null && settle.descent == descent) {
+                    // E4: any refusal of this descent's answers, or a request dropped or capped, spoils it for good
+                    if (dropped || refused.contains("fingerprint-mismatch") || refused.contains("shape-mismatch")
+                            || refused.contains("descent-capped")) {
+                        settle.clean = false;
+                    }
+                    settle.outstanding.addAll(ids);
+                    if (ended) {
+                        settle.descended = true;
+                        settle.lastMillis = now;
+                    }
+                    if (settle.done()) {
+                        settles.remove(stream);
+                        settled = true;
+                    } else if (!settle.clean) {
+                        settles.remove(stream);
+                    }
+                    if (settles.isEmpty()) {
+                        settling.remove(from);
+                    }
+                }
             }
+        }
+        if (settled) {
+            state.covered(from, ReconcilableState.Cover.AUDITED); // E4, with no monitor held
         }
         for (String reason : refused) {
             refuse(from, stream, reason);
@@ -1034,6 +1110,7 @@ final class TrieAudit {
                 if (w == null) {
                     if (byId.size() >= WANTED_MAX && !evictWaiting(byId)) {
                         fetchQueueFull.incrementAndGet(); // a later audit names it again
+                        spoil(partner, stream); // E4: an id never queued never arrives by this descent
                         continue;
                     }
                     w = new Wanted();
@@ -1224,6 +1301,7 @@ final class TrieAudit {
      */
     void fetched(PeerId from, Batch batch, Set<String> received, long left) {
         List<Batch> out;
+        List<Map.Entry<PeerId, ReconcilableState>> covers = List.of();
         synchronized (this) {
             long now = clock.getAsLong();
             LinkedHashMap<String, Wanted> byId = wanted.get(batch.stream);
@@ -1280,15 +1358,70 @@ final class TrieAudit {
                         for (String id : missing) {
                             requeue(batch.stream, byId.get(id), from, now);
                         }
+                        // E4: the partner left out ids its own audit named, so its set moved since the root
+                        Map<String, Settle> settles = settling.get(from);
+                        Settle settle = settles == null ? null : settles.get(batch.stream);
+                        if (settle != null && !java.util.Collections.disjoint(settle.outstanding, missing)) {
+                            settle.clean = false;
+                        }
                     }
                 }
                 if (byId.isEmpty()) {
                     wanted.remove(batch.stream);
                 }
             }
+            covers = arrived(batch.stream, received, now);
             out = late ? List.of() : pump(from, now);
         }
+        for (Map.Entry<PeerId, ReconcilableState> cover : covers) {
+            cover.getValue().covered(cover.getKey(), ReconcilableState.Cover.AUDITED); // E4, with no monitor held
+        }
         send(out);
+    }
+
+    /**
+     * E4: ids of a stream arrived, from whichever member: each settling descent of the stream no longer waits for them.
+     * Answers the partners whose descent settled with them, each once, and forgets every descent that can no longer
+     * settle. Under the monitor.
+     */
+    private List<Map.Entry<PeerId, ReconcilableState>> arrived(String stream, Set<String> received, long now) {
+        if (settling.isEmpty()) {
+            return List.of();
+        }
+        List<Map.Entry<PeerId, ReconcilableState>> covers = new ArrayList<>();
+        ReconcilableState state = states.get(stream);
+        for (java.util.Iterator<Map.Entry<PeerId, Map<String, Settle>>> it = settling.entrySet().iterator();
+             it.hasNext(); ) {
+            Map.Entry<PeerId, Map<String, Settle>> e = it.next();
+            Settle settle = e.getValue().get(stream);
+            if (settle == null) {
+                continue;
+            }
+            if (settle.outstanding.removeAll(received)) {
+                settle.lastMillis = now;
+            }
+            if (settle.done()) {
+                e.getValue().remove(stream);
+                if (state != null) {
+                    covers.add(Map.entry(e.getKey(), state));
+                }
+            } else if (!settle.clean) {
+                e.getValue().remove(stream);
+            }
+            if (e.getValue().isEmpty()) {
+                it.remove();
+            }
+        }
+        return covers;
+    }
+
+    /** E4: a partner's settling descent of a stream can no longer settle. Under the monitor. */
+    private void spoil(PeerId partner, String stream) {
+        Map<String, Settle> settles = settling.get(partner);
+        Settle settle = settles == null ? null : settles.get(stream);
+        if (settle != null) {
+            settle.clean = false;
+        }
     }
 
     /** Sends an id back to wait for another member, after a jittered backoff. Under the monitor. */

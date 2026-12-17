@@ -1015,8 +1015,7 @@ public final class A2aGateway implements AutoCloseable {
     }
 
     private static boolean settled(String state) {
-        return terminal(state) || A2aMessages.States.INPUT_REQUIRED.equals(state)
-                || "auth-required".equals(state) || "rejected".equals(state);
+        return terminal(state) || A2aMessages.States.interrupted(state);
     }
 
     /**
@@ -1032,9 +1031,7 @@ public final class A2aGateway implements AutoCloseable {
     }
 
     private static boolean terminal(String state) {
-        return A2aMessages.States.COMPLETED.equals(state)
-                || A2aMessages.States.CANCELED.equals(state)
-                || A2aMessages.States.FAILED.equals(state);
+        return A2aMessages.States.terminal(state);   // A2A 1.0: rejected is terminal too, so it is neither cancelable nor subscribable
     }
 
     /**

@@ -550,6 +550,8 @@ public class AgentSpacesAutoConfiguration {
                 .auditBudget(properties.auditBudget())
                 .renewShorteningLog(properties.renewShorteningLog()) // RE-H-01
                 .horizon(properties.horizonPerEntry()) // RE-H-04, wire.horizon=1
+                .caughtUp(properties.caughtUp()) // SPEC §7.3, srad/replica-caught-up.md §3.3
+                .caughtUpStanding(properties.caughtUpStanding()) // §3.5: space.standing and space.catching
                 // reviews/LOST-MEMBER-RETIREMENT-2026-11-18.md: retirement on, post-retirement opt-in
                 .retirement(properties.getRetirement().isEnabled())
                 .postRetirement(properties.getPostRetirement().isEnabled());

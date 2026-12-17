@@ -31,8 +31,9 @@ public interface A2aRunProtocol {
     /**
      * What a run says about a task, besides a typed result.
      *
-     * @param state    {@code failed}, {@code canceled}, {@code input-required}, or {@code working} with a message (the
-     *                 run waits for someone else's answer, such as a desk's)
+     * @param state    {@code failed}, {@code rejected} (a rule declined the run before any work), {@code canceled},
+     *                 {@code input-required}, {@code auth-required} (the run waits for the caller's sign-in or consent),
+     *                 or {@code working} with a message (the run waits for someone else's answer, such as a desk's)
      * @param message  the status message: the failure's reason, the question
      * @param metadata the status message's metadata: for {@code input-required}, the type the answer must decode to
      *                 ({@code agentspaces.answerType}) and the value the run proposes ({@code agentspaces.payload})

@@ -377,4 +377,82 @@ class AgentSpacesPropertiesTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("agentspaces.space.horizon");
     }
+
+    /**
+     * The caught-up keys (SPEC §7.3, srad/replica-caught-up.md §3.3): bound in Spring's relaxed forms, with their
+     * defaults, reaching every group's spaces through the node; a misspelt key, a malformed value or
+     * one out of range refuses naming the key.
+     */
+    @Test
+    void theCaughtUpKeysBindReachTheNodeAndRefuseBadValues() throws Exception {
+        AgentSpacesProperties defaults = new AgentSpacesProperties();
+        assertThat(defaults.caughtUp()).isEqualTo(ai.badmonkey.agentspaces.peering.node.CaughtUpSettings.DEFAULTS);
+
+        // Spring binds agentspaces.space.caught-up.peers into the strict map under the key caught-up.peers
+        AgentSpacesProperties p = new AgentSpacesProperties();
+        p.getSpace().put("caught-up.peers", "2");
+        p.getSpace().put("caught-up.alone", "45s");
+        p.getSpace().put("caughtUp.ceiling", "PT10M");
+        p.getSpace().put("caught-up.rearm-after", "0");
+        p.getSpace().put("CAUGHT_UP.PREFER_KEEPER", "false");
+        p.refuseUnknownKeys();
+        ai.badmonkey.agentspaces.peering.node.CaughtUpSettings bound = p.caughtUp();
+        assertThat(bound.peers()).isEqualTo(2);
+        assertThat(bound.alone()).isEqualTo(Duration.ofSeconds(45));
+        assertThat(bound.ceiling()).isEqualTo(Duration.ofMinutes(10));
+        assertThat(bound.rearmAfter()).isEqualTo(Duration.ZERO);
+        assertThat(bound.preferKeeper()).isFalse();
+
+        AgentSpacesAutoConfiguration autoConfig = new AgentSpacesAutoConfiguration();
+        ai.badmonkey.agentspaces.identity.PeerIdentity identity = ai.badmonkey.agentspaces.identity.PeerIdentity.generate();
+        ai.badmonkey.agentspaces.peering.node.PeerNode node = autoConfig.buildNode(p, identity, List.of(), List.of(),
+                List.of(), null);
+        try {
+            ai.badmonkey.agentspaces.peering.node.GroupRuntime runtime = node.joinGroup(
+                    new ai.badmonkey.agentspaces.api.ad.GroupAdvertisement("aspace://zCaughtUp", identity.peerId(),
+                            ai.badmonkey.agentspaces.common.id.GroupId.of("zCaughtUp"), java.time.Instant.EPOCH,
+                            Duration.ofDays(1), "caught-up",
+                            ai.badmonkey.agentspaces.api.ad.GroupAdvertisement.MembershipPolicy.OPEN,
+                            ai.badmonkey.agentspaces.api.space.ConflictStrategyType.LEASE_RACE,
+                            ai.badmonkey.agentspaces.api.ad.GroupAdvertisement.GossipParameters.defaults()),
+                    ai.badmonkey.agentspaces.peering.membership.GroupMembership.Config.defaults(), List.of());
+            assertThat(runtime.caughtUp()).as("the bounds reach every group's spaces").isEqualTo(bound);
+            assertThat(node.caughtUpStanding()).as("the standing hints are on by default").isTrue();
+            assertThat(node.advertisedHints(runtime.id()))
+                    .containsEntry(ai.badmonkey.agentspaces.peering.node.StandingHints.STANDING_HINT, "1");
+        } finally {
+            node.close();
+        }
+
+        AgentSpacesProperties quiet = new AgentSpacesProperties();
+        quiet.getSpace().put("caught-up.standing", "false");
+        quiet.refuseUnknownKeys();
+        assertThat(quiet.caughtUpStanding()).isFalse();
+        ai.badmonkey.agentspaces.peering.node.PeerNode quietNode = autoConfig.buildNode(quiet, identity, List.of(),
+                List.of(), List.of(), null);
+        try {
+            assertThat(quietNode.caughtUpStanding()).as("the key reaches the node").isFalse();
+            assertThat(quietNode.wireHints())
+                    .doesNotContainKey(ai.badmonkey.agentspaces.peering.node.StandingHints.STANDING_HINT);
+        } finally {
+            quietNode.close();
+        }
+        AgentSpacesProperties notABoolean = new AgentSpacesProperties();
+        notABoolean.getSpace().put("caught-up.standing", "maybe");
+        assertThatThrownBy(notABoolean::caughtUpStanding).hasMessageContaining("agentspaces.space.caught-up.standing");
+
+        AgentSpacesProperties misspelt = new AgentSpacesProperties();
+        misspelt.getSpace().put("caught-up.peer", "2");
+        assertThatThrownBy(misspelt::refuseUnknownKeys).hasMessageContaining("agentspaces.space.caught-up.peer ");
+        AgentSpacesProperties tooMany = new AgentSpacesProperties();
+        tooMany.getSpace().put("caught-up.peers", "9");
+        assertThatThrownBy(tooMany::caughtUp).hasMessageContaining("agentspaces.space.caught-up.peers")
+                .hasMessageContaining("from 1 to 8");
+        AgentSpacesProperties malformed = new AgentSpacesProperties();
+        malformed.getSpace().put("caught-up.alone", "soon");
+        assertThatThrownBy(malformed::caughtUp).hasMessageContaining("agentspaces.space.caught-up.alone");
+        AgentSpacesProperties tooLong = new AgentSpacesProperties();
+        tooLong.getSpace().put("caught-up.ceiling", "2h");
+        assertThatThrownBy(tooLong::caughtUp).hasMessageContaining("agentspaces.space.caught-up.ceiling");
+    }
 }

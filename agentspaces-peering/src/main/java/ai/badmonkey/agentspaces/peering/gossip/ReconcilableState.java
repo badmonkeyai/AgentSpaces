@@ -86,6 +86,61 @@ public interface ReconcilableState {
     default void matched(ai.badmonkey.agentspaces.common.id.PeerId from) {
     }
 
+    // ---- the caught-up evidence (SPEC §7.3, srad/replica-caught-up.md §2.1, §4): told by the bus, read by the state
+
+    /** How a holder covered this replica: the strong evidence of srad/replica-caught-up.md §2.1. */
+    enum Cover {
+        /** E1: the holder opened a hashed round whose hash for the stream equals this replica's. */
+        MATCHED,
+        /** E3: this replica's pull was answered with nothing left for the stream. */
+        PULLED,
+        /** E4: a trie descent toward the holder ended settled, every fetch of it answered with nothing left. */
+        AUDITED,
+        /** E5: a probe or its acknowledgement carried a hash for the stream equal to this replica's. */
+        PROBED
+    }
+
+    /**
+     * Whether this state is catching up (SPEC §7.3): while any registered state is, the node keeps its anti-entropy
+     * at the base period and its probes carry hashes, and the bus reads probe hashes as evidence for it. The default
+     * never catches up, so a node with no such state pays nothing.
+     *
+     * @return whether it is catching up
+     */
+    default boolean catchingUp() {
+        return false;
+    }
+
+    /**
+     * Whether this state is caught up, but only by the fallback of SPEC §7.3 (srad/replica-caught-up.md §22.1): its
+     * node lists it in {@code space.catching} and names it in {@code space.fallback}, so peers count its covers only
+     * in a fallback of their own. The default never is.
+     *
+     * @return whether it turned by the fallback and has not caught up since
+     */
+    default boolean caughtUpByFallback() {
+        return false;
+    }
+
+    /**
+     * E2 and E5: a member named this stream in an anti-entropy body or a probe's hashes, so it holds the stream. The
+     * default ignores it.
+     *
+     * @param from the member
+     */
+    default void held(ai.badmonkey.agentspaces.common.id.PeerId from) {
+    }
+
+    /**
+     * E1, E3, E4 or E5 with an equal hash: this replica now holds everything the member held of the stream at some
+     * moment after the evidence was asked for. The default ignores it.
+     *
+     * @param from the member
+     * @param how  the kind of evidence
+     */
+    default void covered(ai.badmonkey.agentspaces.common.id.PeerId from, Cover how) {
+    }
+
     // ---- read secrecy (SPEC §7.5a and §5.3, srad/authorization.md D29, AZ-E-04): whom this stream is served to
 
     /**

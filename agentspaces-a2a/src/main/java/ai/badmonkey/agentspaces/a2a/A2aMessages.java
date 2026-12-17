@@ -71,8 +71,22 @@ public final class A2aMessages {
         public static final String FAILED = "failed";
         /** The run waits for the caller's answer: a follow-up message on the task resumes it. */
         public static final String INPUT_REQUIRED = "input-required";
+        /** The agent decided not to perform the task (A2A 1.0, terminal): a rule declined it before any work. */
+        public static final String REJECTED = "rejected";
+        /** The run waits for the caller's sign-in or consent (A2A 1.0, interrupted). */
+        public static final String AUTH_REQUIRED = "auth-required";
 
         private States() {
+        }
+
+        /** Whether a task in this state has ended (A2A 1.0's terminal states): completed, canceled, failed or rejected. */
+        public static boolean terminal(String state) {
+            return COMPLETED.equals(state) || CANCELED.equals(state) || FAILED.equals(state) || REJECTED.equals(state);
+        }
+
+        /** Whether a task in this state waits for someone (A2A 1.0's interrupted states): input-required or auth-required. */
+        public static boolean interrupted(String state) {
+            return INPUT_REQUIRED.equals(state) || AUTH_REQUIRED.equals(state);
         }
     }
 
@@ -157,17 +171,28 @@ public final class A2aMessages {
     /**
      * An A2A task status.
      *
-     * @param state   one of {@link States}
-     * @param message an agent message explaining the state, present on
-     *                {@link States#FAILED}; omitted from JSON when absent
+     * @param state     one of {@link States}
+     * @param message   an agent message explaining the state, present on
+     *                  {@link States#FAILED}; omitted from JSON when absent
+     * @param timestamp when the state was entered, ISO 8601 (A2A 1.0 {@code TaskStatus.timestamp}); omitted when absent
      */
     @com.fasterxml.jackson.annotation.JsonInclude(
             com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-    public record Status(String state, Message message) {
+    public record Status(String state, Message message, String timestamp) {
 
-        /** Returns a status with no explanatory message. */
+        /** Returns a status with no explanatory message and no timestamp. */
         public Status(String state) {
-            this(state, null);
+            this(state, null, null);
+        }
+
+        /** Returns a status with no timestamp. */
+        public Status(String state, Message message) {
+            this(state, message, null);
+        }
+
+        /** Returns this status stamped with the moment its state was entered. */
+        public Status at(java.time.Instant when) {
+            return new Status(state, message, when == null ? null : when.toString());
         }
     }
 

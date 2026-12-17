@@ -328,8 +328,9 @@ public final class PdtPayloads implements BulkPayloads {
         if (callbacks == null) {
             return;
         }
-        fetched.incrementAndGet();
+        // the bytes before the count: a reader that sees the count also sees its bytes (Stats is read unlocked)
         bytesReceived.addAndGet(fetch.progress().bytesReceived());
+        fetched.incrementAndGet();
         pin(ref);
         remember(ref);
         callbacks.forEach(Runnable::run);

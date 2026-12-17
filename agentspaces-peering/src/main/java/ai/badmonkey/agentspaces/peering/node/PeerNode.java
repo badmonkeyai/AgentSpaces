@@ -774,6 +774,13 @@ public final class PeerNode implements AutoCloseable {
     private final long auditBudget;
     /** Whether a space on this node logs its first shortening renewal ({@code agentspaces.space.renew-shortening-log}). */
     private final boolean renewShorteningLog;
+    /** The caught-up rule's bounds for every space this node opens (SPEC §7.3, srad/replica-caught-up.md §3.3). */
+    private final CaughtUpSettings caughtUp;
+    /**
+     * Whether this node advertises its catch-up standing ({@link StandingHints}, {@code agentspaces.space.caught-up.
+     * standing}): {@code space.standing=1}, and per group {@code space.catching} with the spaces still catching up.
+     */
+    private final boolean caughtUpStanding;
     /** Whether this node advertises {@link #HORIZON_HINT} ({@code agentspaces.space.horizon=per-entry}). */
     private final boolean horizonPerEntry;
     /**
@@ -1483,6 +1490,11 @@ public final class PeerNode implements AutoCloseable {
         this.auditSessions = builder.auditSessions;
         this.auditBudget = builder.auditBudget;
         this.renewShorteningLog = builder.renewShorteningLog;
+        this.caughtUp = builder.caughtUp;
+        this.caughtUpStanding = builder.caughtUpStanding;
+        if (caughtUpStanding) {
+            nodeHints.put(StandingHints.STANDING_HINT, "1"); // srad/replica-caught-up.md §3.5, step 2
+        }
         this.horizonPerEntry = builder.horizonPerEntry;
         if (lazyPush) {
             nodeHints.put(TREE_HINT, "1");
@@ -1758,6 +1770,8 @@ public final class PeerNode implements AutoCloseable {
         private int auditSessions = 4;
         private long auditBudget = 1L << 20;
         private boolean renewShorteningLog = true;
+        private CaughtUpSettings caughtUp = CaughtUpSettings.DEFAULTS;
+        private boolean caughtUpStanding = true;
         private boolean horizonPerEntry = true;
         private boolean recordless = true;
         private int appCardLevel = APPCARD_LEVEL;
@@ -2156,6 +2170,32 @@ public final class PeerNode implements AutoCloseable {
          */
         public Builder renewShorteningLog(boolean log) {
             this.renewShorteningLog = log;
+            return this;
+        }
+
+        /**
+         * The caught-up rule's bounds for every space this node opens (SPEC §7.3, srad/replica-caught-up.md §3.3,
+         * {@code agentspaces.space.caught-up.*}); a space's builder may set its own.
+         *
+         * @param settings the bounds
+         * @return this builder
+         */
+        public Builder caughtUp(CaughtUpSettings settings) {
+            this.caughtUp = Objects.requireNonNull(settings, "settings");
+            return this;
+        }
+
+        /**
+         * Whether this node advertises its catch-up standing (SPEC §7.3, srad/replica-caught-up.md §3.5,
+         * {@code agentspaces.space.caught-up.standing}, on by default): {@code space.standing=1}, and per group
+         * {@code space.catching} naming the spaces it still has catching up. Off, the node advertises neither, and
+         * other members count its covers as they count an older node's. It reads the members' hints either way.
+         *
+         * @param standing whether to advertise
+         * @return this builder
+         */
+        public Builder caughtUpStanding(boolean standing) {
+            this.caughtUpStanding = standing;
             return this;
         }
 
@@ -4768,6 +4808,10 @@ public final class PeerNode implements AutoCloseable {
         selfAdSentTo.remove(groupId);
         lastSelfAdFingerprint.remove(groupId);
         groupHints.remove(groupId);
+        advertisedCatching.remove(groupId);
+        advertisedFallback.remove(groupId);
+        lastStandingMillis.remove(groupId);
+        memberStanding.remove(groupId);
         groupValidators.remove(groupId);
         requiredMemberHints.remove(groupId);
         beaconSeals.remove(groupId);
@@ -5230,12 +5274,14 @@ public final class PeerNode implements AutoCloseable {
     private long runSelfAd(GroupParticipants gp, long now) {
         GroupRuntime runtime = gp.runtime;
         long nowMillis = localMillis();
+        long standingDue = updateStanding(runtime, nowMillis);
         publishSelfAd(gp, runtime, runtime.gossip(), nowMillis);
         Long last = lastSelfAdMillis.get(runtime.id());
         if (last == null) {
             return now + 1_000_000L;
         }
-        return dueFromLocal(last + refreshIntervalMillis(runtime, runtime.membership().size()));
+        return dueFromLocal(Math.min(standingDue,
+                last + refreshIntervalMillis(runtime, runtime.membership().size())));
     }
 
     /** Membership: the probe digests when a probe goes, then SWIM's round (EL-L-06). */
@@ -5258,7 +5304,9 @@ public final class PeerNode implements AutoCloseable {
         // has backed off, which in a quiet group is when this node's has too. Busy, both run anti-entropy at the
         // base period, the hashes would differ on every probe anyway, and taking them cost every stream's
         // digest twice a second.
-        boolean probing = (probeHashesAlways || !active && runtime.antiEntropyStretched())
+        // srad/replica-caught-up.md §3.4: while a space catches up its probes carry hashes, so within one probe cycle
+        // every member's acknowledgement names what it holds and whether it equals this replica (E2, E5)
+        boolean probing = (probeHashesAlways || !active && runtime.antiEntropyStretched() || gossip.catchingUp())
                 && runtime.membership().probeDue(nowMillis); // only on the run a probe goes
         // Two kinds of hashes, taken only when they will be read: a member on wire.ae=2 gets each space's trie
         // hash and any other member the text digests' hashes, so each compares like with like (annex I.6).
@@ -5413,6 +5461,8 @@ public final class PeerNode implements AutoCloseable {
         long activity = gossip.activityGeneration();
         boolean active = activity != gp.antiEntropyActivitySeen;
         gp.antiEntropyActivitySeen = activity;
+        // srad/replica-caught-up.md §3.4: no idle stretch while a space on this node catches up
+        active |= gossip.catchingUp();
         if (runtime.claimAntiEntropyRound(nowMillis, active)) {
             gp.periodicPartner = gossip.antiEntropyTick().orElse(null);
             gp.periodicPartnerRun = now;
@@ -6895,6 +6945,7 @@ public final class PeerNode implements AutoCloseable {
             }
         }
         heldAds.getOrDefault(runtime.id(), Map.of()).remove(dropped);
+        memberStanding.getOrDefault(runtime.id(), Map.of()).remove(dropped);
         TransportConnection stale = connections.get(dropped);
         if (stale != null) {
             dropConnection(dropped, stale);
@@ -8030,6 +8081,128 @@ public final class PeerNode implements AutoCloseable {
         return renewShorteningLog;
     }
 
+    /** The caught-up rule's bounds for this node's spaces ({@link Builder#caughtUp}). */
+    public CaughtUpSettings caughtUp() {
+        return caughtUp;
+    }
+
+    /** Whether this node advertises its catch-up standing ({@link Builder#caughtUpStanding}). */
+    public boolean caughtUpStanding() {
+        return caughtUpStanding;
+    }
+
+    // ---- the catch-up standing hints (SPEC §7.3, srad/replica-caught-up.md §3.5, step 2)
+
+    /**
+     * The shortest time between two changes of one group's {@code space.catching} hint. Every change floods the self ad
+     * to the group, so a node whose many spaces turn one after another makes one change at once and then at most one
+     * per this interval, each carrying every turn since: the hint lags a turn by at most this long.
+     */
+    static final long STANDING_INTERVAL_MILLIS = 1_000;
+    /** The {@code space.catching} value each group's self ad carries; absent until first judged, which reads "*". */
+    private final Map<GroupId, java.util.Optional<String>> advertisedCatching = new ConcurrentHashMap<>();
+    /** The {@code space.fallback} value each group's self ad carries, changed with {@code space.catching}; absent: none. */
+    private final Map<GroupId, java.util.Optional<String>> advertisedFallback = new ConcurrentHashMap<>();
+    /** When each group's {@code space.catching} last changed, on the node's clock. */
+    private final Map<GroupId, Long> lastStandingMillis = new ConcurrentHashMap<>();
+    /** How many times a group's {@code space.catching} changed, for the bound's tests. */
+    private final AtomicLong standingChanges = new AtomicLong();
+    /**
+     * Each member's standing hints, per group: its card's {@code space.standing}, {@code space.catching} and
+     * {@code space.fallback}.
+     */
+    private final Map<GroupId, Map<PeerId, String[]>> memberStanding = new ConcurrentHashMap<>();
+
+    /**
+     * Tells the node that a space of a group opened, closed or changed its catch-up state: the group's
+     * {@code space.catching} hint is judged again on the self ad's next run, within {@link #STANDING_INTERVAL_MILLIS}.
+     *
+     * @param groupId the group
+     */
+    public void catchUpMoved(GroupId groupId) {
+        if (!caughtUpStanding) {
+            return;
+        }
+        GroupParticipants gp = participants.get(Objects.requireNonNull(groupId, "groupId"));
+        if (gp != null && gp.selfAd != null) {
+            gp.selfAd.wake();
+        }
+    }
+
+    /**
+     * A member's catch-up standing for one space of a group, from its newest admitted advertisement there.
+     *
+     * @param groupId the group
+     * @param member  the member
+     * @param space   the space name
+     * @return the standing; {@code UNKNOWN} for a member whose card carries no {@code space.standing=1}
+     */
+    public StandingHints.Standing standing(GroupId groupId, PeerId member, String space) {
+        String[] hints = memberStanding.getOrDefault(groupId, Map.of()).get(member);
+        return hints == null ? StandingHints.Standing.UNKNOWN
+                : StandingHints.standing(hints[0], hints[1], hints[2], space);
+    }
+
+    /**
+     * The resource hints this node's next self ad carries in a group, for tests and status pages.
+     *
+     * @param groupId the group
+     * @return a copy
+     */
+    public Map<String, String> advertisedHints(GroupId groupId) {
+        return Map.copyOf(selfHints(groupId));
+    }
+
+    /** How many times any group's {@code space.catching} hint changed since this node started. */
+    public long standingChanges() {
+        return standingChanges.get();
+    }
+
+    /**
+     * Judges a group's {@code space.catching} hint again, at most once per {@link #STANDING_INTERVAL_MILLIS}: the
+     * first change after a quiet interval goes at once, and later ones wait for the interval's end, so a batch of turns
+     * makes one change.
+     *
+     * @return when a held change may go, on the node's clock, or {@link Long#MAX_VALUE} when none waits
+     */
+    private long updateStanding(GroupRuntime runtime, long nowMillis) {
+        if (!caughtUpStanding) {
+            return Long.MAX_VALUE;
+        }
+        GroupId groupId = runtime.id();
+        Map<String, Boolean> spaces = runtime.gossip().catchUpStates("space:");
+        java.util.Set<String> fellBack = runtime.gossip().caughtUpByFallback("space:");
+        fellBack.retainAll(spaces.keySet());
+        List<String> catching = new ArrayList<>();
+        spaces.forEach((name, catches) -> {
+            if (catches || fellBack.contains(name)) {
+                catching.add(name); // a space caught up only by the fallback stays listed (§22.1)
+            }
+        });
+        java.util.Optional<String> value = java.util.Optional.ofNullable(
+                StandingHints.catchingValue(spaces.keySet(), catching));
+        java.util.Optional<String> fallback = java.util.Optional.ofNullable(
+                StandingHints.fallbackValue(spaces.keySet(), fellBack));
+        java.util.Optional<String> current = advertisedCatching.get(groupId);
+        if (current == null) {
+            current = java.util.Optional.of(StandingHints.ALL); // what the self ad carried before the first judgement
+        }
+        if (current.equals(value) && advertisedFallback.getOrDefault(groupId, java.util.Optional.empty())
+                .equals(fallback)) {
+            return Long.MAX_VALUE;
+        }
+        Long last = lastStandingMillis.get(groupId);
+        if (last != null && nowMillis - last < STANDING_INTERVAL_MILLIS) {
+            return last + STANDING_INTERVAL_MILLIS;
+        }
+        advertisedCatching.put(groupId, value);
+        advertisedFallback.put(groupId, fallback);
+        lastStandingMillis.put(groupId, nowMillis);
+        standingChanges.incrementAndGet();
+        selfAdVersion.incrementAndGet(); // the self ad's change test sees a moved card on this same run
+        return Long.MAX_VALUE;
+    }
+
     /** Whether this node advertises {@link #HORIZON_HINT} ({@link Builder#horizon}). */
     public boolean horizonPerEntry() {
         return horizonPerEntry;
@@ -8114,6 +8287,9 @@ public final class PeerNode implements AutoCloseable {
         if (have != null && !have.isEmpty()) {
             gossip.onHave(from, new Bodies.Have(have));
         }
+        // E2 and E5 (srad/replica-caught-up.md §2.1): read before the return below, since a space that catches up keeps
+        // the node's anti-entropy at its base period, so the probe hashes would otherwise never be read
+        gossip.probeEvidence(from, hashes, gossip.audits(from));
         if (!runtime.antiEntropyStretched()) {
             return; // the periodic round is on its base period and reconciles what moves
         }
@@ -8721,6 +8897,19 @@ public final class PeerNode implements AutoCloseable {
         }
         rememberReach(runtime.id(), ad);
         Map<String, String> hints = ad.resourceHints();
+        // the catch-up standing per group, since space.catching names the group's spaces (srad/replica-caught-up.md §3.5)
+        String standingHint = hints.get(StandingHints.STANDING_HINT);
+        String catchingHint = hints.get(StandingHints.CATCHING_HINT);
+        String fallbackHint = hints.get(StandingHints.FALLBACK_HINT);
+        if (standingHint == null && catchingHint == null && fallbackHint == null) {
+            Map<PeerId, String[]> standings = memberStanding.get(runtime.id());
+            if (standings != null) {
+                standings.remove(ad.issuer());
+            }
+        } else {
+            memberStanding.computeIfAbsent(runtime.id(), g -> new ConcurrentHashMap<>())
+                    .put(ad.issuer(), new String[] {standingHint, catchingHint, fallbackHint});
+        }
         Map<String, String> previous = lastHints.put(ad.issuer(), hints);
         if (admission || !hints.equals(previous)) {
             for (BiConsumer<PeerId, Map<String, String>> listener : credentialHintListeners) {
@@ -8988,10 +9177,22 @@ public final class PeerNode implements AutoCloseable {
     /** This node's self-ad hints for a group: node-wide hints under the group's own. */
     private Map<String, String> selfHints(GroupId groupId) {
         Map<String, String> group = groupHints.getOrDefault(groupId, Map.of());
-        if (nodeHints.isEmpty()) {
+        if (nodeHints.isEmpty() && !caughtUpStanding) {
             return group;
         }
         Map<String, String> merged = new java.util.HashMap<>(nodeHints);
+        if (caughtUpStanding) {
+            // the group's own spaces still catching up (srad/replica-caught-up.md §3.5); "*" until first judged
+            java.util.Optional<String> catching = advertisedCatching.get(groupId);
+            String value = catching == null ? StandingHints.ALL : catching.orElse(null);
+            if (value != null) {
+                merged.put(StandingHints.CATCHING_HINT, value);
+            }
+            java.util.Optional<String> fallback = advertisedFallback.get(groupId);
+            if (fallback != null && fallback.isPresent()) {
+                merged.put(StandingHints.FALLBACK_HINT, fallback.get()); // the listed spaces caught up by the fallback
+            }
+        }
         merged.putAll(group);
         return merged;
     }

@@ -76,6 +76,19 @@ class BudgetedFetchTest {
         final Map<String, Item> items = new TreeMap<>();
         final boolean trie;
         final List<Integer> answerSizes = new ArrayList<>();
+        /** Whether it catches up (SPEC §7.3), and the covers the bus told it of, as {@code <peer>:<kind>}. */
+        volatile boolean catching;
+        final List<String> covers = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        @Override
+        public boolean catchingUp() {
+            return catching;
+        }
+
+        @Override
+        public void covered(PeerId from, Cover how) {
+            covers.add(from + ":" + how);
+        }
 
         KvState(boolean trie) {
             this.trie = trie;
@@ -517,6 +530,52 @@ class BudgetedFetchTest {
         assertThat(net.log.stream().filter(f -> f.from().equals(c.id()) && f.body() instanceof Bodies.Digest d
                 && d.carriesAudit()).count()).isZero();
         assertThat(c.state().items).hasSize(60);
+    }
+
+    /**
+     * srad/replica-caught-up.md §22.2: a budgeted text pull whose asker lacks nothing of the stream draws a PULL_RESP
+     * with no delta and a remainder of 0, which the asker, still catching up, reads as the E3 cover. Before, it drew
+     * nothing, and a replica already equal to its partner never earned a cover from it. Only an asked pull is answered:
+     * equal states open no pull at all, and an unbudgeted pull or one of a stream not held here still draws nothing.
+     */
+    @Test
+    void anEqualBudgetedPullIsAnsweredWithARemainderOfZeroWhichCoversTheAsker() {
+        Member a = member(false, 1);
+        Member b = member(false, 2);
+        for (int i = 0; i < 5; i++) {
+            a.state().put("e" + i, i, 50);
+            b.state().put("e" + i, i, 50);
+        }
+
+        b.bus().antiEntropyWith(a.id());
+        net.run();
+        assertThat(net.log).as("equal hashes: no pull, so no answer").noneMatch(f -> f.body() instanceof Bodies.PullResp);
+
+        b.state().put("extra", 99, 50); // B holds more: the hashes differ, but A holds nothing B lacks
+        b.state().catching = true;
+        b.bus().antiEntropyWith(a.id());
+        net.run();
+        List<Frame> answers = net.pullResps(a.id(), b.id());
+        assertThat(answers).as("the equal budgeted pull is answered").hasSize(1);
+        Bodies.PullResp resp = (Bodies.PullResp) answers.get(0).body();
+        assertThat(resp.deltas()).isEmpty();
+        assertThat(resp.remainder()).containsExactlyEntriesOf(Map.of(STREAM, 0L));
+        assertThat(a.bus().equalPullAnswers()).isEqualTo(1);
+        assertThat(b.state().covers).as("E3: the asker lacks nothing A holds").containsExactly(a.id() + ":PULLED");
+
+        long activity = a.bus().activityGeneration();
+        a.bus().onDigest(b.id(), new Bodies.Digest(Map.of(STREAM, b.state().digest()), null, null, null, null, BUDGET,
+                null));
+        assertThat(net.pullResps(a.id(), b.id())).hasSize(2);
+        assertThat(a.bus().activityGeneration()).as("an answer that carries no state is no news").isEqualTo(activity);
+        net.queue.clear();
+
+        int before = net.log.size();
+        a.bus().onDigest(b.id(), new Bodies.Digest(Map.of(STREAM, b.state().digest()))); // no budget: an older asker
+        a.bus().onDigest(b.id(), new Bodies.Digest(Map.of("space:other", b.state().digest()), null, null, null, null,
+                BUDGET, null)); // a stream A does not hold
+        assertThat(net.log.subList(before, net.log.size())).as("neither draws an answer").isEmpty();
+        assertThat(a.bus().equalPullAnswers()).isEqualTo(2);
     }
 
     /** A fetch that carries no budget, the form before step 4b, draws the whole answer and no remainder. */

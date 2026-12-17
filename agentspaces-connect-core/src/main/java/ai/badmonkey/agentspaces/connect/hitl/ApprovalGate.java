@@ -150,6 +150,10 @@ public final class ApprovalGate {
         if (d.ticketed() && ticketSpaces != null) {
             Space space = ticketSpaces.apply(r.desk());
             if (space == null || !HitlTickets.take(space, r.desk().issuer(), id, hash, Duration.ofSeconds(2))) {
+                // srad/replica-caught-up.md §20: not used while the desk's space still catches up here; asked again
+                if (space != null && HitlTickets.mayStillArrive(space)) {
+                    return Optional.of("approval-pending: " + HitlTickets.notHereYet(space, id));
+                }
                 return Optional.of("approval-used: the approval " + id + " ran a call already; one approval runs one call");
             }
         }

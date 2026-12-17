@@ -274,6 +274,68 @@ class A2aVersionOneTest {
         assertThat(unknown.path("error").path("data").get(0).path("reason").asText()).isEqualTo("TASK_NOT_FOUND");
     }
 
+    /** A binding whose every task a rule declined (SPEC §12): rejected, with its reason, code and time. */
+    private static final class Refusing implements A2aTasks {
+        private final java.util.Map<String, A2aMessages.Task> tasks = new java.util.concurrent.ConcurrentHashMap<>();
+
+        @Override
+        public boolean serves(String agentName) {
+            return "worker".equals(agentName);
+        }
+
+        @Override
+        public A2aMessages.Task send(String agentName, A2aMessages.Incoming message, String caller) {
+            String id = "t-refused-" + tasks.size();
+            A2aMessages.Message why = new A2aMessages.Message("agent", List.of(new A2aMessages.Part("text",
+                    "The assistant has used its allowance for now. Try again later.", null, Map.of("agentspaces.code", "budget"))), "s-" + id, id, "message");
+            A2aMessages.Task task = new A2aMessages.Task(id, "ctx-" + id,
+                    new A2aMessages.Status(A2aMessages.States.REJECTED, why).at(Instant.parse("2026-12-16T10:00:00Z")),
+                    List.of(), List.of(), "task", Map.of());
+            tasks.put(id, task);
+            return task;
+        }
+
+        @Override
+        public java.util.Optional<A2aMessages.Task> get(String taskId, String caller) {
+            return java.util.Optional.ofNullable(tasks.get(taskId));
+        }
+
+        @Override
+        public java.util.Optional<A2aMessages.Task> cancel(String taskId, String caller) {
+            // reached only when the gateway takes rejected for a live task; the test then sees a canceled task, not the error
+            return java.util.Optional.ofNullable(tasks.get(taskId)).map(t -> new A2aMessages.Task(t.id(), t.contextId(),
+                    new A2aMessages.Status(A2aMessages.States.CANCELED), t.artifacts(), t.history(), t.kind(), t.metadata()));
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void aRejectedTaskIsTerminalCarriesItsTimestampAndCannotBeCanceledOrSubscribed() throws Exception {
+        gateway.actionBinding(new Refusing());
+        JsonNode sent = rpc("1.0", send("SendMessage", "spend more"));
+        JsonNode status = sent.path("result").path("task").path("status");
+        assertThat(status.path("state").asText()).isEqualTo("TASK_STATE_REJECTED");
+        assertThat(status.path("timestamp").asText()).isEqualTo("2026-12-16T10:00:00Z");
+        assertThat(status.path("message").path("parts").get(0).path("text").asText()).startsWith("The assistant has used its allowance");
+        String taskId = sent.path("result").path("task").path("id").asText();
+        JsonNode cancel = rpc("1.0", call("CancelTask", "{\"id\":\"" + taskId + "\"}"));
+        assertThat(cancel.path("error").path("code").asInt()).as("TaskNotCancelableError: rejected is terminal").isEqualTo(-32002);
+        assertThat(cancel.path("error").path("data").get(0).path("reason").asText()).isEqualTo("TASK_NOT_CANCELABLE");
+        JsonNode subscribe = rpc("1.0", call("SubscribeToTask", "{\"id\":\"" + taskId + "\"}"));
+        assertThat(subscribe.path("error").path("code").asInt()).as("no subscription to a terminal task").isEqualTo(-32004);
+        assertThat(A2aMessages.States.terminal(A2aMessages.States.REJECTED)).isTrue();
+        assertThat(A2aMessages.States.terminal(A2aMessages.States.AUTH_REQUIRED)).isFalse();
+        assertThat(A2aMessages.States.interrupted(A2aMessages.States.AUTH_REQUIRED)).isTrue();
+        assertThat(A2aWire.state(A2aMessages.States.AUTH_REQUIRED)).isEqualTo("TASK_STATE_AUTH_REQUIRED");
+    }
+
+    @Test
+    void aStatusWithNoTimestampLeavesItOut() throws Exception {
+        String taskId = rpc("1.0", send("SendMessage", "x")).path("result").path("task").path("id").asText();
+        JsonNode got = rpc("1.0", call("GetTask", "{\"id\":\"" + taskId + "\"}"));
+        assertThat(got.path("result").path("status").has("timestamp")).isFalse();
+    }
+
     @Test
     @Timeout(60)
     void sendStreamingMessageStreamsResponsesAndClosesAtTheEnd() throws Exception {

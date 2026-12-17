@@ -276,7 +276,8 @@ public final class A2aActionBinding implements A2aTasks {
         }
         Message failed = new Message("agent", List.of(Part.text("no worker took the task before its lease expired")),
                 stableId("status:" + taskId), taskId, "message");
-        return Optional.of(task(taskId, tracked, new Status(States.FAILED, failed), List.of(), history, metadata));
+        // the moment it failed is when the write lease lapsed (A2A 1.0 TaskStatus.timestamp)
+        return Optional.of(task(taskId, tracked, new Status(States.FAILED, failed).at(tracked.deadline()), List.of(), history, metadata));
     }
 
     @Override
@@ -457,7 +458,7 @@ public final class A2aActionBinding implements A2aTasks {
     }
 
     private static boolean terminal(String state) {
-        return States.COMPLETED.equals(state) || States.CANCELED.equals(state) || States.FAILED.equals(state);
+        return States.terminal(state);
     }
 
     private static String stableId(String seed) {

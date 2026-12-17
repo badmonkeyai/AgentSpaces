@@ -314,6 +314,8 @@ class A2aTaskBindingTest {
             String taskId = sendAt(lapsing.port(), "never taken");
             assertThat(statusAt(lapsing.port(), taskId).path("state").asText())
                     .isEqualTo("submitted");
+            assertThat(statusAt(lapsing.port(), taskId).has("timestamp")).as("no moment to stamp yet").isFalse();
+            java.time.Instant sent = lapsing.clock().instant();
 
             lapsing.clock().advance(SHORT_TASK_LEASE.plusMillis(1));
             lapsing.space().sweepNow();
@@ -321,6 +323,8 @@ class A2aTaskBindingTest {
 
             JsonNode status = statusAt(lapsing.port(), taskId);
             assertThat(status.path("state").asText()).isEqualTo("failed");
+            // SPEC §12 (A2A 1.0 TaskStatus.timestamp): the status carries the moment it failed, the write lease's end
+            assertThat(java.time.Instant.parse(status.path("timestamp").asText())).isAfter(sent).isBeforeOrEqualTo(lapsing.clock().instant());
             assertThat(status.path("message").path("role").asText()).isEqualTo("agent");
             assertThat(status.path("message").path("parts").get(0).path("text").asText())
                     .isEqualTo("no worker took the task before its lease expired");

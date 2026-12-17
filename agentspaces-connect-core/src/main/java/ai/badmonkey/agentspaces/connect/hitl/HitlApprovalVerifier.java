@@ -117,6 +117,11 @@ public final class HitlApprovalVerifier implements ApprovalVerifier {
                 ? HitlTickets.take(space, decider, approvalId, argsHash, takeWait)
                 : HitlTickets.present(space, decider, approvalId, argsHash);
         if (!ticket) {
+            // srad/replica-caught-up.md §20: a replica still catching up may not hold the ticket yet; a missing ticket
+            // means used only once it has caught up, so a person's approval is not refused while it fills
+            if (HitlTickets.mayStillArrive(space)) {
+                return new Result(Outcome.PENDING, HitlTickets.notHereYet(space, approvalId));
+            }
             return new Result(Outcome.USED, "the approval " + approvalId + " ran an entry already; one approval runs one entry");
         }
         return Result.ok();

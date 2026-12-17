@@ -234,8 +234,11 @@ public final class A2aTaskBinding implements A2aTasks {
                             .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString(),
                     taskId, "message");
         }
-        return Optional.of(new Task(taskId, tracked.contextId(),
-                new Status(state, statusMessage), artifacts, history, "task", metadata));
+        Status status = new Status(state, statusMessage);
+        if (States.FAILED.equals(state)) {
+            status = status.at(tracked.deadline());   // it failed when the write lease lapsed (A2A 1.0 TaskStatus.timestamp)
+        }
+        return Optional.of(new Task(taskId, tracked.contextId(), status, artifacts, history, "task", metadata));
     }
 
     /**

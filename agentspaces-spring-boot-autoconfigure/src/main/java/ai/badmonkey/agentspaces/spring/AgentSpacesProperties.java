@@ -143,7 +143,9 @@ public class AgentSpacesProperties {
     /** The keys each strict block knows, in their kebab form. Phases 4 and 5 add the audit and horizon keys here. */
     static final java.util.Map<String, java.util.List<String>> STRICT_KEYS = java.util.Map.of(
             "agentspaces.gossip", java.util.List.of("probe-hash-streams", "audit", "audit-sessions", "audit-budget"),
-            "agentspaces.space", java.util.List.of("renew-shortening-log", "horizon"));
+            "agentspaces.space", java.util.List.of("renew-shortening-log", "horizon", "caught-up.peers",
+                    "caught-up.alone", "caught-up.ceiling", "caught-up.rearm-after", "caught-up.prefer-keeper",
+                    "caught-up.standing"));
 
     /**
      * {@code agentspaces.discovery.*} (SPEC §6.3 and §6.1a.5, v0.1.32; AppCard origin and formats, 2026-11-09): the
@@ -408,6 +410,104 @@ public class AgentSpacesProperties {
             return false;
         }
         throw new IllegalStateException("agentspaces.space.horizon must be per-entry or legacy, not '" + value + "'");
+    }
+
+    /**
+     * {@code agentspaces.space.caught-up.*}: the bounds of the caught-up rule for every space the node opens (SPEC
+     * §7.3, srad/replica-caught-up.md §3.3). {@code peers} (1 to 8, default 1), {@code alone} (1 s to 10 min, default
+     * 30 s), {@code ceiling} (0 for none to 1 h, default 5 min), {@code rearm-after} (0 for never to 1 h, default
+     * 2 min) and {@code prefer-keeper} (default true). A duration takes Spring's forms: {@code 30s}, {@code 2m},
+     * {@code PT30S}, or a number of milliseconds.
+     *
+     * @return the bounds
+     * @throws IllegalStateException naming the key when a value is malformed or out of range
+     */
+    public ai.badmonkey.agentspaces.peering.node.CaughtUpSettings caughtUp() {
+        ai.badmonkey.agentspaces.peering.node.CaughtUpSettings defaults =
+                ai.badmonkey.agentspaces.peering.node.CaughtUpSettings.DEFAULTS;
+        int peers = defaults.peers();
+        String value = valueOf("agentspaces.space", space, "caught-up.peers");
+        if (value != null && !value.isEmpty()) {
+            try {
+                peers = Integer.parseInt(value);
+            } catch (NumberFormatException e) {
+                throw new IllegalStateException("agentspaces.space.caught-up.peers must be a whole number, not '"
+                        + value + "'", e);
+            }
+        }
+        boolean preferKeeper = defaults.preferKeeper();
+        value = valueOf("agentspaces.space", space, "caught-up.prefer-keeper");
+        if (value != null && !value.isEmpty()) {
+            if (!value.equalsIgnoreCase("true") && !value.equalsIgnoreCase("false")) {
+                throw new IllegalStateException("agentspaces.space.caught-up.prefer-keeper must be true or false,"
+                        + " not '" + value + "'");
+            }
+            preferKeeper = Boolean.parseBoolean(value);
+        }
+        try {
+            return new ai.badmonkey.agentspaces.peering.node.CaughtUpSettings(peers,
+                    caughtUpDuration("alone", defaults.alone()), caughtUpDuration("ceiling", defaults.ceiling()),
+                    caughtUpDuration("rearm-after", defaults.rearmAfter()), preferKeeper);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalStateException("agentspaces.space." + e.getMessage().replace("caught-up ",
+                    "caught-up."), e);
+        }
+    }
+
+    /**
+     * {@code agentspaces.space.caught-up.standing} (default true): whether the node advertises its catch-up standing,
+     * {@code space.standing=1} and per group {@code space.catching} with the spaces still catching up (SPEC §7.3,
+     * srad/replica-caught-up.md §3.5, step 2). Off, other members count this node's covers as an older node's.
+     *
+     * @return whether to advertise
+     * @throws IllegalStateException naming the key when the value is not true or false
+     */
+    public boolean caughtUpStanding() {
+        String value = valueOf("agentspaces.space", space, "caught-up.standing");
+        if (value == null || value.isEmpty()) {
+            return true;
+        }
+        if (value.equalsIgnoreCase("true") || value.equalsIgnoreCase("false")) {
+            return Boolean.parseBoolean(value);
+        }
+        throw new IllegalStateException("agentspaces.space.caught-up.standing must be true or false, not '"
+                + value + "'");
+    }
+
+    private java.time.Duration caughtUpDuration(String key, java.time.Duration fallback) {
+        String value = valueOf("agentspaces.space", space, "caught-up." + key);
+        if (value == null || value.isEmpty()) {
+            return fallback;
+        }
+        try {
+            return duration(value);
+        } catch (RuntimeException e) {
+            throw new IllegalStateException("agentspaces.space.caught-up." + key + " must be a duration such as 30s,"
+                    + " 2m or PT30S, not '" + value + "'", e);
+        }
+    }
+
+    /** Spring's simple and ISO-8601 duration forms: {@code 500ms}, {@code 30s}, {@code 2m}, {@code 1h}, {@code PT30S}, or millis. */
+    private static java.time.Duration duration(String value) {
+        String v = value.trim().toLowerCase(java.util.Locale.ROOT);
+        if (v.startsWith("p") || v.startsWith("-p")) {
+            return java.time.Duration.parse(value.trim());
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("^([+-]?\\d+)(ns|us|ms|s|m|h|d)?$").matcher(v);
+        if (!m.matches()) {
+            throw new IllegalArgumentException("not a duration: " + value);
+        }
+        long n = Long.parseLong(m.group(1));
+        String unit = m.group(2) == null ? "ms" : m.group(2);
+        return switch (unit) {
+            case "ns" -> java.time.Duration.ofNanos(n);
+            case "us" -> java.time.Duration.ofNanos(n * 1000);
+            case "ms" -> java.time.Duration.ofMillis(n);
+            case "s" -> java.time.Duration.ofSeconds(n);
+            case "m" -> java.time.Duration.ofMinutes(n);
+            case "h" -> java.time.Duration.ofHours(n);
+            default -> java.time.Duration.ofDays(n);
+        };
     }
 
     /** {@code agentspaces.content.*}: the content swarm (srad/large-networks-bulk-data.md appendix D). */

@@ -18,6 +18,7 @@ package ai.badmonkey.agentspaces.connect.hitl;
 
 import ai.badmonkey.agentspaces.api.space.EntryHandle;
 import ai.badmonkey.agentspaces.api.space.Lease;
+import ai.badmonkey.agentspaces.api.space.ReplicaState;
 import ai.badmonkey.agentspaces.api.space.Space;
 import ai.badmonkey.agentspaces.api.space.TakenEntry;
 import ai.badmonkey.agentspaces.api.space.Template;
@@ -93,6 +94,24 @@ public final class HitlTickets {
         }
         deskSpace.complete(taken.get());
         return true;
+    }
+
+    /**
+     * Whether a ticket this replica does not hold may still be on its way (srad/replica-caught-up.md §20): the desk's
+     * space is still catching up here, so a missing ticket proves nothing yet, and the approval is pending, not used.
+     * Once the replica has caught up, a ticket that is not here (after {@link #ARRIVAL}) was used.
+     *
+     * @param deskSpace the space the desk takes asks in
+     * @return whether that space is still catching up on this replica
+     */
+    public static boolean mayStillArrive(Space deskSpace) {
+        return deskSpace.replicaState() == ReplicaState.CATCHING_UP;
+    }
+
+    /** The reason a missing ticket is pending while its replica catches up. */
+    static String notHereYet(Space deskSpace, String invocationId) {
+        return "the ticket of " + invocationId + " is not on this replica yet: the space " + deskSpace.name()
+                + " is still catching up here; ask again";
     }
 
     /** Whether the desk's ticket for an approval is still there, unused; reads only. */

@@ -119,6 +119,9 @@ final class A2aWire {
         if (status.message() != null) {
             out.set("message", message(status.message(), contextId));
         }
+        if (status.timestamp() != null) {
+            out.put("timestamp", status.timestamp());
+        }
         return out;
     }
 

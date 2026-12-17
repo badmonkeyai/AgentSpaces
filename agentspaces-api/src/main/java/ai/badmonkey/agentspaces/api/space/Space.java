@@ -313,6 +313,67 @@ public interface Space {
         return () -> { };
     }
 
+    // ---- the caught-up state (SPEC §7.3, srad/replica-caught-up.md): additive, with defaults for a local space
+
+    /**
+     * Whether this replica holds what the members it can reach held when it opened (SPEC §7.3, <em>The caught-up
+     * state</em>). A product that reads a space at start and acts on what it does not find waits for
+     * {@link ReplicaState#CAUGHT_UP} first. The default, for a local space or one that is not replicated, is
+     * {@code CAUGHT_UP}; so is the answer of a wrapper that does not forward it.
+     *
+     * @return the state
+     */
+    default ReplicaState replicaState() {
+        return ReplicaState.CAUGHT_UP;
+    }
+
+    /**
+     * The caught-up state with its reason, since when, and the holders and covers behind it.
+     *
+     * @return the status; the default is {@link ReplicaStatus#LOCAL}
+     */
+    default ReplicaStatus replicaStatus() {
+        return ReplicaStatus.LOCAL;
+    }
+
+    /**
+     * Runs a listener once, when this replica is caught up. When it is already caught up the listener runs at once on
+     * the caller's thread, before this returns. Otherwise it runs once, on the thread that made the transition, after
+     * every space lock is released, so it may call back into the space. It must not block: hand long work to an
+     * executor. A listener that throws is logged and dropped.
+     *
+     * @param listener the listener
+     * @return a handle that removes the listener if it has not run
+     */
+    default AutoCloseable onCaughtUp(Runnable listener) {
+        listener.run();
+        return () -> { };
+    }
+
+    /**
+     * Registers a listener told of every transition of {@link #replicaState()}, re-arms included, under the thread
+     * rule of {@link #onCaughtUp}. The default, for a space that never changes state, never calls it.
+     *
+     * @param listener the listener
+     * @return a handle that removes it
+     */
+    default AutoCloseable onReplicaState(java.util.function.Consumer<ReplicaState> listener) {
+        return () -> { };
+    }
+
+    /**
+     * Waits until this replica is caught up, or {@code max} passes. A timeout is an ordinary outcome, so it returns
+     * {@code false} and never throws for it. The default, for a space that is always caught up, returns {@code true}
+     * at once.
+     *
+     * @param max the longest wait
+     * @return whether the replica is caught up
+     * @throws InterruptedException when interrupted while waiting
+     */
+    default boolean awaitCaughtUp(java.time.Duration max) throws InterruptedException {
+        return true;
+    }
+
     /**
      * The entries {@link #readAllEntries} matches by type and tags but cannot decode (HLC round
      * six, 2026-11-08, ruling R3): live, unclaimed, held here in the clear, and holding no value

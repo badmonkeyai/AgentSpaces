@@ -208,6 +208,57 @@ public final class GroupRuntime implements AutoCloseable {
         return node.renewShorteningLog();
     }
 
+    /**
+     * The caught-up rule's bounds for this group's spaces (SPEC §7.3, srad/replica-caught-up.md §3.3,
+     * {@code agentspaces.space.caught-up.*}): the node's setting.
+     *
+     * @return the bounds
+     */
+    public CaughtUpSettings caughtUp() {
+        return node.caughtUp();
+    }
+
+    /**
+     * Whether a member's newest admitted advertisement says it is a keeper ({@code space.keeper=1}): the member the
+     * caught-up rule wants a cover from while one holding the space is in view (srad/replica-caught-up.md §2.5).
+     *
+     * @param member the member
+     * @return whether it advertises the keeper hint
+     */
+    public boolean isKeeper(PeerId member) {
+        return node.isKeeper(member);
+    }
+
+    /**
+     * A member's catch-up standing for one of this group's spaces, from the {@code space.standing} and
+     * {@code space.catching} hints of its newest admitted advertisement here (SPEC §7.3, srad/replica-caught-up.md
+     * §3.5): the caught-up rule counts covers only from a holder that is not itself catching up.
+     *
+     * @param member the member
+     * @param space  the space name
+     * @return the standing; {@code UNKNOWN} for a member that does not report one
+     */
+    public StandingHints.Standing standing(PeerId member, String space) {
+        return node.standing(groupId, member, space);
+    }
+
+    /**
+     * Tells the node that one of this group's spaces opened, closed or turned, so its {@code space.catching} hint is
+     * judged again (bounded: at most one change per second per group).
+     */
+    public void catchUpMoved() {
+        node.catchUpMoved(groupId);
+    }
+
+    /**
+     * This node's own peer id, so a space can tell itself apart from the members of its view.
+     *
+     * @return the id
+     */
+    public PeerId self() {
+        return node.peerId();
+    }
+
     /** Returns the group's gossip bus. */
     public GossipBus gossip() {
         return gossip;

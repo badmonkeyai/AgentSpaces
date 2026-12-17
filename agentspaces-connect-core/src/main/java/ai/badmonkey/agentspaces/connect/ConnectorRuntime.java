@@ -900,6 +900,9 @@ public final class ConnectorRuntime implements AutoCloseable {
         finish(space, taken, result);
     }
 
+    /** The source gate's refusal code for an approval not decided or not arrived yet; never remembered for a retry. */
+    static final String PENDING_APPROVAL = "approval-pending";
+
     /** The result key of a refusal's measured duration in milliseconds (RMX-Q-MNT-03), as the records provider's. */
     public static final String REFUSAL_MS = "ms";
 
@@ -1268,6 +1271,12 @@ public final class ConnectorRuntime implements AutoCloseable {
     }
 
     private void remember(String id, AssetInvocationResult result) {
+        if (!result.ok() && PENDING_APPROVAL.equals(result.error())) {
+            // srad/replica-caught-up.md §20: an approval not decided here yet, or a ticket on a replica still catching
+            // up, ran nothing and is not final. A retry under the same id is judged again, so the approval runs once
+            // it arrives (the feed tries an approved write again under one id); remembered, it answered pending for a day
+            return;
+        }
         Instant now = clock.instant();
         answered.values().removeIf(entry -> Duration.between(entry.at(), now).compareTo(invocationRetention) > 0);
         owedMirror.removeIf(owed -> !answered.containsKey(owed));

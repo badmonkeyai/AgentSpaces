@@ -167,6 +167,12 @@ public final class GossipBus {
     private final java.util.Set<PeerId> expectedPullPartners = Collections.synchronizedSet(
             new java.util.LinkedHashSet<>());
     private static final int PULL_PARTNERS_CAPACITY = 16;
+    /**
+     * The streams this node sent a partner its text digest for after the partner named them (a {@code want}, a root
+     * this node keeps no trie for, a continued pull): the partner holds each, so an answer that leaves one out had
+     * nothing this replica lacked (srad/replica-caught-up.md §4, E3). Cleared when a round opens with the partner.
+     */
+    private final Map<PeerId, java.util.Set<String>> pullAsked = new ConcurrentHashMap<>();
     private final Map<String, ReconcilableState> states = new ConcurrentHashMap<>();
     /** The streams in registration order: the order a PULL_RESP's deltas are
      * applied in, whatever order the wire put them in (ISSUE-CanonicalMaps).
@@ -2326,6 +2332,7 @@ public final class GossipBus {
     private void digestTo(PeerId partner, java.util.Set<String> only) {
         rounds.incrementAndGet();
         continuations.remove(partner);
+        pullAsked.remove(partner);
         expectPull(partner);
         boolean trie = audit.audits(partner);
         noteForm(partner, trie ? Form.TREE : hashedDigests.test(partner) ? Form.HASHED : Form.TEXT);
@@ -2443,19 +2450,23 @@ public final class GossipBus {
                 wantedStreamsReceived.addAndGet(digest.want().size());
                 Map<String, byte[]> digests = fullDigests(from, digest.want());
                 countWithheld("want", from, digest.want(), digests.keySet());
+                heldBy(from, digest.want()); // E2: the partner named them, so it holds them
                 if (!digests.isEmpty()) {
+                    askedOf(from, digests.keySet());
                     digestTextBytesSent.addAndGet(byteCount(digests));
                     sender.sendDigest(from, textPull(from, digests));
                 }
             }
         }
         if (digest.tree() != null && !digest.tree().isEmpty()) {
+            heldByRoots(from, digest.tree()); // E2: a root names a stream its sender holds
             List<String> fallback = audit.onTree(from, digest.tree(), digest.budget(), textRound);
             if (!fallback.isEmpty()) {
                 // A stream this node keeps no trie for came back as a root: pull it by the text form, as a want would.
                 Map<String, byte[]> digests = fullDigests(from, fallback);
                 if (!digests.isEmpty()) {
                     expectPull(from);
+                    askedOf(from, digests.keySet());
                     digestTextBytesSent.addAndGet(byteCount(digests));
                     sender.sendDigest(from, textPull(from, digests));
                 }
@@ -2469,6 +2480,17 @@ public final class GossipBus {
     }
 
     private final java.util.concurrent.atomic.AtomicLong digestsIgnored = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong equalPullAnswers = new java.util.concurrent.atomic.AtomicLong();
+
+    /**
+     * The budgeted text pulls this node answered with no delta and a remainder of 0, the asker lacking nothing of the
+     * streams it named (srad/replica-caught-up.md §22.2).
+     *
+     * @return the count
+     */
+    public long equalPullAnswers() {
+        return equalPullAnswers.get();
+    }
     private final java.util.concurrent.atomic.AtomicLong displacedDigestAnswers =
             new java.util.concurrent.atomic.AtomicLong();
 
@@ -2592,7 +2614,10 @@ public final class GossipBus {
      * smaller of the asker's budget and this node's own cap: the streams in registration order, so a revocation registry
      * goes before the spaces whose records it judges, each stream's states in the annex's order, the first item always
      * carried; and {@code remainder} counts per stream what was held and left out. A budgeted fetch is always answered,
-     * even with nothing held, so the asker learns at once to ask another member.
+     * even with nothing held, so the asker learns at once to ask another member. A budgeted text pull of a stream held
+     * here whose asker lacks nothing of it is answered too, with no delta and a remainder of 0 (srad/replica-caught-up.md
+     * §22.2): the asker learns it holds every state this node holds there, which is the E3 cover of SPEC §7.3, where
+     * before it heard nothing. An unbudgeted pull, from a node that reads no remainder, still draws nothing.
      */
     private void answerPull(PeerId from, Bodies.Digest digest) {
         Long asked = digest.budget();
@@ -2646,11 +2671,20 @@ public final class GossipBus {
             }
         }
         boolean fetched = !ids.isEmpty();
-        if (deltas.isEmpty() && !(fetched && asked != null)) {
+        // a budgeted pull that named a stream held here: remainder holds it, 0 when the asker lacks nothing of it (§22.2)
+        boolean pulledHeld = asked != null && !texts.isEmpty() && !remainder.isEmpty();
+        if (deltas.isEmpty() && !(fetched && asked != null) && !pulledHeld) {
             return;
         }
         if (deltas.isEmpty() && remainder != null && remainder.isEmpty() && withheldHere > 0) {
             return; // D29: a fetch of nothing but withheld streams draws no answer at all
+        }
+        if (deltas.isEmpty() && !fetched) {
+            // the equal pull's answer carries no state, so it is no news: the pace stays as it was (IDLE-WORK item 8)
+            equalPullAnswers.incrementAndGet();
+            pullRespSent.incrementAndGet();
+            sender.sendPullResp(from, new Bodies.PullResp(deltas, remainder));
+            return;
         }
         markActivity();
         markTraffic();
@@ -2735,10 +2769,17 @@ public final class GossipBus {
                 continue;
             }
             boolean audited = trie && state.streamHash() != null;
+            boolean catching = state.catchingUp();
+            if (catching) {
+                state.held(from); // E2: an opening names only the streams its sender holds
+            }
             if (!sameStream(state, audited, e.getValue())) {
                 (audited ? differs : want).add(e.getKey());
             } else {
                 state.matched(from); // the partner holds this stream whole (PD-L-01 evidence)
+                if (catching) {
+                    state.covered(from, ReconcilableState.Cover.MATCHED); // E1
+                }
                 if (audited) {
                     equal.add(e.getKey());
                 }
@@ -2780,6 +2821,7 @@ public final class GossipBus {
             pullRespUnsolicited.incrementAndGet();
             return;
         }
+        java.util.Set<String> asked = fetchStream == null ? pullAsked.remove(from) : null;
         pullRespReceived.incrementAndGet();
         pullRespDeltasReceived.addAndGet(deltas.size());
         pullRespBytesReceived.addAndGet(byteCount(deltas));
@@ -2820,8 +2862,158 @@ public final class GossipBus {
                 Long left = resp.remainder() == null ? null : resp.remainder().get(fetchStream);
                 audit.fetched(from, fetch, received, left == null ? 0 : left);
             }
-        } else if (resp.remainder() != null) {
-            continuePull(from, resp.remainder());
+        } else {
+            pullEvidence(from, deltas, resp.remainder(), asked);
+            if (resp.remainder() != null) {
+                continuePull(from, resp.remainder());
+            }
+        }
+    }
+
+    /**
+     * E2 and E3 of srad/replica-caught-up.md §2.1, from the answer to a round this node opened: every stream the answer
+     * names, and every stream this node pulled after the partner named it, is held by the partner; and a stream the
+     * answer left nothing of (no remainder, or a remainder of 0, or not named at all after the partner named it) now
+     * holds every state the partner held at its answer that this replica's digest lacked. Told only to states that
+     * catch up, and only for streams served whole both ways.
+     */
+    private void pullEvidence(PeerId from, Map<String, byte[]> deltas, Map<String, Long> remainder,
+                              java.util.Set<String> asked) {
+        java.util.Set<String> streams = new java.util.HashSet<>(deltas.keySet());
+        if (remainder != null) {
+            streams.addAll(remainder.keySet());
+        }
+        if (asked != null) {
+            streams.addAll(asked);
+        }
+        for (String streamId : streams) {
+            ReconcilableState state = states.get(streamId);
+            if (state == null || !state.catchingUp() || !full(streamId, state, from)) {
+                continue;
+            }
+            state.held(from);
+            Long left = remainder == null ? null : remainder.get(streamId);
+            if (left == null || left <= 0) {
+                state.covered(from, ReconcilableState.Cover.PULLED);
+            }
+        }
+    }
+
+    /** Notes the streams this node sent a partner its text digest for after the partner named them (E3). */
+    private void askedOf(PeerId partner, java.util.Collection<String> streams) {
+        if (anyCatchingUp(streams)) {
+            pullAsked.computeIfAbsent(partner, k -> ConcurrentHashMap.newKeySet()).addAll(streams);
+        }
+    }
+
+    /** E2: a member named these streams in a {@code want}, so it holds them. */
+    private void heldBy(PeerId from, java.util.Collection<String> streams) {
+        for (String streamId : streams) {
+            ReconcilableState state = states.get(streamId);
+            if (state != null && state.catchingUp() && full(streamId, state, from)) {
+                state.held(from);
+            }
+        }
+    }
+
+    /** E2: a root answer names a stream its sender holds. */
+    private void heldByRoots(PeerId from, Map<String, List<Bodies.TreeNode>> tree) {
+        for (Map.Entry<String, List<Bodies.TreeNode>> e : tree.entrySet()) {
+            ReconcilableState state = states.get(e.getKey());
+            if (state == null || !state.catchingUp() || !full(e.getKey(), state, from)) {
+                continue;
+            }
+            for (Bodies.TreeNode node : e.getValue()) {
+                if (node.count() == null && node.path().length == 0) {
+                    state.held(from);
+                    break;
+                }
+            }
+        }
+    }
+
+    private boolean anyCatchingUp(java.util.Collection<String> streams) {
+        for (String streamId : streams) {
+            ReconcilableState state = states.get(streamId);
+            if (state != null && state.catchingUp()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether any registered state is catching up (SPEC §7.3, srad/replica-caught-up.md §3.4): while one is, the node
+     * keeps its anti-entropy at the base period and its probes carry hashes.
+     *
+     * @return whether a state catches up
+     */
+    public boolean catchingUp() {
+        for (ReconcilableState state : states.values()) {
+            if (state.catchingUp()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The registered streams whose id starts with a prefix, each with whether its state catches up: what a node's
+     * {@code space.catching} hint is made from (SPEC §7.3, srad/replica-caught-up.md §3.5).
+     *
+     * @param prefix the stream id prefix, such as {@code space:}
+     * @return the stream ids with the prefix cut off, each with its catching flag
+     */
+    public Map<String, Boolean> catchUpStates(String prefix) {
+        Map<String, Boolean> out = new java.util.TreeMap<>();
+        for (Map.Entry<String, ReconcilableState> e : states.entrySet()) {
+            if (e.getKey().startsWith(prefix)) {
+                out.put(e.getKey().substring(prefix.length()), e.getValue().catchingUp());
+            }
+        }
+        return out;
+    }
+
+    /**
+     * The registered streams whose id starts with a prefix and whose state is caught up only by the fallback: what a
+     * node's {@code space.fallback} hint is made from (srad/replica-caught-up.md §22.1).
+     *
+     * @param prefix the stream id prefix, such as {@code space:}
+     * @return the stream ids with the prefix cut off
+     */
+    public java.util.Set<String> caughtUpByFallback(String prefix) {
+        java.util.Set<String> out = new java.util.TreeSet<>();
+        for (Map.Entry<String, ReconcilableState> e : states.entrySet()) {
+            if (e.getKey().startsWith(prefix) && e.getValue().caughtUpByFallback()) {
+                out.add(e.getKey().substring(prefix.length()));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * E2 and E5 of srad/replica-caught-up.md §2.1: what a member's probe or acknowledgement carried per stream, read as
+     * evidence by the states that catch up. Each stream named that this node holds is held by the member, and one whose
+     * hash equals this replica's, in either kind (see {@link #sameStream}), covers it. A caught-up node pays nothing: a
+     * state that does not catch up is not asked for its hash.
+     *
+     * @param from   the member
+     * @param hashes the probe's per-stream hashes; null (a root alone) says nothing
+     * @param trie   whether the member is on {@code wire.ae=2}, as {@link #audits} judges it
+     */
+    public void probeEvidence(PeerId from, Map<String, byte[]> hashes, boolean trie) {
+        if (hashes == null || hashes.isEmpty()) {
+            return;
+        }
+        for (Map.Entry<String, byte[]> e : hashes.entrySet()) {
+            ReconcilableState state = states.get(e.getKey());
+            if (state == null || e.getValue() == null || !state.catchingUp() || !full(e.getKey(), state, from)) {
+                continue;
+            }
+            state.held(from);
+            if (sameStream(state, trie, e.getValue())) {
+                state.covered(from, ReconcilableState.Cover.PROBED);
+            }
         }
     }
 
@@ -2864,6 +3056,7 @@ public final class GossipBus {
         if (!text.isEmpty()) {
             Map<String, byte[]> digests = fullDigests(from, text);
             expectPull(from);
+            askedOf(from, digests.keySet());
             digestTextBytesSent.addAndGet(byteCount(digests));
             sender.sendDigest(from, textPull(from, digests));
         }

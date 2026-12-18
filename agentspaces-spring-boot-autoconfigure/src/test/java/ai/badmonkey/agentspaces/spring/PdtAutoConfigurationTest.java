@@ -177,18 +177,46 @@ class PdtAutoConfigurationTest {
         assertThat(autoConfig.agentSpacesPdt(a.pdts(), a.spaces())).as("the Pdt bean").isSameAs(a.pdt());
         assertThat(a.pdt().refSpace().name()).isEqualTo("pdt");
 
+        // Each node hears the other's head through its ref's watcher (PD-R-07), a signal, not a poll. Over real TCP the
+        // delta may ride the head inline or be fetched (a head that reaches b before b's handle exists is fetched): this
+        // test proves the wiring, so it accepts either path. The inline path itself is pinned on the sim fleet
+        // (RefsTest, InlineDeltaTest). Before, it asserted deltasInline >= 1 and failed in a loaded core gate (2026-12-17).
+        java.util.concurrent.CompletableFuture<PMap<String, String>> bHeard = new java.util.concurrent.CompletableFuture<>();
+        closeables.add(b.facts().watch(value -> {
+            if (value.get("claim-1").isPresent()) {
+                bHeard.complete(value);
+            }
+        }));
         a.facts().swap(m -> m.assoc("claim-1", "the sky is blue"));
         assertThat(a.facts().deref().get("claim-1")).contains("the sky is blue");
 
-        assertThat(await(Duration.ofSeconds(30), () -> b.facts().deref().get("claim-1").isPresent()))
-                .as("b: " + b.pdt().stats() + " a: " + a.pdt().stats()).isTrue();
+        assertThat(heard(bHeard, () -> "b: " + b.pdt().stats() + " a: " + a.pdt().stats()).get("claim-1"))
+                .contains("the sky is blue");
         assertThat(b.facts().deref().get("claim-1")).contains("the sky is blue");
-        assertThat(b.pdt().stats().deltasInline()).as("the delta rode the head inline (PD-X-07)").isGreaterThanOrEqualTo(1);
+        Pdt.Stats bStats = b.pdt().stats();
+        assertThat(bStats.deltasInline() + bStats.deltasFetched()).as("the delta reached b, inline or fetched: " + bStats)
+                .isGreaterThanOrEqualTo(1);
 
+        java.util.concurrent.CompletableFuture<PMap<String, String>> aHeard = new java.util.concurrent.CompletableFuture<>();
+        closeables.add(a.facts().watch(value -> {
+            if (value.get("claim-2").isPresent()) {
+                aHeard.complete(value);
+            }
+        }));
         b.facts().swap(m -> m.assoc("claim-2", "water is wet"));
-        assertThat(await(Duration.ofSeconds(30), () -> a.facts().deref().get("claim-2").isPresent()))
-                .as("a: " + a.pdt().stats() + " b: " + b.pdt().stats()).isTrue();
+        assertThat(heard(aHeard, () -> "a: " + a.pdt().stats() + " b: " + b.pdt().stats()).get("claim-2"))
+                .contains("water is wet");
         assertThat(a.facts().deref().count()).isEqualTo(2);
+    }
+
+    /** The value a watcher heard; the 30 s bound only stops a hang, the watcher's signal is the pass condition. */
+    private static <T> T heard(java.util.concurrent.CompletableFuture<T> watched, java.util.function.Supplier<String> state)
+            throws Exception {
+        try {
+            return watched.get(30, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            throw new AssertionError("no head heard in 30 s; " + state.get(), e);
+        }
     }
 
     /**

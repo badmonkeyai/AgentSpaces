@@ -871,6 +871,10 @@ class AssetInvocationsClusterTest {
         tickAll(2);
         assertThat(client.fetch("inventory", Map.of("sku", "A-1"), Duration.ofSeconds(30)).orElseThrow().fromCache())
                 .as("the live result serves the window").isTrue();
+        // The asker sees the answer when its completion commits, a moment before the connector's own thread registers
+        // it; a withdraw in between finds nothing to take back, and the connector withdraws and answers again itself
+        // (§10.22). A loaded core gate hit that window (2026-12-18: withdrawResults 0), so wait for the registration.
+        await("connect.withdraw.answer-registered", () -> connector.registeredResults("inventory"), 1);
         assertThat(connector.withdrawResults("inventory")).isEqualTo(1);
         assertThat(connector.withdrawResults("inventory")).as("nothing left to withdraw").isZero();
         tickAll(4);

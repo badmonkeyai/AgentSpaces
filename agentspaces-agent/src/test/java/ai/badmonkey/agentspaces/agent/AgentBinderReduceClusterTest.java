@@ -530,11 +530,16 @@ class AgentBinderReduceClusterTest {
             return teller.calls.get() >= 2;
         }, Wait.with().poll(Duration.ofMillis(20)));
         assertThat(teller.calls.get()).as("the step was tried, failed to write, and tried again").isGreaterThanOrEqualTo(2);
+        // The reducer is still bound: the element is visible only between its lease's lapse and the next take (100 ms
+        // poll), so the read that saw it back is the one asserted on. A second read raced the next take and found the
+        // space empty in a loaded core gate (2026-12-17).
+        java.util.concurrent.atomic.AtomicReference<List<Payment>> back = new java.util.concurrent.atomic.AtomicReference<>(List.of());
         Measure.await("agent.reduce.cluster-5", Duration.ofSeconds(30), () -> {
             tickAll(1);
-            return !(a.space().readAll(Template.of(Payment.class), 10).isEmpty());
+            back.set(a.space().readAll(Template.of(Payment.class), 10));
+            return !back.get().isEmpty();
         }, Wait.with().poll(Duration.ofMillis(20)));
-        assertThat(a.space().readAll(Template.of(Payment.class), 10))
+        assertThat(back.get())
                 .as("a result that cannot be written never consumes the element").containsExactly(new Payment("acct-u", 9));
         assertThat(Reductions.current(a.space(), Unwritable.class, "unwritable", "acct-u")).isEmpty();
     }

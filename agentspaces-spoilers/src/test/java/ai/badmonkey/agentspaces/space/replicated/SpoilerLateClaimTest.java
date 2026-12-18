@@ -21,6 +21,8 @@ import ai.badmonkey.agentspaces.api.space.ConflictStrategyType;
 import ai.badmonkey.agentspaces.api.space.Lease;
 import ai.badmonkey.agentspaces.api.space.TakenEntry;
 import ai.badmonkey.agentspaces.api.space.Template;
+import ai.badmonkey.agentspaces.common.crypto.Ed25519;
+import ai.badmonkey.agentspaces.identity.PeerIdentity;
 import ai.badmonkey.agentspaces.measure.Direction;
 import ai.badmonkey.agentspaces.measure.Measure;
 import ai.badmonkey.agentspaces.measure.Measurement;
@@ -109,11 +111,26 @@ class SpoilerLateClaimTest {
         return Template.of(TaskEntry.class);
     }
 
+    /**
+     * A member's identity, fixed by the fleet's and the member's names. The anti-entropy partner a node draws depends
+     * on its seeded random source and on the order of its view, which its peers' ids set; with
+     * {@link PeerIdentity#generate()} the ids, and so the partner sequence, changed every run (the late-claim repair
+     * took 3, 7 or 11 ticks, and 3 of 19 runs passed the bound). Fixed ids make every draw the same each run.
+     */
+    private static PeerIdentity identity(String fleet, String member) {
+        try {
+            return PeerIdentity.of(Ed25519.fromSeed(java.security.MessageDigest.getInstance("SHA-256")
+                    .digest((fleet + "/" + member).getBytes(java.nio.charset.StandardCharsets.UTF_8))));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     private SpaceFleet fleet(String name) throws Exception {
         SpaceFleet fleet = new SpaceFleet(name, ConflictStrategyType.LEASE_RACE, "work");
-        fleet.member("w", 1, b -> b.settleWindow(SETTLE));
-        fleet.member("a", 2, b -> b.settleWindow(SETTLE), "w");
-        fleet.member("b", 3, b -> b.settleWindow(SETTLE), "w");
+        fleet.member("w", 1, identity(name, "w"), b -> b.settleWindow(SETTLE));
+        fleet.member("a", 2, identity(name, "a"), b -> b.settleWindow(SETTLE), "w");
+        fleet.member("b", 3, identity(name, "b"), b -> b.settleWindow(SETTLE), "w");
         fleet.tickAll(4);
         fleet.get("w").space().write(new TaskEntry("contested", 1), MINUTES_30);
         fleet.tickAll(1);
@@ -185,8 +202,13 @@ class SpoilerLateClaimTest {
 
             // a completes; the frame carrying its completion releases b's held claim
             a.space().complete(displaced.get(), new FindingEntry("contested", "done by a"), MINUTES_30);
-            // the completion travels by rumor, or by the next anti-entropy round when the push skipped b
-            SimWait.ticks("spoiler.late-claim.completion-reaches-winner", REPAIR_TICKS, fleet::tickSlowly,
+            // the completion travels by rumor, or by anti-entropy when the push skipped b. That pull is the random draw of
+            // HOLDER_PULL_TICKS: w merged b's claim first and drops a's completion, so b is repaired only on a round of its
+            // own whose partner is a, one draw in two per 1 s round. With random identities this took 3 to 14 ticks and
+            // passed REPAIR_TICKS in 3 of 19 runs; with the fleet's fixed identities (identity()) and seeded nodes the
+            // draws repeat, and it takes 27 ticks every run (2026-12-18: 10 of 10 alone, 3 of 3 class runs at load 16
+            // to 67). HOLDER_PULL_TICKS stays the protocol's bound on the draw for any seed.
+            SimWait.ticks("spoiler.late-claim.completion-reaches-winner", HOLDER_PULL_TICKS, fleet::tickSlowly,
                     () -> runner.report().fired("completion-into-b") > 0, Wait.with());
             // rule 2: the lattice winner that hears of the displaced holder's completion before its own stands down
             assertThatThrownBy(() -> b.space().complete(winning.get(), new FindingEntry("contested", "done by b"),
@@ -457,11 +479,11 @@ class SpoilerLateClaimTest {
     @Timeout(600)
     void c04AStoreRaceWhileTheMemberTtlFallsIsResolvedAndDropsNoSurvivor() throws Exception {
         try (SpaceFleet fleet = new SpaceFleet("C04", ConflictStrategyType.LEASE_RACE, "work")) {
-            fleet.member("w", 1, b -> b.settleWindow(SETTLE));
-            fleet.member("a", 2, b -> b.settleWindow(SETTLE), "w");
-            fleet.member("b", 3, b -> b.settleWindow(SETTLE), "w");
+            fleet.member("w", 1, identity("C04", "w"), b -> b.settleWindow(SETTLE));
+            fleet.member("a", 2, identity("C04", "a"), b -> b.settleWindow(SETTLE), "w");
+            fleet.member("b", 3, identity("C04", "b"), b -> b.settleWindow(SETTLE), "w");
             for (int i = 0; i < 9; i++) {
-                fleet.member("x" + i, 10 + i, b -> b.settleWindow(SETTLE), "w");
+                fleet.member("x" + i, 10 + i, identity("C04", "x" + i), b -> b.settleWindow(SETTLE), "w");
             }
             SimWait.ticks("spoiler.c04.formed", 400, fleet::tickAll, () -> fleet.members.values().stream()
                     .allMatch(m -> m.runtime().membership().size() == 11), Wait.with());

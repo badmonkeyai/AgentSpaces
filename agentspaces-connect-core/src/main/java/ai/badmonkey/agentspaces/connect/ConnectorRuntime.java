@@ -496,6 +496,22 @@ public final class ConnectorRuntime implements AutoCloseable {
         return withdrawn.get();
     }
 
+    /**
+     * Test seam: how many live results of an asset this connector has registered, so {@link #withdrawResults} would
+     * take them back now. An answer is visible to askers when its completion commits, a moment before the answering
+     * thread registers it, so a test that withdraws must first see the registration.
+     */
+    int registeredResults(String asset) {
+        List<Issued> held = resultsByAsset.get(asset);
+        if (held == null) {
+            return 0;
+        }
+        Instant now = clock.instant();
+        synchronized (held) {
+            return (int) held.stream().filter(issued -> issued.until().isAfter(now)).count();
+        }
+    }
+
     /** How many source changes this connector materialized into the change space. */
     public int materialized() {
         return materialized.get();

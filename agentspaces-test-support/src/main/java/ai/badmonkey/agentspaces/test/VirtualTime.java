@@ -222,12 +222,15 @@ public final class VirtualTime implements TimeSource {
                 tracked.put(Thread.currentThread(), true);
                 active--;
                 settled.signalAll();
+            } else {
+                // under the lock the advance releases it under, so a release never comes before this mark
+                outsideWaiters.add(Thread.currentThread());
             }
         } finally {
             lock.unlock();
         }
         if (!trackedThread) {
-            outsideWaitStarts();
+            tellOutsideWaitListeners();
         }
         try {
             item.released.await();
@@ -254,6 +257,8 @@ public final class VirtualTime implements TimeSource {
      * Whether a thread this source did not start (a test's own thread) waits on it now, in {@link #sleep} or
      * {@link #waitOn}: such a wait ends only when something advances this source, so a fleet whose test calls a
      * blocking API from its own thread moves the time for it meanwhile (srad/agentspaces-event-loop.md EL-Q-TST-03).
+     * A wait this source ends (a sleep's advance, a {@code waitOn} deadline) stops counting at that instant, before
+     * the thread runs again, so the time moved for it never passes the instant that released it.
      *
      * @param thread the thread
      * @return whether it waits on this source now
@@ -278,6 +283,10 @@ public final class VirtualTime implements TimeSource {
 
     private void outsideWaitStarts() {
         outsideWaiters.add(Thread.currentThread());
+        tellOutsideWaitListeners();
+    }
+
+    private void tellOutsideWaitListeners() {
         for (Runnable listener : outsideWaitListeners) {
             listener.run();
         }
@@ -321,6 +330,11 @@ public final class VirtualTime implements TimeSource {
                 parked.due = true;
                 if (trackedThread) {
                     rejoin(self, parked); // before the notify: the advance waits for the released waiter
+                } else {
+                    // before the notify: an outside waiter released by its deadline waits no more from this instant,
+                    // so a driver moving time for it stops here, not when its thread next runs (under load that was
+                    // many steps later, and work due past the deadline ran before the waiter looked)
+                    outsideWaiters.remove(self);
                 }
                 monitor.notifyAll();
             }
@@ -495,6 +509,10 @@ public final class VirtualTime implements TimeSource {
                         if (head.trackedSleeper) {
                             tracked.put(head.sleeperThread, false);
                             active++;
+                        } else {
+                            // released: it waits no more, though its thread may run only later; a driver that moves
+                            // time for its wait stops at this instant rather than when the thread runs (overshoot)
+                            outsideWaiters.remove(head.sleeperThread);
                         }
                         head.released.countDown();
                     } else if (head.state.compareAndSet(PENDING, STARTED)) {

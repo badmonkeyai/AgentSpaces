@@ -162,14 +162,40 @@ class QuicTransportTest {
                     dial.join();
                 }
             }
+            // Only the listener's own replies count: a held ephemeral port can also catch a stray datagram from another
+            // process's loopback peer (a FIT beside a core gate, 2026-12-18: one held port received a datagram while
+            // the dialers bound 127.0.0.1), which says nothing about where this transport's dialers sat.
+            java.net.InetSocketAddress listenerAddress = new java.net.InetSocketAddress("127.0.0.1", port);
+            // A deliberate stray on every run: another socket sends to every 50th held port, so the drain below always
+            // meets a sender that is not the listener and must leave it uncounted (task a55615d8).
+            int noise = 0;
+            try (java.nio.channels.DatagramChannel noisy = java.nio.channels.DatagramChannel.open()
+                    .bind(new java.net.InetSocketAddress("127.0.0.1", 0))) {
+                for (int i = 0; i < held.size(); i += 50) {
+                    noisy.send(java.nio.ByteBuffer.wrap(new byte[] {1, 2, 3}), held.get(i).getLocalAddress());
+                    noise++;
+                }
+            }
             java.util.List<Integer> stolen = new java.util.ArrayList<>();
+            java.util.List<String> strays = new java.util.ArrayList<>();
             java.nio.ByteBuffer buffer = java.nio.ByteBuffer.allocate(65_536);
             for (java.nio.channels.DatagramChannel channel : held) {
                 buffer.clear();
-                if (channel.receive(buffer) != null) {
-                    stolen.add(((java.net.InetSocketAddress) channel.getLocalAddress()).getPort());
+                java.net.SocketAddress from;
+                while ((from = channel.receive(buffer)) != null) {
+                    int heldPort = ((java.net.InetSocketAddress) channel.getLocalAddress()).getPort();
+                    if (listenerAddress.equals(from)) {
+                        stolen.add(heldPort);
+                    } else {
+                        strays.add(heldPort + "<-" + from);
+                    }
+                    buffer.clear();
                 }
             }
+            if (strays.size() > noise) {
+                System.out.println("held loopback ports that caught datagrams from other senders: " + strays);
+            }
+            assertThat(strays).as("the deliberate strays were drained and not counted").hasSizeGreaterThanOrEqualTo(noise);
             assertThat(stolen).as("held loopback ports that received the listener's replies").isEmpty();
             assertThat(failures).isEmpty();
         } finally {

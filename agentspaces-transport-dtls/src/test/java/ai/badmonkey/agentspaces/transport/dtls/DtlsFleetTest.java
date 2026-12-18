@@ -128,9 +128,24 @@ class DtlsFleetTest {
         }
         long started = System.nanoTime();
         Peer joiner = startPeer(freeUdpPort(), seedPort, budget, "tasks");
-        long deadline = started + Duration.ofSeconds(120).toNanos();
-        while (System.nanoTime() < deadline && jobIds(joiner).size() < n) {
-            Thread.sleep(50);
+        // the joiner's own space signals each entry it gains: the last one ends the wait, no poll (the 120 s bound
+        // only stops a hang); what arrived before the subscription is read once after it
+        java.util.Set<String> arrived = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        java.util.concurrent.CountDownLatch holdsAll = new java.util.concurrent.CountDownLatch(1);
+        try (var arrivals = joiner.space().notify(Template.of(Job.class), event -> {
+            if (event.entry() != null) {
+                arrived.add(event.entry().jobId());
+            }
+            if (arrived.size() >= n) {
+                holdsAll.countDown();
+            }
+        }, Lease.of(Duration.ofMinutes(10)))) {
+            arrived.addAll(jobIds(joiner));
+            if (arrived.size() >= n) {
+                holdsAll.countDown();
+            }
+            assertThat(holdsAll.await(120, java.util.concurrent.TimeUnit.SECONDS))
+                    .as("the joiner gained every entry (%d of %d)", arrived.size(), n).isTrue();
         }
         long millis = Duration.ofNanos(System.nanoTime() - started).toMillis();
         GossipBus.AuditSignals asker = joiner.runtime().gossip().auditSignals();
@@ -152,7 +167,11 @@ class DtlsFleetTest {
         assertThat(asker.idsFetched()).as("every entry fetched by id").isGreaterThanOrEqualTo(n);
         assertThat(partner.budgetedAnswers()).as("a sequence of bounded answers").isGreaterThan(1);
         assertThat(asker.remainderReceived()).isPositive();
-        assertThat(asker.refusals()).doesNotContainKeys("fingerprint-mismatch", "unsolicited-answer");
+        // The holder's set never moves during the join, so an answer that does not hash to what its parent gave is a
+        // fault. A late answer is not: a second round's root starts the descent afresh while the first round's answers
+        // are still in flight, and those come back unsolicited, counted and dropped by design (TrieAudit.descend). How
+        // many depends on when the real-time rounds fall against the answers (gate 2026-12-17: 1, with 2 roots).
+        assertThat(asker.refusals()).doesNotContainKey("fingerprint-mismatch");
     }
 
     private static java.util.Set<String> jobIds(Peer peer) {

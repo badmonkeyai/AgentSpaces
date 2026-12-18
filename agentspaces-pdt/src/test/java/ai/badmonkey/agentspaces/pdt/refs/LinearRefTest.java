@@ -91,6 +91,7 @@ class LinearRefTest {
 
         int perWriter = 20;
         List<Throwable> failures = new CopyOnWriteArrayList<>();
+        AtomicInteger lostTakes = new AtomicInteger();
         AtomicInteger maxHeads = new AtomicInteger();
         List<Thread> threads = new ArrayList<>();
         for (int w = 0; w < 2; w++) {
@@ -100,7 +101,22 @@ class LinearRefTest {
                 try {
                     for (int i = 0; i < perWriter; i++) {
                         int n = i;
-                        ref.swap(m -> m.assoc(who + "-" + n, who));
+                        // Takes are at-least-once: when both writers judge themselves the winner of one head (the
+                        // other's claim not yet heard inside the 30 ms settle window, as when a loaded host runs a
+                        // writer's thread past a tick), the lattice keeps one and the other's completion is refused
+                        // ("lapsed or lost"), writing nothing. The caller swaps again; the head stays single either way
+                        // (core gate 2026-12-18, a FIT beside it).
+                        for (int attempt = 1; ; attempt++) {
+                            try {
+                                ref.swap(m -> m.assoc(who + "-" + n, who));
+                                break;
+                            } catch (ai.badmonkey.agentspaces.api.error.LeaseExpiredException lost) {
+                                lostTakes.incrementAndGet();
+                                if (attempt >= 5) {
+                                    throw lost; // a race lost five times running is no race: fail
+                                }
+                            }
+                        }
                     }
                 } catch (Throwable t) {
                     failures.add(t);
@@ -117,6 +133,7 @@ class LinearRefTest {
             }
         }
         assertThat(failures).isEmpty();
+        System.out.printf("linear ref, two writers: %d lost takes swapped again%n", lostTakes.get());
         assertThat(maxHeads.get()).as("never two heads").isEqualTo(1);
         assertThat(fleet.runUntil(Duration.ofSeconds(10), () -> {
             Heads heads = onC.heads();

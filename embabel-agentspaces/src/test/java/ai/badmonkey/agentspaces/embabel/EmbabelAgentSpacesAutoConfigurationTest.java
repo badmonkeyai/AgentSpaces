@@ -32,6 +32,7 @@ import ai.badmonkey.agentspaces.peering.node.PeerNode;
 import ai.badmonkey.agentspaces.space.local.LocalSpace;
 import ai.badmonkey.agentspaces.spring.AgentSpacesProperties;
 import ai.badmonkey.agentspaces.test.SimNetwork;
+import ai.badmonkey.agentspaces.test.VirtualTime;
 import com.embabel.agent.api.annotation.Action;
 import com.embabel.agent.api.annotation.Agent;
 import com.embabel.agent.core.AgentPlatform;
@@ -192,8 +193,13 @@ class EmbabelAgentSpacesAutoConfigurationTest {
         EmbabelRemoteActionsDeployerLifecycle lifecycle =
                 autoConfig.embabelRemoteActionsDeployer(properties, Optional.of(bridge));
         assertThat(lifecycle.deployer()).isPresent();
+        // The deployer's checks run on a time the test moves, as the starter hands it the node's time source
+        // (EL-C-06). Before, a 10 s wall poll for the platform's list let the test read deployments() between the
+        // platform's deploy and the counter's increment on the check's thread: 0 where 1 was due (core gate 2026-12-17).
+        VirtualTime time = VirtualTime.create();
+        lifecycle.deployer().orElseThrow().time(time);
 
-        List<Object> deployed = new ArrayList<>();
+        List<Object> deployed = new java.util.concurrent.CopyOnWriteArrayList<>();
         AgentPlatform platform = deployed::add;
         PlainBean plain = new PlainBean();
         assertThat(lifecycle.postProcessAfterInitialization(plain, "plain")).isSameAs(plain);
@@ -203,15 +209,16 @@ class EmbabelAgentSpacesAutoConfigurationTest {
 
         lifecycle.start();
         assertThat(lifecycle.isRunning()).isTrue();
-        long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
-        while (deployed.isEmpty() && System.nanoTime() < deadline) {
-            Thread.sleep(20);
-        }
+        assertThat(deployed).as("the first check is due at start, on the deployer's time").isEmpty();
+        time.runDue(); // the first check runs to its end: the deploy and its count
         assertThat(deployed).hasSize(1);
         assertThat(deployed.get(0).getClass().getAnnotation(Agent.class).name())
                 .isEqualTo("remoteFleet");
         assertThat(deployed.get(0).getClass().getMethod("researcher_Task", Task.class))
                 .isNotNull();
+        assertThat(lifecycle.deployer().orElseThrow().deployments()).isEqualTo(1);
+        time.advance(Duration.ofSeconds(1)); // ten more polls of an unchanged set deploy nothing more
+        assertThat(deployed).hasSize(1);
         assertThat(lifecycle.deployer().orElseThrow().deployments()).isEqualTo(1);
 
         lifecycle.stop();

@@ -26,6 +26,10 @@ import java.util.concurrent.locks.LockSupport;
  * ({@link VirtualTime#onOutsideWait}) and runs the fleet's step (settle, advance a little, deliver) for as long as the
  * owner still waits, so the call returns at its deadline in fleet time, or sooner when what it waits for arrives.
  *
+ * <p>The time never moves past the instant that released the owner (its deadline, or another thread's notify): a step
+ * advances only while {@link #ownerWaiting()} says the owner is parked in its wait, so a released owner that is slow to
+ * run under load finds the fleet as it was when the wait ended.
+ *
  * <p>Nothing runs while the owner is not waiting on the time: the test's own ticks stay the only other mover. A step
  * that throws stops the driver and interrupts the owner; {@link #rethrow()} hands the failure to the test's next tick.
  */
@@ -69,9 +73,14 @@ public final class OutsideWaitDriver implements AutoCloseable {
         return owner;
     }
 
-    /** Whether the owner waits on the time now. */
+    /**
+     * Whether the owner waits on the time now: it is in a wait on the time and parked in it. A wait another thread's
+     * notify ended (a fetch that signalled, an answer that arrived) leaves the owner marked as waiting until its thread
+     * runs again, which under load comes many steps later; it is already out of {@code WAITING} (blocked on its
+     * monitor, or runnable), so no step moves the time past the instant that released it.
+     */
     public boolean ownerWaiting() {
-        return time.waitingOutside(owner);
+        return time.waitingOutside(owner) && owner.getState() == Thread.State.WAITING;
     }
 
     private void drive() {
@@ -83,6 +92,9 @@ public final class OutsideWaitDriver implements AutoCloseable {
                 } catch (Throwable t) {
                     failure = t;
                     owner.interrupt(); // the owner's wait would otherwise wait for an advance that never comes
+                }
+                if (!ownerWaiting()) {
+                    Thread.yield(); // marked but not parked: about to park, or released and not yet run
                 }
             }
         }

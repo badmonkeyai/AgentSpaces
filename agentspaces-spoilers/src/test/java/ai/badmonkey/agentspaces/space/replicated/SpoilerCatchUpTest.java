@@ -55,7 +55,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 @Timeout(600)
 class SpoilerCatchUpTest {
 
-    private static final int HELD = 3_000;
+    /**
+     * The honest holder's set. It only has to take the replica longer to fill than the liar takes to cover it: at
+     * {@code peers} 1 every liar turns the replica at 40 s holding 0 or 3 entries, and at {@code peers} 2 the turn comes
+     * with the whole set 10 to 17 s later (measured 2026-12-18). Each budgeted pull scans and signs over the whole set,
+     * so the cost grows with its square: 3,000 entries took the class 151 s on a quiet machine and up to 9 minutes for
+     * one method under load (core gate 5, 2026-12-17); 600 take it 9 s, with the same turns.
+     */
+    private static final int HELD = 600;
 
     /** A liar's stream: it echoes the replica's hash, holds nothing, and answers nothing. */
     private static final class Echo implements ReconcilableState {

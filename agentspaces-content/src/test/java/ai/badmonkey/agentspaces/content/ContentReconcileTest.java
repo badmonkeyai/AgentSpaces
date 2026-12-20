@@ -136,11 +136,18 @@ class ContentReconcileTest {
         return future.get();
     }
 
-    /** As {@link #await}, with the test clock at a tenth of real time, for rounds whose answer takes real work. */
+    /**
+     * As {@link #await}, for rounds whose answer takes real work: the nodes tick, but the test clock stands still. A
+     * session fails a round after {@code SketchSession.ROUND_TIMEOUT_MILLIS} of the clock without an answer, and the
+     * answer to 100,000 roots is real CPU work, so a clock that runs on while it is computed times the round out under
+     * load (the RMX-T-16 gate, 2026-12-15: "no answer within 10000 ms" at load 55 to 61, where the clock ran at ten
+     * times real time). Rounds, bytes and the have and need sets are this test's bounds; the 120 s of real time only
+     * stops a hang.
+     */
     private <T> T awaitWork(CompletableFuture<T> future) throws Exception {
         long deadline = System.nanoTime() + Duration.ofSeconds(120).toNanos();
         while (!future.isDone() && System.nanoTime() < deadline) {
-            tickAll();
+            peers.forEach(p -> p.node().tick());
             Thread.sleep(25);
         }
         assertThat(future).as("the reconciliation settles").isDone();

@@ -2780,10 +2780,59 @@ public final class PeerNode implements AutoCloseable {
                 dropConnection(entry.getKey(), connection);
             }
         }
-        sessions.remove(connection);
+        retireSession(connection);
         bareAccepted.remove(connection);
         helloSent.remove(connection);
         chained.remove(connection);
+        Drain drain = this.drain;
+        if (drain != null) {
+            drain.closed(connection); // a link this node's close finished sending on: the far end read it and closed
+        }
+    }
+
+    /**
+     * Takes a closed link's session out of use, keeping it for the frames already read off the link and not yet
+     * decoded (srad/agentspaces-gradle.md §10.4, gap E, 2026-12-18). A link this node closes itself (a send that met
+     * the far end's reset, a drop) is told closed at once, while frames its reader took before the close still wait in
+     * the link's queue; decoded without the session, a whole frame carrying the session's MAC was dropped as
+     * undecodable, and a peer that wrote and closed at once lost its last write. The session decodes nothing else: a
+     * closed link reads nothing more. Kept {@link #RETIRED_SESSION_MILLIS}, then forgotten.
+     */
+    private void retireSession(TransportConnection connection) {
+        Session session = sessions.remove(connection);
+        long now = localMillis();
+        if (session != null && session.key != null) {
+            retiredSessions.put(connection, new RetiredSession(session, now));
+        }
+        if (!retiredSessions.isEmpty()) {
+            retiredSessions.values().removeIf(r -> now - r.atMillis() > RETIRED_SESSION_MILLIS);
+        }
+    }
+
+    /**
+     * How long a closed link's session stays for the frames already read off it: generous, since a link's queue
+     * drains behind whatever the frames before them do, and a frame left past it is lost as any late frame is.
+     */
+    static final long RETIRED_SESSION_MILLIS = 60_000L;
+
+    /** A closed link's session, kept for the frames read before the close ({@link #retireSession}). */
+    private record RetiredSession(Session session, long atMillis) {
+    }
+
+    /** Sessions of links closed in the last {@link #RETIRED_SESSION_MILLIS}, by link. */
+    private final Map<TransportConnection, RetiredSession> retiredSessions = new ConcurrentHashMap<>();
+
+    /** The session a frame read off a link decodes with: the link's own, or the one it had when it closed. */
+    private WireCodec.Session sessionFor(TransportConnection connection) {
+        Session session = sessions.get(connection);
+        WireCodec.Session established = session == null ? null : session.established();
+        if (established == null && !retiredSessions.isEmpty()) {
+            RetiredSession retired = retiredSessions.get(connection);
+            if (retired != null) {
+                established = retired.session().established();
+            }
+        }
+        return established;
     }
 
     private void dropConnection(PeerId peer, TransportConnection connection) {
@@ -2791,7 +2840,7 @@ public final class PeerNode implements AutoCloseable {
         connectionSchemes.remove(connection);
         bareAccepted.remove(connection);
         helloSent.remove(connection);
-        sessions.remove(connection);
+        retireSession(connection); // frames already read off the link still decode (gap E)
         // A link this node gives up on is closed, not merely forgotten: the other end then learns
         // of it (onClose) and re-dials with a fresh handshake, rather than keeping a session this
         // node no longer holds and sending frames into it that would be dropped here unverified.
@@ -6839,6 +6888,7 @@ public final class PeerNode implements AutoCloseable {
         }
         admissionMemory.flushAll(); // an admission inside the last gossip period survives the restart
         retirementList.flushAll(time.millis());
+        finishLinks(); // the last batch, flushed above, is read by the far end before its link closes (gap E)
         connections.values().forEach(TransportConnection::close);
         connections.clear();
         // Every link this node attached, accepted or dialed, not only the one it sends to each peer on: a peer that
@@ -6860,8 +6910,83 @@ public final class PeerNode implements AutoCloseable {
         bareAccepted.clear();
         helloSent.clear();
         sessions.clear();
+        retiredSessions.clear();
         if (beacon != null) {
             beacon.close();
+        }
+    }
+
+    /**
+     * How long a closing node waits for its links to finish ({@link #finishLinks}): the answer window the dead-link
+     * rule gives any link ({@link #LINK_ANSWER_MILLIS}). A live far end closes within a round trip plus the time it
+     * takes to handle the frames already queued on the link; a far end that does not is not waited for longer.
+     */
+    static final long LINK_FINISH_MILLIS = LINK_ANSWER_MILLIS;
+
+    /** A close's wait for its links to finish (gap E): the links not yet closed, and how many are left. */
+    private static final class Drain {
+        private final Set<TransportConnection> pending = ConcurrentHashMap.newKeySet();
+        private final java.util.concurrent.CountDownLatch left;
+
+        Drain(Set<TransportConnection> links) {
+            pending.addAll(links);
+            left = new java.util.concurrent.CountDownLatch(pending.size());
+        }
+
+        void closed(TransportConnection link) {
+            if (pending.remove(link)) {
+                left.countDown();
+            }
+        }
+    }
+
+    /** Set when this node's close starts finishing its links; from then inbound frames are read off and let go. */
+    private volatile Drain drain;
+
+    /**
+     * Ends the sending half of every link and waits, at most {@link #LINK_FINISH_MILLIS} in all, for each far end to
+     * close its end (srad/agentspaces-gradle.md §10.4, gap E, 2026-12-18). A node's close flushes its coalesced frames
+     * and then closed its links at once: the close raced the last batch, and the far end, answering frames of this
+     * node's on a link this node had closed with the far end's frames unread, met a reset and dropped the link while
+     * the batch still waited in its queue. Now each link ends with a FIN after its last frame
+     * ({@link TransportConnection#finishSending}), the far end reads to it, handles what came before and closes, and
+     * this node's reader sees that close. A link whose transport cannot half-close is closed at once; a far end that
+     * does not close in time is closed on by {@link #close()} as before. Nothing waits on a dead peer past the bound.
+     */
+    private void finishLinks() {
+        Set<TransportConnection> links = new java.util.LinkedHashSet<>(attached);
+        links.addAll(connections.values());
+        if (links.isEmpty()) {
+            return;
+        }
+        Drain d = new Drain(links);
+        drain = d;
+        for (TransportConnection link : links) {
+            if (!attached.contains(link)) {
+                d.closed(link); // closed meanwhile: its close was told already
+                continue;
+            }
+            // off this thread: ending a half waits for a send in progress, which on a dead peer may wait for good
+            Thread.ofVirtual().name("link-finish").start(() -> {
+                boolean finishing;
+                try {
+                    finishing = link.finishSending();
+                } catch (RuntimeException e) {
+                    finishing = false;
+                }
+                if (!finishing) {
+                    link.close();
+                    d.closed(link);
+                }
+            });
+        }
+        try {
+            if (!d.left.await(LINK_FINISH_MILLIS, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                LOG.log(System.Logger.Level.DEBUG, () -> d.left.getCount() + " of " + links.size()
+                        + " links did not close within " + LINK_FINISH_MILLIS + " ms of this node's close; closed now");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt(); // closed now, without the wait
         }
     }
 
@@ -7067,6 +7192,9 @@ public final class PeerNode implements AutoCloseable {
 
     private void onFrame(TransportConnection connection, byte[] frame) {
         bytesReceived.addAndGet(frame.length);
+        if (drain != null) {
+            return; // this node is closing and its links finish: what still arrives is read off and let go (gap E)
+        }
         DialedLink dialed = dialedLinks.isEmpty() ? null : dialedLinks.get(connection);
         if (dialed != null) {
             dialed.heardMillis = localMillis(); // bytes arriving answer the dead-link rule's PING
@@ -7079,7 +7207,7 @@ public final class PeerNode implements AutoCloseable {
         }
         Session session = sessions.get(connection);
         Optional<WireCodec.Decoded> decoded = wire.decodeDetailed(frame, connection.attestedPeer(),
-                session == null ? null : session.established());
+                sessionFor(connection)); // a link closed here since the frame was read keeps its session for it
         decoded.ifPresent(d -> receivedByKind.computeIfAbsent(d.envelope().kind(), k -> new AtomicLong()).incrementAndGet());
         if (decoded.isEmpty()) {
             // Bad signature, unknown wire version, or malformed: drop before
@@ -7087,7 +7215,7 @@ public final class PeerNode implements AutoCloseable {
             framesDropped.incrementAndGet();
             return;
         }
-        if (session != null && decoded.get().auth() == WireCodec.Auth.SESSION) {
+        if (session != null && session.key != null && decoded.get().auth() == WireCodec.Auth.SESSION) {
             session.confirmed = true; // the other end holds the key: key confirmation (spec §5.6)
         }
         Envelope envelope = decoded.get().envelope();
@@ -7177,7 +7305,9 @@ public final class PeerNode implements AutoCloseable {
             return;
         }
         hlc.update(envelope.stamp());
-        if (connection != null) {
+        // A frame read off a link that has closed since (gap E) is handled, but the link is not taken as the sender's
+        // channel again, nor opened a session on: it would be a dead link cached as the member's.
+        if (connection != null && attached.contains(connection)) {
             if (connections.putIfAbsent(envelope.from(), connection) == null) {
                 linksChanged(); // a link opened (EL-L-03)
             }
@@ -7534,8 +7664,8 @@ public final class PeerNode implements AutoCloseable {
             // entered the view (admitAdvertisement).
             hlc.update(envelope.stamp());
             if (connection != null) {
-                if (connections.putIfAbsent(envelope.from(), connection) == null) {
-                    linksChanged(); // a link opened (EL-L-03)
+                if (attached.contains(connection) && connections.putIfAbsent(envelope.from(), connection) == null) {
+                    linksChanged(); // a link opened (EL-L-03); not one closed since the frame was read (gap E)
                 }
                 maybeAnnounceChannel(envelope.group(), connection, null); // the newcomer may not hold us yet
                 // An introduction is answered with an introduction, on the same connection and

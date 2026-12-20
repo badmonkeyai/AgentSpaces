@@ -431,6 +431,19 @@ public final class QuicTransport implements Transport, AutoCloseable {
                             buf.release();
                         }
                     }
+
+                    @Override
+                    public void userEventTriggered(ChannelHandlerContext ctx, Object event) {
+                        if (event instanceof io.netty.channel.socket.ChannelInputShutdownReadComplete) {
+                            // The far end finished sending (a FIN after its last frame, finishSending; 2026-12-18) and
+                            // every frame before it is read: this end's stream ends too, its FIN tells the far end, and
+                            // the node is told once the pump has delivered what it holds. A bidirectional QUIC stream
+                            // allows half-closure, so without this it stayed open and the far end waited out its bound.
+                            ctx.close();
+                            return;
+                        }
+                        ctx.fireUserEventTriggered(event);
+                    }
                 }};
     }
 
@@ -688,6 +701,26 @@ public final class QuicTransport implements Transport, AutoCloseable {
                 if (!pump.offerNow(queued) && !pump.stopped()) {
                     pauseReading();
                 }
+            }
+        }
+
+        /**
+         * A FIN on the stream after its last frame (RFC 9000 §3.1, 2026-12-18): the far end reads every frame to it and
+         * closes, and this end's stream then closes and reports it once its frames are delivered. A close made at once
+         * sends CONNECTION_CLOSE, which ends every stream with what was written and not yet acknowledged unsent.
+         */
+        @Override
+        public boolean finishSending() {
+            QuicStreamChannel current = stream;
+            if (current == null || !current.isActive() || current.isOutputShutdown()) {
+                return false;
+            }
+            try {
+                io.netty.channel.ChannelFuture shut = current.shutdownOutput();
+                return shut.await(SEND_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS) && shut.isSuccess();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
             }
         }
 

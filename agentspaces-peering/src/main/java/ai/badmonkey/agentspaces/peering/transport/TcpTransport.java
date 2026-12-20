@@ -199,6 +199,25 @@ public final class TcpTransport implements Transport {
             }
         }
 
+        /**
+         * A FIN after the last frame, under the send lock so no frame is cut: the far end reads every frame, meets the
+         * end of the stream and closes; this end's reader then meets its end and reports the close once its frames
+         * are delivered. Unlike a close with frames from the far end still unread here, it sends no reset.
+         */
+        @Override
+        public synchronized boolean finishSending() {
+            if (!readerStarted || socket.isClosed() || socket.isOutputShutdown()) {
+                return false; // nobody would see the far end's close here
+            }
+            try {
+                out.flush();
+                socket.shutdownOutput();
+                return true;
+            } catch (IOException e) {
+                return false;
+            }
+        }
+
         @Override
         public void close() {
             try {

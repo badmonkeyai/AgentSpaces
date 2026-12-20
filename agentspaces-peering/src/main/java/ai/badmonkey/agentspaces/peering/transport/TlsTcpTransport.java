@@ -337,6 +337,25 @@ public final class TlsTcpTransport implements Transport {
             }
         }
 
+        /**
+         * A TLS 1.3 close_notify after the last frame, under the send lock (RFC 8446 §6.1 lets one side end its writes
+         * and keep reading): the far end reads every frame, meets the end of the stream and closes, and this end's
+         * reader reports the close once its frames are delivered. False where JSSE cannot half-close.
+         */
+        @Override
+        public synchronized boolean finishSending() {
+            if (!readerStarted || socket.isClosed() || socket.isOutputShutdown()) {
+                return false;
+            }
+            try {
+                out.flush();
+                socket.shutdownOutput();
+                return true;
+            } catch (IOException | UnsupportedOperationException e) {
+                return false;
+            }
+        }
+
         @Override
         public void close() {
             try {

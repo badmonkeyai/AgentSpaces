@@ -148,6 +148,26 @@ final class WsConnection extends FrameConnection {
         }
     }
 
+    /**
+     * The closing handshake's first half (RFC 6455 §5.5.1, 2026-12-18): a Close frame after the last frame, with the
+     * connection left open. The far end reads every frame to it, answers with its own Close and ends the connection;
+     * this end is told then, as at any close. {@link #close()} sends the Close and ends the TCP connection once it is
+     * written, whatever the far end still had in flight.
+     */
+    @Override
+    public boolean finishSending() {
+        if (isClosed() || !channel.isActive()) {
+            return false;
+        }
+        try {
+            io.netty.channel.ChannelFuture sent = channel.writeAndFlush(new CloseWebSocketFrame(1000, ""));
+            return sent.await(SEND_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS) && sent.isSuccess();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
     @Override
     public void close() {
         closeWith(1000, "");

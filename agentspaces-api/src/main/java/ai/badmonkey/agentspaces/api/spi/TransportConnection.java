@@ -94,6 +94,22 @@ public interface TransportConnection extends AutoCloseable {
     default void onProgress(Runnable listener) {
     }
 
+    /**
+     * Ends this end's sending half and keeps the receiving half open (a half-close, 2026-12-18): every frame already
+     * sent still reaches the far end, which reads to the end of the stream and closes its end, and the listener of
+     * {@link #onClose} then runs here as for any close. A node closing calls it on each link before it closes the link,
+     * so its last frames are read, not cut off by a close that races them (srad/agentspaces-gradle.md §10.4, gap E).
+     * Frames still arriving meanwhile are delivered as usual. It may wait for a send in progress; it never waits for
+     * the far end. Local only: nothing on the wire changes, the far end sees the end of the stream as at any close.
+     *
+     * <p>A transport that cannot half-close returns false (the default) and the caller closes the connection at once.
+     *
+     * @return whether the sending half ended and the far end's close will be reported through {@link #onClose}
+     */
+    default boolean finishSending() {
+        return false;
+    }
+
     /** Closes the connection. Idempotent. */
     @Override
     void close();

@@ -2920,6 +2920,7 @@ public final class GoldenVectors {
      *   warrants_role_grant_expired_cbor             past notAfter at the judging instant
      *   warrants_role_grant_officer_delegation_cbor  officer to a delegation: undecodable
      *   warrants_role_grant_revoke_cbor              a newer, empty grant for the delegation
+     *   warrants_role_grant_person_cbor              the founder grants analyst to person:<sha-256 of issuer|sub> (2026-12-20)
      *   warrants_roles_hint           the aspace:roles value carrying warrants_role_grant_cbor
      *   warrants_cases                each record vector, its signer's standing, the judging instant and the verdict; then
      *                                 (D36, 2026-12-10) kind cases, record "kind": a permission text, a schema name, whether
@@ -3102,6 +3103,16 @@ public final class GoldenVectors {
                 founder.rawPublicKey(), null), founderSigns));
         verdict.accept(new Object[] {"warrants_role_grant_revoke_cbor", "grant", "founder", judgedAt.toString(), "valid",
                 "a newer, empty grant for the delegation revokes warrants_role_grant_cbor"});
+        // srad/person-subject.md (2026-12-20, owner-accepted): a person: subject, the SHA-256 hex of the UTF-8 text
+        // issuer|sub, naming a custom role. Looked up only; it never acts, signs or rides the roles hint
+        String person = ai.badmonkey.agentspaces.api.warrants.WarrantRules.personSubject("https://idp.example.org", "ana");
+        require(person.equals("person:" + hex.formatHex(Digests.sha256("https://idp.example.org|ana".getBytes(StandardCharsets.UTF_8)))),
+                "the person subject is the digest of issuer|sub");
+        records.put("warrants_role_grant_person_cbor", grantBytes.apply(new ai.badmonkey.agentspaces.api.warrants.RoleGrant(1, group,
+                person, List.of("analyst"), 1, 1, founderStamp, notBefore, notAfter, founder.peerId(), founder.rawPublicKey(), null),
+                founderSigns));
+        verdict.accept(new Object[] {"warrants_role_grant_person_cbor", "grant", "founder", judgedAt.toString(), "valid",
+                "the founder grants the custom role analyst to a person: subject, the SHA-256 of issuer|sub"});
 
         // every verdict as Java's model gives it
         for (Map<String, Object> c : verdicts) {

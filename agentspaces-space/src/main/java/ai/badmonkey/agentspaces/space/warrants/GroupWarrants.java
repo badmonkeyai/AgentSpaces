@@ -196,7 +196,8 @@ public final class GroupWarrants implements AutoCloseable {
         List<RoleGrant> grants = new ArrayList<>();
         for (GrantSource source : sources) {
             for (RoleGrant g : source.grants(group)) {
-                if (g.group().equals(group) && g.verifies() && !grants.contains(g)) {
+                // a person: grant never rides the roles hint (srad/person-subject.md decision 3)
+                if (g.group().equals(group) && g.verifies() && !grants.contains(g) && !WarrantRules.isPersonSubject(g.subject())) {
                     grants.add(g);
                 }
             }
@@ -405,7 +406,7 @@ public final class GroupWarrants implements AutoCloseable {
     /**
      * Signs a grant with this node's key and writes it into {@code warrants}, as the subject's newest version.
      *
-     * @param subject  {@code peer:}, {@code agent:} or {@code delegation:}
+     * @param subject  {@code peer:}, {@code agent:}, {@code delegation:} or {@code person:} (custom roles without permissions only)
      * @param roles    the roles; empty revokes
      * @param lifetime from now; at most 30 days
      * @return the signed grant written
@@ -413,14 +414,61 @@ public final class GroupWarrants implements AutoCloseable {
     public RoleGrant grant(String subject, List<String> roles, Duration lifetime) {
         ReplicatedSpace target = requireSpace();
         long now = clock.millis();
+        if (WarrantRules.isPersonSubject(subject)) {
+            refusePermissionBearing(subject, roles, now);
+        }
+        if (roles.isEmpty()) {
+            return revoke(target, subject, lifetime, now);
+        }
         RoleGrant grant = signGrant(subject, roles, lifetime, now);
         write(target, grant, now);
         return grant;
     }
 
-    /** Revokes a subject's roles: a newer grant naming none, for {@link WarrantRules#DEFAULT_GRANT_LIFETIME}. */
+    /**
+     * Revokes a subject's roles: a newer grant naming none, for {@link WarrantRules#DEFAULT_GRANT_LIFETIME} or until
+     * the latest grant held for the subject would have expired, whichever is later (task 3fd3cc49).
+     */
     public RoleGrant revoke(String subject) {
         return grant(subject, List.of(), WarrantRules.DEFAULT_GRANT_LIFETIME);
+    }
+
+    /**
+     * Task 3fd3cc49 (owner-approved 2026-12-17; SPEC §7.5a draft): a revocation is kept until every grant it revokes
+     * would have expired. Its {@code notAfter} reaches the latest {@code notAfter} this replica holds for the subject
+     * (at most {@link WarrantRules#MAX_GRANT_LIFETIME} from now, the record's own bound), and its entry's lease reaches
+     * that instant even past the bound, so a replica that joins later never finds the revoked grant alone. Before, the
+     * revocation lived 7 days while the grant it revoked could live 30.
+     */
+    private RoleGrant revoke(ReplicatedSpace target, String subject, Duration lifetime, long now) {
+        Instant at = Instant.ofEpochMilli(now);
+        Instant revoked = index.heldUntil(subject).orElse(at);
+        Duration covering = Duration.between(at, revoked);
+        Duration life = lifetime;
+        if (covering.compareTo(life) > 0) {
+            life = covering.compareTo(WarrantRules.MAX_GRANT_LIFETIME) > 0 ? WarrantRules.MAX_GRANT_LIFETIME : covering;
+        }
+        RoleGrant revocation = signGrant(subject, List.of(), life, now);
+        long kept = Math.max(revocation.notAfter().toEpochMilli(), revoked.toEpochMilli()) - now;
+        target.write(revocation, Lease.of(Duration.ofMillis(Math.max(1, kept))));
+        return revocation;
+    }
+
+    /**
+     * A {@code person:} grant names custom roles only (srad/person-subject.md decision 3): the signer refuses a role
+     * the counted book gives permissions, since a person never acts on the fabric. A built-in role is refused by the
+     * record itself.
+     */
+    private void refusePermissionBearing(String subject, List<String> roles, long now) {
+        RoleBook book = index.book(now).orElse(null);
+        for (String role : roles) {
+            RoleBook.CustomRole custom = book == null ? null : book.roles().get(role);
+            if (custom != null && !custom.grants().isEmpty()) {
+                throw new IllegalArgumentException("a person: grant names custom roles without permissions only; "
+                        + role + " carries " + custom.grants().size() + " permission(s) in book v" + book.version()
+                        + " (" + subject + ")");
+            }
+        }
     }
 
     /**

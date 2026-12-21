@@ -66,8 +66,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * claim command, sees the committed claim fold back from the space, completes
  * the Job, and writes a Done. Every voter's commit listener saw the client's
  * claim, and the client was admitted under {@code RAFT_CLIENT} without ever
- * voting. Needs the Python client's virtualenv ({@code PYTHON}, or
- * {@code /tmp/aspace-venv4/bin/python}) with the {@code cryptography}
+ * voting. Needs the Python client's virtualenv ({@code PYTHON}, else {@code agentspaces-python/.venv}, else
+ * {@code /tmp/aspace-venv4}) with the {@code cryptography}
  * package; skipped otherwise unless {@code -Dtsclient.required=true}.
  */
 class PythonOrderedTakeTest {
@@ -85,7 +85,10 @@ class PythonOrderedTakeTest {
     private static final Path ROOT = Path.of("").toAbsolutePath().getParent().getParent();
     private static final Path PYTHON_DIR = ROOT.resolve("agentspaces-python");
     private static final Path WORKER = PYTHON_DIR.resolve("tests/workers/ordered_worker.py");
-    private static final String PYTHON = System.getenv().getOrDefault("PYTHON", "/tmp/aspace-venv4/bin/python");
+    /** PYTHON, else the Python port's own virtualenv (agentspaces-python/.venv), else /tmp/aspace-venv4 (2026-12-20). */
+    private static final String PYTHON = System.getenv().getOrDefault("PYTHON",
+            Files.isExecutable(PYTHON_DIR.resolve(".venv/bin/python")) ? PYTHON_DIR.resolve(".venv/bin/python").toString()
+                    : "/tmp/aspace-venv4/bin/python");
     private static final String FOUNDING = "py-ordered-take-v1";
     private final CborCodec codec = CborCodec.defaultCodec();
     private final List<Member> members = new ArrayList<>();

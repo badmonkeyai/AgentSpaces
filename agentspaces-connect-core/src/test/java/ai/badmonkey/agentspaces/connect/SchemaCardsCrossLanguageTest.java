@@ -74,7 +74,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * a Python host and a TypeScript host serve the same two schemas, and a Java reader verifies their cards, finds their
  * digests equal to the ones Java computes, chooses a schema, is refused an unlisted one, and reads renderings byte-equal
  * to {@link SchemaRenderings}'. And with no network, each port's canonical EDN, its Malli to JSON Schema mapping and
- * its Malli rendering of whole double bounds are Java's bytes (srad/a2ui-remix.md §6.8). Needs the Python client's virtualenv ({@code PYTHON}, or {@code /tmp/aspace-venv4/bin/python})
+ * its Malli rendering of whole double bounds are Java's bytes (srad/a2ui-remix.md §6.8). Needs the Python client's virtualenv ({@code PYTHON}, else {@code agentspaces-python/.venv}, else {@code /tmp/aspace-venv4})
  * and Node with the built connect package; skipped otherwise unless {@code -Dtsclient.required=true}. No sleeps: the
  * cards are awaited on the discovery cache's change signal and the workers' lines on a condition.
  */
@@ -83,7 +83,10 @@ class SchemaCardsCrossLanguageTest {
     private static final Path ROOT = Path.of("").toAbsolutePath().getParent().getParent();
     private static final Path PYTHON_DIR = ROOT.resolve("agentspaces-python");
     private static final Path PYTHON_WORKER = PYTHON_DIR.resolve("tests/workers/schema_worker.py");
-    private static final String PYTHON = System.getenv().getOrDefault("PYTHON", "/tmp/aspace-venv4/bin/python");
+    /** PYTHON, else the Python port's own virtualenv (agentspaces-python/.venv), else /tmp/aspace-venv4 (2026-12-20). */
+    private static final String PYTHON = System.getenv().getOrDefault("PYTHON",
+            Files.isExecutable(PYTHON_DIR.resolve(".venv/bin/python")) ? PYTHON_DIR.resolve(".venv/bin/python").toString()
+                    : "/tmp/aspace-venv4/bin/python");
     private static final Path NODE_DIR = ROOT.resolve("agentspaces-typescript");
     private static final Path NODE_WORKER = NODE_DIR.resolve("packages/connect/build/test/workers/schema-worker.js");
     private static final ObjectMapper JSON = new ObjectMapper();

@@ -70,7 +70,10 @@ class PythonContentClientTest {
     private static final Path ROOT = Path.of("").toAbsolutePath().getParent().getParent();
     private static final Path PYTHON_DIR = ROOT.resolve("agentspaces-python");
     private static final Path WORKER = PYTHON_DIR.resolve("tests/workers/content_worker.py");
-    private static final String PYTHON = System.getenv().getOrDefault("PYTHON", "/tmp/aspace-venv4/bin/python");
+    /** PYTHON, else the Python port's own virtualenv (agentspaces-python/.venv), else /tmp/aspace-venv4 (2026-12-20). */
+    private static final String PYTHON = System.getenv().getOrDefault("PYTHON",
+            Files.isExecutable(PYTHON_DIR.resolve(".venv/bin/python")) ? PYTHON_DIR.resolve(".venv/bin/python").toString()
+                    : "/tmp/aspace-venv4/bin/python");
     private static final String FOUNDING = "py-content-client-v1";
     private static final int PIECE_SIZE = 256 * 1024;
     private static final CborCodec CODEC = CborCodec.defaultCodec();

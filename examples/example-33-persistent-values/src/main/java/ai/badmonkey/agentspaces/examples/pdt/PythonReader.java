@@ -37,12 +37,13 @@ import java.util.regex.Pattern;
  * peer over tcp, joins the group by its founding, holds the {@code facts} map
  * ref, and answers {@code deref} with the root it computed, so the example can
  * compare it with the Java readers' root (PD-Q-INT-01). The interpreter is
- * {@code $PYTHON} or {@code /tmp/aspace-venv4/bin/python}, as the other
+ * {@code $PYTHON}, else {@code agentspaces-python/.venv/bin/python}, else {@code /tmp/aspace-venv4/bin/python}, as the other
  * cross-language tests use; the reader is skipped when either is absent.
  */
 public final class PythonReader implements AutoCloseable {
 
-    static final String PYTHON = System.getenv().getOrDefault("PYTHON", "/tmp/aspace-venv4/bin/python");
+    /** PYTHON, else the Python port's own virtualenv (agentspaces-python/.venv), else /tmp/aspace-venv4 (2026-12-20). */
+    static final String PYTHON = System.getenv().getOrDefault("PYTHON", venvPython());
     private static final Duration ANSWER_TIMEOUT = Duration.ofSeconds(180);
     private static final Pattern ROOT = Pattern.compile("\"root\":\"([^\"]+)\"");
     private static final Pattern PEER = Pattern.compile("\"peerId\":\"([^\"]+)\"");
@@ -60,6 +61,13 @@ public final class PythonReader implements AutoCloseable {
     }
 
     /** The {@code agentspaces-python} directory beside the core, found by walking up from the working directory. */
+    /** The Python port's own virtualenv when it is there, else /tmp/aspace-venv4. */
+    private static String venvPython() {
+        Path dir = pythonDir();
+        Path venv = dir == null ? null : dir.resolve(".venv/bin/python");
+        return venv != null && Files.isExecutable(venv) ? venv.toString() : "/tmp/aspace-venv4/bin/python";
+    }
+
     static Path pythonDir() {
         Path dir = Path.of("").toAbsolutePath();
         while (dir != null) {

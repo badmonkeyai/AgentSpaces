@@ -777,6 +777,78 @@ class WarrantedSpaceTest {
                 .as("a revocation counts for no act, whenever stamped").isFalse();
     }
 
+    /**
+     * Task 3fd3cc49 (owner-approved 2026-12-17; SPEC §7.5a draft): a revocation is kept until the grant it revokes
+     * would have expired. A grant of 30 days is revoked at once; at day 29 a replica that joins fresh still holds the
+     * revocation, so the revoked subject holds nothing there. Before, the revocation lived 7 days and the fresh
+     * replica found only the 30-day grant, live again. After the grant's own expiry both lapse.
+     */
+    @Test
+    void aRevocationIsKeptUntilTheRevokedGrantWouldHaveExpired() throws Exception {
+        Node f = node("f", 1, founderId);
+        writeBook(f);
+        PeerIdentity w = WarrantsFixtures.id("revoked-for-thirty-days");
+        RoleGrant month = f.warrants().grant(subject(w), List.of("worker"), WarrantRules.MAX_GRANT_LIFETIME);
+        tick();
+        clock.advance(Duration.ofMinutes(1));
+        RoleGrant revocation = f.warrants().revoke(subject(w));
+        assertThat(revocation.revokes()).isTrue();
+        assertThat(revocation.notAfter()).as("it lives as long as the grant it revokes")
+                .isAfterOrEqualTo(month.notAfter());
+        tick();
+
+        clock.advance(Duration.ofDays(29));
+        tickUntil(5, () -> false);
+        Node fresh = node("fresh", 2, WarrantsFixtures.id("fresh-at-day-29"), "f");
+        assertThat(tickUntil(60, () -> fresh.warrants().book().isPresent()
+                && fresh.warrants().index().grant(subject(w), now()).isPresent()))
+                .as("the fresh replica hears the book and the subject's grants").isNotNegative();
+        tickUntil(5, () -> false);
+        assertThat(fresh.warrants().index().grant(subject(w), now()).orElseThrow().revokes())
+                .as("day 29: the fresh replica counts the revocation").isTrue();
+        assertThat(fresh.warrants().index().roles(w.agent("app"), now())).doesNotContain("worker");
+
+        clock.advance(Duration.ofDays(2));
+        tickUntil(5, () -> false);
+        Node later = node("later", 3, WarrantsFixtures.id("fresh-at-day-31"), "f");
+        assertThat(tickUntil(60, () -> later.warrants().book().isPresent())).isNotNegative();
+        tickUntil(10, () -> false);
+        assertThat(later.warrants().index().grant(subject(w), now())).as("day 31: both lapsed with the grant's expiry").isEmpty();
+        assertThat(later.warrants().index().roles(w.agent("app"), now())).doesNotContain("worker");
+    }
+
+    /**
+     * srad/person-subject.md (core half): the signer writes a {@code person:} grant of a custom role that carries no
+     * permission, refuses one naming a role that does, renews it like any grant it signed, and never carries it in its
+     * roles hint; a member's replica looks it up by {@link WarrantsIndex#personRoles}.
+     */
+    @Test
+    void aPersonGrantIsWrittenRenewedAndLookedUpButNeverHinted() throws Exception {
+        Node f = node("f", 1, founderId);
+        Node m = node("m", 2, WarrantsFixtures.id("person-reader"), "f");
+        Map<String, RoleBook.CustomRole> roles = new LinkedHashMap<>(WarrantsFixtures.roles());
+        roles.put("analyst", new RoleBook.CustomRole("Acknowledges alerts", List.of()));
+        f.warrants().writeBook("guarded", List.of(), roles, WarrantsFixtures.spaces());
+        String ana = WarrantRules.personSubject("https://login.example.org", "ana");
+        assertThatThrownBy(() -> f.warrants().grant(ana, List.of("worker"), WarrantRules.DEFAULT_GRANT_LIFETIME))
+                .as("a role that carries permissions").isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("worker");
+        RoleGrant first = f.warrants().grant(ana, List.of("analyst"), WarrantRules.DEFAULT_GRANT_LIFETIME);
+        assertThat(tickUntil(60, () -> m.warrants().index().personRoles(ana, now()).contains("analyst")))
+                .as("the member's replica looks the person up").isNotNegative();
+        clock.advance(Duration.ofDays(1).plusMinutes(1));
+        assertThat(f.warrants().renewDue(now())).as("renewDue renews a person grant").isPositive();
+        assertThat(f.warrants().index().grant(ana, now()).orElseThrow().version()).isEqualTo(first.version() + 1);
+        tick();
+        for (Node n : List.of(f, m)) {
+            String hint = n.warrants().publishedHint();
+            assertThat(hint == null ? List.<RoleGrant>of() : WarrantRules.readHint(hint))
+                    .noneMatch(g -> WarrantRules.isPersonSubject(g.subject()));
+        }
+        f.warrants().revoke(ana);
+        assertThat(tickUntil(60, () -> m.warrants().index().personRoles(ana, now()).isEmpty())).as("revoked").isNotNegative();
+    }
+
     /** Partitions exactly the given pairs ({@code a|b}), healing every other. */
     private void cut(List<String> pairs) {
         network.heal();

@@ -320,6 +320,47 @@ class WarrantsModelTest {
                 peer(FOUNDER), raw(FOUNDER), null)).hasMessageContaining("after");
     }
 
+    /**
+     * srad/person-subject.md decisions 1 to 3 (SPEC §7.5a draft, 2026-12-20): {@code person:<sha-256 hex of
+     * issuer|sub>}, a subject that names custom roles only, revokes like any other, is never an officer, never names a
+     * signer, and never rides the roles hint.
+     */
+    @Test
+    void aPersonSubjectIsTheDigestOfIssuerAndSubAndNamesCustomRolesOnly() throws Exception {
+        String issuer = "https://login.example.org";
+        String sub = "248289761001";
+        String person = WarrantRules.personSubject(issuer, sub);
+        String expected = "person:" + java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest((issuer + "|" + sub).getBytes(StandardCharsets.UTF_8)));
+        assertThat(person).isEqualTo(expected);
+        assertThat(WarrantRules.isPersonSubject(person)).isTrue();
+        assertThat(WarrantRules.isSubject(person)).isTrue();
+        assertThat(WarrantRules.personSubject(issuer, sub + "x")).isNotEqualTo(person);
+        assertThatThrownBy(() -> WarrantRules.personSubject("", sub)).hasMessageContaining("issuer");
+        assertThatThrownBy(() -> WarrantRules.personSubject(issuer, "")).hasMessageContaining("sub");
+        for (String malformed : List.of("person:ana", "person:" + expected.substring(8, 70), person.toUpperCase(java.util.Locale.ROOT),
+                "person:" + person.substring(7).toUpperCase(java.util.Locale.ROOT), person + "0", "person:")) {
+            assertThat(WarrantRules.isPersonSubject(malformed)).as(malformed).isFalse();
+            assertThatThrownBy(() -> grant(FOUNDER, malformed, List.of("analyst"))).as(malformed).hasMessageContaining("grant.subject");
+        }
+
+        RoleGrant analyst = grant(FOUNDER, person, List.of("analyst"));
+        RoleGrant read = RoleGrant.read(analyst.encode());
+        assertThat(read).isEqualTo(analyst);
+        assertThat(read.verifies()).isTrue();
+        assertThat(grant(FOUNDER, person, List.of()).revokes()).as("a person grant revokes like any other").isTrue();
+        for (String builtIn : Role.BUILT_IN) {
+            assertThatThrownBy(() -> grant(FOUNDER, person, List.of("analyst", builtIn))).as(builtIn)
+                    .hasMessageContaining("custom roles only");
+        }
+        assertThat(WarrantRules.namesSigner(person, peer(FOUNDER))).isFalse();
+        assertThatThrownBy(() -> book(FOUNDER, List.of(person), Map.of(), Map.of())).as("never an officer")
+                .hasMessageContaining("officers");
+        assertThatThrownBy(() -> WarrantRules.hint(List.of(analyst))).hasMessageContaining("person:");
+        String smuggled = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(CODEC.toBytes(List.of(analyst)));
+        assertThatThrownBy(() -> WarrantRules.readHint(smuggled)).hasMessageContaining("person:");
+    }
+
     // ---- the signer rules
 
     @Test

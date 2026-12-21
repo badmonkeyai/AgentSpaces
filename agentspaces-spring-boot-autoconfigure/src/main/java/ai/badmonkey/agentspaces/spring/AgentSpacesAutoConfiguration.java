@@ -1024,8 +1024,10 @@ public class AgentSpacesAutoConfiguration {
                                    ObjectProvider<BootstrapChainFactory> chains,
                                    ObjectProvider<ai.badmonkey.agentspaces.content.PieceStore> pieceStores,
                                    Pdts pdts,
-                                   ObjectProvider<ai.badmonkey.agentspaces.peering.warrants.GrantSource> grantSources) {
+                                   ObjectProvider<ai.badmonkey.agentspaces.peering.warrants.GrantSource> grantSources,
+                                   ObjectProvider<WarrantsSeed> warrantsSeeds) {
         grantSources(grantSources.orderedStream().toList()); // AZ-J-02: collected like the locators
+        warrantsSeeds(warrantsSeeds.orderedStream().toList()); // MF-5: a founder's book roles before its spaces
         List<ai.badmonkey.agentspaces.content.PieceStore> hosted = pieceStores.orderedStream().toList();
         if (!hosted.isEmpty()) {
             // LB-T-07: PieceStore beans join every group's swarm by kind.
@@ -1198,7 +1200,8 @@ public class AgentSpacesAutoConfiguration {
                 warrants.attach(warrantsSpace);
                 context.space(ai.badmonkey.agentspaces.api.warrants.WarrantRules.SPACE, warrantsSpace, writer);
                 context.warrants(warrants);
-                foundBook(warrants, groupConfig, runtime, identity);
+                // MF-5 (task c2c9df40): the seed's roles and grants are in force before any application space exists
+                foundBook(warrants, groupConfig, runtime, identity, warrantsSeeds);
             }
             // srad/large-networks-bulk-data.md §7.2: the content swarm before the application
             // spaces, so each of them can escalate a large payload to it (LB-E-02).
@@ -1588,6 +1591,19 @@ public class AgentSpacesAutoConfiguration {
         this.grantSources = List.copyOf(sources);
     }
 
+    /** The application's warrants seeds (MF-5, task c2c9df40), collected like the grant sources. */
+    private List<WarrantsSeed> warrantsSeeds = List.of();
+
+    /**
+     * Sets the application's warrants seeds before the groups join (srad/authorization.md §10.33 MF-5, option (b)):
+     * a founder asks them for its founding book's roles and grants before it builds the application spaces.
+     *
+     * @param seeds the seeds, in order; the first that applies to a group and answers is used
+     */
+    public void warrantsSeeds(List<WarrantsSeed> seeds) {
+        this.warrantsSeeds = List.copyOf(seeds);
+    }
+
     /**
      * The id of a group that may be warranted (AZ-M-13): one with a signed founding, held as {@code founding-document}
      * or fetched by id ({@code join}). A group founded from a text has no founder key a replica can check.
@@ -1618,9 +1634,19 @@ public class AgentSpacesAutoConfiguration {
      * it writes version 1 with the configured default posture and each configured space's own posture.
      */
     private static void foundBook(ai.badmonkey.agentspaces.space.warrants.GroupWarrants warrants,
-                                  AgentSpacesProperties.Group config, GroupRuntime runtime, PeerIdentity identity) {
+                                  AgentSpacesProperties.Group config, GroupRuntime runtime, PeerIdentity identity,
+                                  List<WarrantsSeed> seeds) {
         if (!runtime.advertisement().issuer().equals(identity.peerId()) || warrants.book().isPresent()) {
             return;
+        }
+        WarrantsSeed.Founding seeded = null;
+        for (WarrantsSeed seed : seeds) {
+            if (seed.appliesTo(config.getName())) {
+                seeded = seed.founding(config.getName(), runtime.id()).orElse(null);
+                if (seeded != null) {
+                    break;
+                }
+            }
         }
         Map<String, ai.badmonkey.agentspaces.api.warrants.RoleBook.SpaceRule> spaces = new java.util.TreeMap<>();
         for (AgentSpacesProperties.SpaceDef def : config.getSpaces()) {
@@ -1631,9 +1657,22 @@ public class AgentSpacesAutoConfiguration {
         }
         String posture = config.getAuthz().getDefaultPosture() == null ? "guarded"
                 : config.getAuthz().getDefaultPosture().trim();
-        List<String> keys = config.getAuthz().getDelegationKeys().stream().map(String::trim).filter(k -> !k.isEmpty())
+        List<String> keys = new ArrayList<>(config.getAuthz().getDelegationKeys());
+        Map<String, ai.badmonkey.agentspaces.api.warrants.RoleBook.CustomRole> roles = Map.of();
+        if (seeded != null) {
+            spaces.putAll(seeded.spaces());
+            posture = seeded.defaultPosture() == null ? posture : seeded.defaultPosture().trim();
+            keys.addAll(seeded.delegationKeys());
+            roles = seeded.roles();
+        }
+        keys = keys.stream().map(String::trim).filter(k -> !k.isEmpty())
                 .map(k -> k.toLowerCase(java.util.Locale.ROOT)).distinct().toList();
-        warrants.writeBook(posture, List.of(), Map.of(), spaces, keys);
+        warrants.writeBook(posture, List.of(), roles, spaces, keys);
+        if (seeded != null) {
+            for (WarrantsSeed.Grant g : seeded.grants()) {
+                warrants.grant(g.subject(), g.roles(), g.lifetime());
+            }
+        }
     }
 
     /**

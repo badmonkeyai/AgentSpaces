@@ -51,7 +51,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * same time and converge on one root; a Java writer escalates a large entry of an
  * opted-in space to a tree and the Python member reads it through its facade; and
  * 1,000 generated maps and ten files have the same roots in both languages. The
- * interpreter is {@code $PYTHON} or {@code /tmp/aspace-venv4/bin/python}; without one the
+ * interpreter is {@code $PYTHON}, else {@code agentspaces-python/.venv/bin/python}, else {@code /tmp/aspace-venv4/bin/python}; without one the
  * tests are skipped by an assumption, so the surefire count shows it.
  */
 class PythonInteropTest {

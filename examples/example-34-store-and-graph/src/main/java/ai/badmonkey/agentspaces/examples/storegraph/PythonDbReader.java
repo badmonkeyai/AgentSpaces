@@ -35,11 +35,12 @@ import java.util.concurrent.TimeUnit;
  * The Python reader of example 34 (P2-O-03, P2-D-09): drives {@code agentspaces-python/tests/workers/pdt_db_worker.py},
  * which dials a Java peer over tcp, joins the group by its founding, follows the ref space lazily, and answers
  * {@code lookup} and {@code datoms} on the {@code db} ref through the client's {@code DbReader}. The interpreter is
- * {@code $PYTHON} or {@code /tmp/aspace-venv4/bin/python}, as the other cross-language tests use.
+ * {@code $PYTHON}, else {@code agentspaces-python/.venv/bin/python}, else {@code /tmp/aspace-venv4/bin/python}, as the other cross-language tests use.
  */
 public final class PythonDbReader implements AutoCloseable {
 
-    static final String PYTHON = System.getenv().getOrDefault("PYTHON", "/tmp/aspace-venv4/bin/python");
+    /** PYTHON, else the Python port's own virtualenv (agentspaces-python/.venv), else /tmp/aspace-venv4 (2026-12-20). */
+    static final String PYTHON = System.getenv().getOrDefault("PYTHON", venvPython());
     private static final Duration ANSWER_TIMEOUT = Duration.ofSeconds(180);
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -55,6 +56,13 @@ public final class PythonDbReader implements AutoCloseable {
     }
 
     /** The {@code agentspaces-python} directory beside the core, found by walking up from the working directory. */
+    /** The Python port's own virtualenv when it is there, else /tmp/aspace-venv4. */
+    private static String venvPython() {
+        Path dir = pythonDir();
+        Path venv = dir == null ? null : dir.resolve(".venv/bin/python");
+        return venv != null && Files.isExecutable(venv) ? venv.toString() : "/tmp/aspace-venv4/bin/python";
+    }
+
     static Path pythonDir() {
         Path dir = Path.of("").toAbsolutePath();
         while (dir != null) {

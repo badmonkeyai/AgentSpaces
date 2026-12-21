@@ -232,4 +232,28 @@ class WarrantsVectorsTest {
         }
         assertThat(verdicts).contains("counts", "not-counted");
     }
+
+    /**
+     * srad/person-subject.md (2026-12-20): the spec's own golden.json carries {@code warrants_role_grant_person_cbor}, a
+     * founder's grant of the custom role {@code analyst} to {@code person:<sha-256 of https://idp.example.org|ana>}. Read
+     * from the spec's source file, not the vendored copy: the owner reviews the new vector before it is synced.
+     */
+    @Test
+    void thePersonGrantVectorDecodesVerifiesAndReEncodesByteForByte() throws IOException {
+        Path source = Path.of("..", "..", "agentspaces-spec", "golden.json");
+        assumeTrue(Files.isRegularFile(source), "the spec's golden.json is not beside the core");
+        JsonNode golden = new ObjectMapper().readTree(source.toFile());
+        assumeTrue(golden.has("warrants_role_grant_person_cbor"), "the spec's golden.json has no person vector yet");
+        byte[] wire = bytes(golden, "warrants_role_grant_person_cbor");
+        RoleGrant g = RoleGrant.read(wire);
+        assertThat(g.verifies()).isTrue();
+        assertThat(g.encode()).isEqualTo(wire);
+        assertThat(g.subject()).isEqualTo(WarrantRules.personSubject("https://idp.example.org", "ana"));
+        assertThat(WarrantRules.isPersonSubject(g.subject())).isTrue();
+        assertThat(g.roles()).containsExactly("analyst");
+        RoleGrant founders = RoleGrant.read(bytes(golden, "warrants_role_grant_cbor"));
+        assertThat(g.issuer()).as("the founder signed it").isEqualTo(founders.issuer());
+        assertThat(WarrantRules.refusal(g, WarrantRules.Standing.FOUNDER)).isEmpty();
+        assertThat(g.liveAt(Instant.parse("2026-01-02T00:00:00Z"))).isTrue();
+    }
 }

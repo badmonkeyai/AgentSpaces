@@ -276,8 +276,15 @@ public final class SketchSession {
         return true;
     }
 
-    /** Fails the session when its round waited past {@link #ROUND_TIMEOUT_MILLIS}. */
+    /**
+     * Fails the session when its round waited past {@link #ROUND_TIMEOUT_MILLIS}. A session that has sent no round
+     * yet is not timed (task fc438fd0): its owner registers it with the loop before {@link #start}, and a tick in that
+     * window would otherwise measure from the epoch.
+     */
     public synchronized void tick(long now) {
+        if (rounds == 0) {
+            return;
+        }
         if (!outcome.isDone() && now - sentAtMillis > ROUND_TIMEOUT_MILLIS) {
             fail("no answer within " + ROUND_TIMEOUT_MILLIS + " ms");
         }

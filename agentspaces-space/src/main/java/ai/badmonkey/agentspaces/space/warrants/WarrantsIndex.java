@@ -1224,6 +1224,60 @@ public final class WarrantsIndex {
         return out;
     }
 
+    /**
+     * The roles a person holds now (srad/person-subject.md decisions 1 to 4; SPEC §7.5a draft, 2026-12-20): of the
+     * counted grant of its {@code person:} subject, when it is live, each role the counted book defines as a custom role
+     * that carries no permission. A lookup only: no agent, peer or delegation is ever judged under a person subject
+     * ({@link #subjectsOf}), so a person grant admits no write, take or read, gives no standing and never rides the
+     * {@value WarrantRules#ROLES_HINT} hint. An app asks it at each act, so a revocation counts from the next act.
+     *
+     * @param subject   a {@code person:} subject ({@link WarrantRules#personSubject})
+     * @param nowMillis the space clock
+     * @return the role names, sorted; empty with no live grant or no counted book
+     * @throws IllegalArgumentException when the subject is not a {@code person:} subject
+     */
+    public Set<String> personRoles(String subject, long nowMillis) {
+        if (!WarrantRules.isPersonSubject(subject)) {
+            throw new IllegalArgumentException("not a person: subject: " + subject);
+        }
+        View v = view(nowMillis);
+        RoleGrant g = v.newest().get(subject);
+        if (g == null || g.revokes() || v.book() == null || !g.liveAt(java.time.Instant.ofEpochMilli(nowMillis))) {
+            return Set.of();
+        }
+        Set<String> out = new TreeSet<>();
+        for (String role : g.roles()) {
+            if (WarrantRules.personRole(role, v.book())) {
+                out.add(role);
+            }
+        }
+        return java.util.Collections.unmodifiableSet(out);
+    }
+
+    /**
+     * The latest {@code notAfter} of every grant this index holds for a subject, from any signer, counted or not: how
+     * long a revocation of the subject must be kept (task 3fd3cc49; SPEC §7.5a draft), so a replica that joins later
+     * never finds the revoked grant without its revocation.
+     *
+     * @param subject the subject
+     * @return the instant, or empty when the index holds no grant for it
+     */
+    public synchronized Optional<java.time.Instant> heldUntil(String subject) {
+        Map<PeerId, List<RoleGrant>> bySigner = grants.get(subject);
+        if (bySigner == null) {
+            return Optional.empty();
+        }
+        java.time.Instant latest = null;
+        for (List<RoleGrant> list : bySigner.values()) {
+            for (RoleGrant g : list) {
+                if (latest == null || g.notAfter().isAfter(latest)) {
+                    latest = g.notAfter();
+                }
+            }
+        }
+        return Optional.ofNullable(latest);
+    }
+
     private Set<String> granted(AgentId agent, View v, long nowMillis) {
         return granted(agent, v, nowMillis, 0);
     }

@@ -217,4 +217,35 @@ class SketchSessionTest {
         silent.tick(SketchSession.ROUND_TIMEOUT_MILLIS + 1);
         assertThat(silent.outcome()).isCompletedExceptionally();
     }
+
+    /**
+     * Task fc438fd0: Content.reconcileHeld registers the session and wakes the loop before it calls start, so the
+     * loop's tick can reach a session that has sent nothing yet. On a wall clock that tick must not fail it with "no
+     * answer within 10000 ms": the timeout runs from the first send, not from the epoch.
+     */
+    @Test
+    void aTickBeforeTheFirstSendDoesNotTimeTheSessionOut() {
+        long[] now = {1_767_225_600_000L};
+        SketchSession early = new SketchSession(HOLDER, 10, SketchSet.of(List.of(cid("t", 1))), 0, new SecureRandom(),
+                new SketchSession.Fabric() {
+                    @Override
+                    public long nowMillis() {
+                        return now[0];
+                    }
+
+                    @Override
+                    public int send(PeerId to, Messages.TreeWant want) {
+                        return want.sketch().length;
+                    }
+                });
+        early.tick(now[0]);
+        assertThat(early.outcome()).as("a session the loop ticks before its first send").isNotDone();
+        early.start();
+        now[0] += SketchSession.ROUND_TIMEOUT_MILLIS - 1;
+        early.tick(now[0]);
+        assertThat(early.outcome()).isNotDone();
+        now[0] += 2;
+        early.tick(now[0]);
+        assertThat(early.outcome()).as("the round still times out from its send").isCompletedExceptionally();
+    }
 }

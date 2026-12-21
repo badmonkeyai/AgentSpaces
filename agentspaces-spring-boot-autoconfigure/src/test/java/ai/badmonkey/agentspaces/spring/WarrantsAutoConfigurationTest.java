@@ -222,6 +222,55 @@ class WarrantsAutoConfigurationTest {
                 .hasMessageContaining("space 'jobs' sets admission: allowlist in a warranted group");
     }
 
+    /**
+     * MF-5, task c2c9df40, option (b) (srad/authorization.md §10.33): the founder asks its {@link WarrantsSeed} for
+     * the founding book's roles and grants before it builds the application spaces. So from the moment the closed
+     * ledger space exists (the node already listens) a member's entry is judged with the seed's role in force; without
+     * a seed the same entry is judged against book v1 with no roles and refused, as the FIT saw (no-grant, book v1).
+     */
+    @Test
+    void aSeededFounderJudgesAMembersEntryByTheSeedFromItsFirstApplicationSpace() throws Exception {
+        PeerIdentity member = PeerIdentity.generate();
+        String memberSubject = WarrantRules.peerSubject(member.peerId());
+        WarrantsSeed seed = (name, group) -> java.util.Optional.of(WarrantsSeed.Founding.of(
+                java.util.Map.of("keeper", new ai.badmonkey.agentspaces.api.warrants.RoleBook.CustomRole("Writes the ledger",
+                        List.of(ai.badmonkey.agentspaces.api.warrants.Permission.parse("write ledger own")))),
+                List.of(new WarrantsSeed.Grant(memberSubject, List.of("keeper"), null))));
+        for (boolean seeded : List.of(false, true)) {
+            PeerIdentity founder = PeerIdentity.generate();
+            AgentSpacesProperties properties = withDocument(properties(freePort(), List.of(), true), document(founder));
+            AgentSpacesAutoConfiguration config = new AgentSpacesAutoConfiguration();
+            if (seeded) {
+                config.warrantsSeeds(List.of(seed));
+            }
+            PeerNode node = config.buildNode(properties, founder, List.of(), List.of(), List.of(), null);
+            Authorizers authorizers = config.agentSpacesAuthorizers(properties, founder);
+            AgentSpaces spaces = config.agentSpacesWithRegistry(properties, node, founder, authorizers,
+                    config.agentSpacesEmbedder(), java.time.InstantSource.system(),
+                    config.agentSpacesAgentIdentities(properties, founder, java.time.InstantSource.system()),
+                    null, List.of(), BootstrapChainFactory.defaults());
+            AgentSpacesLifecycle lifecycle = config.agentSpacesLifecycle(properties, node, spaces, authorizers);
+            closeables.add(lifecycle::stop);
+            closeables.add(node);
+
+            // the moment the application spaces exist, before anything else of the application runs
+            ReplicatedSpace ledger = (ReplicatedSpace) spaces.group("fleet").space("ledger");
+            long now = System.currentTimeMillis();
+            assertThat(ledger.admissionRule().admits(member.agent("app"),
+                    ai.badmonkey.agentspaces.space.replicated.SpaceAdmission.Scope.WRITE, now))
+                    .as(seeded ? "with the seed the member's ledger entry is admitted" : "without it the entry is refused")
+                    .isEqualTo(seeded);
+            GroupWarrants warrants = spaces.group("fleet").warrants().orElseThrow();
+            assertThat(warrants.book()).hasValueSatisfying(book -> {
+                assertThat(book.version()).as("one founding book").isEqualTo(1);
+                assertThat(book.postureOf("ledger")).as("the configured posture stays").isEqualTo(Posture.CLOSED);
+                assertThat(book.roles().keySet()).isEqualTo(seeded ? java.util.Set.of("keeper") : java.util.Set.of());
+            });
+            assertThat(warrants.roles(member.agent("app")).contains("keeper")).isEqualTo(seeded);
+            lifecycle.start();
+        }
+    }
+
     private static RoleGrant signed(PeerIdentity signer, ai.badmonkey.agentspaces.common.id.GroupId group, String subject,
                                     List<String> roles) {
         Instant now = Instant.now();

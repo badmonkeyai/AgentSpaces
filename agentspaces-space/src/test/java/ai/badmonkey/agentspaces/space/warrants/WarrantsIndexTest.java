@@ -41,6 +41,7 @@ import static ai.badmonkey.agentspaces.space.warrants.WarrantsFixtures.WEEK;
 import static ai.badmonkey.agentspaces.space.warrants.WarrantsFixtures.agent;
 import static ai.badmonkey.agentspaces.space.warrants.WarrantsFixtures.subject;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The index of srad/authorization.md §3.9, §3.10 and D13 to D23: standing rooted at the founder, the officer rules, the
@@ -458,5 +459,65 @@ class WarrantsIndexTest {
         assertThat(WarrantRules.replaceRefusal(Standing.STEWARD, List.of("officer"), Standing.STEWARD, List.of())).as("a role it may not grant")
                 .isPresent();
         assertThat(WarrantRules.replaceRefusal(Standing.OFFICER, List.of("officer"), Standing.OFFICER, List.of())).isEmpty();
+    }
+
+    /**
+     * srad/person-subject.md §5 (core half), decisions 1 to 3: a {@code person:} grant is looked up by
+     * {@link WarrantsIndex#personRoles}: live, expired, ended (D65) and revoked; outranked by D46 like any grant; counted
+     * against the subject cap. It names only the book's custom roles that carry no permission, and it never gives any
+     * agent or peer a right: no write, take or read, no standing, no officer.
+     */
+    @Test
+    void aPersonGrantIsLookedUpOnlyAndNeverGivesAnAgentARight() {
+        WarrantsIndex index = standard();
+        Map<String, RoleBook.CustomRole> roles = new java.util.LinkedHashMap<>(WarrantsFixtures.roles());
+        roles.put("analyst", new RoleBook.CustomRole("Acknowledges alerts in the watch app", List.of()));
+        roles.put("auditor", new RoleBook.CustomRole("Reads the watch app's history", List.of()));
+        index.offer(f.book(f.founder, 2, T0.plusSeconds(1), "guarded", List.of(subject(f.officer)), roles,
+                WarrantsFixtures.spaces()), NOW);
+        String ana = WarrantRules.personSubject("https://login.example.org", "ana");
+        String bo = WarrantRules.personSubject("https://login.example.org", "bo");
+        int subjects = index.subjectCount();
+        assertThat(index.personRoles(ana, NOW)).as("no grant").isEmpty();
+
+        // live: the custom roles without permissions; a role that carries permissions is never a person's
+        index.offer(f.grant(f.founder, ana, List.of("analyst", "auditor", "worker"), 1, T0, WEEK), NOW);
+        assertThat(index.subjectCount()).as("people count against the subject cap").isEqualTo(subjects + 1);
+        assertThat(index.personRoles(ana, NOW)).containsExactly("analyst", "auditor");
+        assertThat(index.personRoles(ana, T0.plus(WEEK).toEpochMilli() - 1)).containsExactly("analyst", "auditor");
+        assertThat(index.personRoles(ana, T0.plus(WEEK).toEpochMilli())).as("expired at notAfter").isEmpty();
+        assertThatThrownBy(() -> index.personRoles(subject(f.member), NOW)).hasMessageContaining("person:");
+
+        // never a right for anyone: no agent, peer or delegation is judged under a person subject
+        for (var who : List.of(f.member, f.worker, f.steward)) {
+            assertThat(index.subjectsOf(agent(who), NOW)).noneMatch(WarrantRules::isPersonSubject);
+            assertThat(index.roles(agent(who), NOW)).doesNotContain("analyst", "auditor", "worker");
+            assertThat(index.peerReads(who.peerId(), "ledger", NOW)).isFalse();
+            assertThat(index.peerWrites(who.peerId(), "ledger", NOW)).isFalse();
+            assertThat(index.judge(agent(who), Permission.WRITE, "ledger", null, true, Map.of(), NOW).permitted()).isFalse();
+            assertThat(index.judge(agent(who), Permission.READ, "ledger", null, false, Map.of(), NOW).permitted()).isFalse();
+            assertThat(index.judge(agent(who), Permission.TAKE, "jobs", null, false, Map.of(), NOW).permitted())
+                    .as("a person's worker grant gives no agent take on jobs").isFalse();
+        }
+        assertThat(index.officers(NOW)).noneMatch(WarrantRules::isPersonSubject);
+        assertThat(index.signers(NOW).keySet()).hasSize(3); // the founder, the officer, the steward: a person never signs
+
+        // D46: a steward cannot revoke the founder's person grant; the founder can
+        index.offer(f.grant(f.steward, ana, List.of(), 2, T0.plusSeconds(2), WEEK), NOW);
+        assertThat(index.personRoles(ana, NOW)).as("outranked").containsExactly("analyst", "auditor");
+        index.offer(f.grant(f.founder, ana, List.of(), 3, T0.plusSeconds(3), WEEK), NOW);
+        assertThat(index.personRoles(ana, NOW)).as("revoked").isEmpty();
+
+        // D65: an ended grant counts for no lookup from its end on
+        RoleGrant live = f.grant(f.officer, bo, List.of("analyst"), 1, T0, WEEK);
+        index.offer(live, NOW);
+        assertThat(index.personRoles(bo, NOW)).containsExactly("analyst");
+        Instant end = Instant.ofEpochMilli(NOW).plusSeconds(1);
+        RoleGrant unsigned = new RoleGrant(1, f.group, bo, List.of("analyst"), 2, 2,
+                new ai.badmonkey.agentspaces.common.hlc.HlcTimestamp(end.toEpochMilli(), 0, f.officer.peerId().value()),
+                end.minus(WarrantRules.MAX_GRANT_LIFETIME), end, f.officer.peerId(), f.officer.rawPublicKey(), null);
+        index.offer(unsigned.withSig(f.officer.sign(unsigned.signingBytes())), NOW);
+        assertThat(index.personRoles(bo, NOW)).as("before its end").containsExactly("analyst");
+        assertThat(index.personRoles(bo, end.toEpochMilli())).as("ended (D65)").isEmpty();
     }
 }

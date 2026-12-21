@@ -42,13 +42,15 @@ import static ai.badmonkey.agentspaces.api.warrants.Permission.require;
  * counts ({@link #NEWEST}); an empty {@code roles} list revokes.
  *
  * <p>The record is a protocol record: a reader decodes it strictly ({@link #read}), so a grant that breaks a bound or
- * a rule below (an {@code officer} grant to a delegation, a lifetime over 30 days) is undecodable and counts as absent.
+ * a rule below (an {@code officer} grant to a delegation, a built-in role for a {@code person:} subject, a lifetime over
+ * 30 days) is undecodable and counts as absent.
  * The signer rules (only the founder or an officer names {@code officer}; a steward never names itself) are
  * {@link WarrantRules#refusal(RoleGrant, WarrantRules.Standing)}; the time rule is {@link #liveAt(Instant)}.
  *
  * @param v         the record's version, 1
  * @param group     the group the grant is made in
- * @param subject   {@code peer:<PeerID>}, {@code agent:<AgentID>} or {@code delegation:<sha-256 hex>}
+ * @param subject   {@code peer:<PeerID>}, {@code agent:<AgentID>}, {@code delegation:<sha-256 hex>}, or
+ *                  {@code person:<sha-256 hex of issuer|sub>}, which names custom roles only and is looked up only
  * @param roles     the roles granted: at most {@value #MAX_ROLES} role names, distinct, in canonical order; empty revokes
  * @param book      the role book version the issuer read; a judge holding an older book fetches the newer one
  * @param version   the grant's version for its subject, at least 1
@@ -82,7 +84,8 @@ public record RoleGrant(int v,
         require(v == 1, "grant.v is 1: " + v);
         Objects.requireNonNull(group, "grant.group");
         Objects.requireNonNull(subject, "grant.subject");
-        require(WarrantRules.isSubject(subject), "grant.subject is peer:<PeerID>, agent:<AgentID> or delegation:<sha-256 hex>: " + subject);
+        require(WarrantRules.isSubject(subject),
+                "grant.subject is peer:<PeerID>, agent:<AgentID>, delegation:<sha-256 hex> or person:<sha-256 hex>: " + subject);
         Objects.requireNonNull(roles, "grant.roles");
         require(roles.size() <= MAX_ROLES, "grant.roles names at most " + MAX_ROLES + " roles: " + roles.size());
         List<String> sorted = new ArrayList<>(roles);
@@ -94,6 +97,11 @@ public record RoleGrant(int v,
         roles = List.copyOf(sorted);
         require(!roles.contains(Role.OFFICER.wire()) || !WarrantRules.isDelegationSubject(subject),
                 "an officer is a peer: or agent: subject, never a delegation");
+        if (WarrantRules.isPersonSubject(subject)) {
+            for (String role : roles) {
+                require(!Role.isBuiltIn(role), "a person: subject names custom roles only, never " + role);
+            }
+        }
         require(book >= 0, "grant.book is at least 0: " + book);
         require(version >= 1, "grant.version is at least 1: " + version);
         Objects.requireNonNull(issuedAt, "grant.issuedAt");

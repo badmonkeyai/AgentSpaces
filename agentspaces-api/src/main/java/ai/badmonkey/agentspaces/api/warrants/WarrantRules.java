@@ -92,6 +92,12 @@ public final class WarrantRules {
     public static final String PEER_PREFIX = "peer:";
     public static final String AGENT_PREFIX = "agent:";
     public static final String DELEGATION_PREFIX = "delegation:";
+    /**
+     * The prefix of a person subject (srad/person-subject.md, SPEC §7.5a draft, 2026-12-20): {@code person:} and the
+     * SHA-256, in lower-case hex, of the UTF-8 text {@code issuer|sub}. Looked up only: a person never acts on the
+     * fabric, so no agent is judged under it.
+     */
+    public static final String PERSON_PREFIX = "person:";
 
     /** UTF-8 text compared bytewise unsigned. */
     public static final Comparator<String> BYTEWISE = (a, b) -> Arrays.compareUnsigned(
@@ -297,6 +303,7 @@ public final class WarrantRules {
                 "the roles hint carries 1 to " + MAX_HINT_GRANTS + " grants: " + grants.size());
         for (RoleGrant grant : grants) {
             Permission.require(grant.sig() != null, "the roles hint carries signed grants only");
+            Permission.require(!isPersonSubject(grant.subject()), "the roles hint never carries a person: grant");
         }
         byte[] bytes = CODEC.toBytes(grants);
         Permission.require(bytes.length <= MAX_HINT_BYTES, "the roles hint holds at most " + MAX_HINT_BYTES + " bytes: " + bytes.length);
@@ -320,6 +327,7 @@ public final class WarrantRules {
                 "the roles hint carries 1 to " + MAX_HINT_GRANTS + " grants: " + grants.size());
         for (RoleGrant grant : grants) {
             Permission.require(grant.sig() != null, "the roles hint carries signed grants only");
+            Permission.require(!isPersonSubject(grant.subject()), "the roles hint never carries a person: grant");
         }
         return grants;
     }
@@ -340,9 +348,34 @@ public final class WarrantRules {
         return DELEGATION_PREFIX + HexFormat.of().formatHex(delegationHash);
     }
 
-    /** Whether the text is a subject of one of the three forms. */
+    /**
+     * The subject that names a person by the pair a trusted door proved (srad/person-subject.md decision 2):
+     * {@code person:} and the SHA-256 hex of the UTF-8 text {@code issuer|sub}, so no name or email reaches the
+     * replicated {@code warrants} space.
+     *
+     * @param issuer the identity provider's issuer, as the door verified it
+     * @param sub    the person's subject at that issuer
+     * @return the subject
+     */
+    public static String personSubject(String issuer, String sub) {
+        Permission.require(issuer != null && !issuer.isEmpty(), "a person subject needs an issuer");
+        Permission.require(sub != null && !sub.isEmpty(), "a person subject needs a sub");
+        return PERSON_PREFIX + HexFormat.of().formatHex(
+                ai.badmonkey.agentspaces.common.crypto.Digests.sha256((issuer + "|" + sub).getBytes(StandardCharsets.UTF_8)));
+    }
+
+    /** Whether the text is a subject of one of the four forms. */
     public static boolean isSubject(String subject) {
-        return isPeerSubject(subject) || isAgentSubject(subject) || isDelegationSubject(subject);
+        return isPeerSubject(subject) || isAgentSubject(subject) || isDelegationSubject(subject) || isPersonSubject(subject);
+    }
+
+    /**
+     * Whether the text is {@code person:<64 lower-case hex>} (SPEC §7.5a draft, 2026-12-20): a subject that is looked
+     * up only, names custom roles only, and never acts, signs or rides the {@value #ROLES_HINT} hint.
+     */
+    public static boolean isPersonSubject(String subject) {
+        return subject != null && subject.startsWith(PERSON_PREFIX)
+                && SHA256_HEX.matcher(subject.substring(PERSON_PREFIX.length())).matches();
     }
 
     /** Whether the text is {@code peer:<PeerID>}. */
@@ -366,6 +399,24 @@ public final class WarrantRules {
     public static boolean isDelegationSubject(String subject) {
         return subject != null && subject.startsWith(DELEGATION_PREFIX)
                 && SHA256_HEX.matcher(subject.substring(DELEGATION_PREFIX.length())).matches();
+    }
+
+    /**
+     * Whether a person grant's role counts under a book (srad/person-subject.md decision 3): the book defines it as a
+     * custom role that carries no permission. A built-in role never does (a person grant naming one is undecodable),
+     * and a role that carries a permission never counts for a person, whatever book named it when the grant was
+     * signed.
+     *
+     * @param role a role name a {@code person:} grant names
+     * @param book the counted book, or null before any
+     * @return whether a lookup counts the role
+     */
+    public static boolean personRole(String role, RoleBook book) {
+        if (book == null || Role.isBuiltIn(role)) {
+            return false;
+        }
+        RoleBook.CustomRole custom = book.roles().get(role);
+        return custom != null && custom.grants().isEmpty();
     }
 
     /** Whether a subject names the peer or one of its agents. */

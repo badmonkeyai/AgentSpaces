@@ -15,6 +15,7 @@
  */
 package ai.badmonkey.agentspaces.it.policy;
 
+import com.tngtech.archunit.ArchConfiguration;
 import com.tngtech.archunit.core.domain.AccessTarget;
 import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaClasses;
@@ -233,6 +234,27 @@ class ThreadPolicyTest {
     }
 
     /**
+     * The rules hold when ArchUnit cannot read the JDK's own classes. ArchUnit 1.4.1's ASM reads class files up to
+     * JDK 25's; on JDK 27 it leaves {@code java.util.List} and {@code CompletableFuture} as stubs with no supertypes,
+     * so a hierarchy check through ArchUnit alone answered false and parallel streams and async steps on the common
+     * pool passed unseen (regression-2026-12-23.md). Resolution switched off gives the same stubs on any JDK.
+     */
+    @Test
+    void theRulesSeeTheJdksHierarchyWhenArchUnitLeavesItsClassesAsStubs() {
+        Set<String> calls = ArchConfiguration.withThreadLocalScope(config -> {
+            config.setResolveMissingDependenciesFromClassPath(false);
+            JavaClass offender = new ClassFileImporter().importClasses(Offender.class).get(Offender.class);
+            assertThat(offender.getCodeUnitAccessesFromSelf()).as("the JDK's classes are stubs in this import")
+                    .anyMatch(a -> a.getTargetOwner().getName().equals("java.util.List")
+                            && !a.getTargetOwner().isFullyImported());
+            return violations("agentspaces-peering", offender).stream().map(v -> v.rule() + " " + v.call())
+                    .collect(Collectors.toCollection(TreeSet::new));
+        });
+        assertThat(calls).contains("thread CompletableFuture.async-on-common-pool", "thread parallel-stream",
+                "thread new ThreadPoolExecutor", "thread new ScheduledThreadPoolExecutor", "thread new Timer");
+    }
+
+    /**
      * The rules themselves, on a class that makes every forbidden call once (never run): each is found, named as the
      * allowlist names it, and placed at its method and line, a lambda's at the method that declares it.
      */
@@ -384,19 +406,19 @@ class ThreadPolicyTest {
         String name = target.getName();
         boolean constructor = name.equals("<init>");
         if (constructor) {
-            if (owner.isAssignableTo(Thread.class)) {
+            if (assignable(owner, Thread.class)) {
                 return "new Thread";
             }
-            if (owner.isAssignableTo(java.util.concurrent.ScheduledThreadPoolExecutor.class)) {
+            if (assignable(owner, java.util.concurrent.ScheduledThreadPoolExecutor.class)) {
                 return "new ScheduledThreadPoolExecutor";
             }
-            if (owner.isAssignableTo(java.util.concurrent.ThreadPoolExecutor.class)) {
+            if (assignable(owner, java.util.concurrent.ThreadPoolExecutor.class)) {
                 return "new ThreadPoolExecutor";
             }
-            if (owner.isAssignableTo(java.util.concurrent.ForkJoinPool.class)) {
+            if (assignable(owner, java.util.concurrent.ForkJoinPool.class)) {
                 return "new ForkJoinPool";
             }
-            if (owner.isAssignableTo(java.util.Timer.class)) {
+            if (assignable(owner, java.util.Timer.class)) {
                 return "new Timer";
             }
             return null;
@@ -410,15 +432,15 @@ class ThreadPolicyTest {
         if (type.equals("java.util.concurrent.CompletableFuture") && FUTURE_TIMERS.contains(name)) {
             return "CompletableFuture." + name;
         }
-        if (owner.isAssignableTo(java.util.concurrent.CompletionStage.class) && name.endsWith("Async")
+        if (assignable(owner, java.util.concurrent.CompletionStage.class) && name.endsWith("Async")
                 && !lastParameterIsExecutor(target)) {
             return "CompletableFuture.async-on-common-pool"; // an async step with no executor runs on the common pool
         }
         if (type.equals("java.util.concurrent.ForkJoinPool") && name.equals("commonPool")) {
             return "ForkJoinPool.commonPool";
         }
-        if ((name.equals("parallelStream") && owner.isAssignableTo(java.util.Collection.class))
-                || (name.equals("parallel") && owner.isAssignableTo(java.util.stream.BaseStream.class))) {
+        if ((name.equals("parallelStream") && assignable(owner, java.util.Collection.class))
+                || (name.equals("parallel") && assignable(owner, java.util.stream.BaseStream.class))) {
             return "parallel-stream"; // the common pool's platform threads
         }
         if (type.equals("java.lang.Runtime") && name.equals("addShutdownHook")) {
@@ -453,6 +475,26 @@ class ThreadPolicyTest {
             return "sleep";
         }
         return "thread";
+    }
+
+    /**
+     * Whether {@code c} is {@code to} or one of its subtypes. ArchUnit answers from the class files it read; for a class
+     * it left as a stub (a JDK class whose class file its ASM cannot read, as on JDK 27), the running JVM answers, so
+     * {@code java.util.List} is still a {@code Collection} and {@code CompletableFuture} a {@code CompletionStage}.
+     */
+    static boolean assignable(JavaClass c, Class<?> to) {
+        if (c.getName().equals(to.getName())) {
+            return true;
+        }
+        if (!c.isFullyImported()) {
+            try {
+                return to.isAssignableFrom(Class.forName(c.getName(), false, ThreadPolicyTest.class.getClassLoader()));
+            } catch (ClassNotFoundException | LinkageError notLoadable) {
+                // fall back to the supertypes ArchUnit knows
+            }
+        }
+        return c.getRawSuperclass().map(s -> assignable(s, to)).orElse(false)
+                || c.getRawInterfaces().stream().anyMatch(i -> assignable(i, to));
     }
 
     private static boolean lastParameterIsExecutor(AccessTarget target) {

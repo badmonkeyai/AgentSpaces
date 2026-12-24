@@ -102,7 +102,7 @@
     <module>agentspaces-agent</module>
     <module>agentspaces-a2a</module>
     <module>agentspaces-connect-core</module>
-    <!-- Schema card forms beyond the SDK's own (srad/a2ui-remix.md §6.3.6 L1): Avro, Iceberg, CSVW, Parquet, Turtle, XSD. -->
+    <!-- Schema card forms beyond the SDK's own (SPEC §6.1a; REGISTRY.md §5): Avro, Iceberg, CSVW, Parquet, Turtle, XSD. -->
     <module>agentspaces-connect-schemas</module>
     <module>agentspaces-content</module>
     <module>agentspaces-pdt</module>

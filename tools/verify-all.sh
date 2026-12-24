@@ -5,8 +5,8 @@
 # published libraries — the four example apps, the Party Bus (with its Embabel
 # profile), the Clojure bindings, agentspaces-springai, and a compile of the perf
 # harnesses, agentspaces-langchain4j, agentspaces-micronaut, the bootstrap,
-# beacon and social projects, celld, superfriends, the portal, the enterprise
-# platform, Jungle Gym, the README quick starts, and the polyglot test (six
+# beacon and social projects, celld, superfriends, the portal,
+# Jungle Gym, the README quick starts, and the polyglot test (six
 # languages in one group) — against the libraries the reactor just installed. Leaving
 # the consumers out of the gate is how they rotted once (QA4 A4-2); keeping
 # them out of the core build is how the core repository stays publishable.
@@ -106,9 +106,6 @@ step "standalone: superfriends (six runtimes, the fleet test)"
 step "standalone: agentspaces-beacon-portal and agentspaces-portal (Clojure)"
 ( cd agentspaces-beacon-portal && clojure -M:test && clojure -T:build install \
   && cd ../agentspaces-portal && clojure -M:test ) || { echo "FAILED: agentspaces portal projects"; status=1; }
-
-step "standalone: enterprise-platform (spiral 1)"
-( cd enterprise-platform && $MVN -q clean install ) || { echo "FAILED: enterprise-platform"; status=1; }
 
 step "agentspaces-junglegym: every program run for real, the page rebuilt and self-tested"
 ( cd agentspaces-junglegym && ./verify.sh ) || { echo "FAILED: agentspaces-junglegym"; status=1; }

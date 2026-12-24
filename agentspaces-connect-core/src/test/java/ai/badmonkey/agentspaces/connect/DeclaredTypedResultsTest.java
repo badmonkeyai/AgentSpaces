@@ -61,7 +61,7 @@ import java.util.Optional;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Review drift D2 of srad/a2ui-remix.md §10.11: a declared connector ({@code @AssetSource}) has a typed path (SPEC
+ * A declared connector ({@code @AssetSource}) has a typed path (SPEC
  * §6.1a). A typed {@code @AssetQuery} lists {@code results=items} and its schema on its card and answers typed items
  * under a schema the binder derives from the element type; a method that returns an {@code ItemsResult} names its own;
  * a text asker gets the same rows as before; an untyped query and the old declaration constructor are unchanged.

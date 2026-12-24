@@ -27,7 +27,7 @@ import java.util.Optional;
 import java.util.regex.Pattern;
 
 /**
- * A data card (SPEC §6.1a, srad/a2ui-remix.md §6.3.5, D23): the view of a data asset's AssetCard (a record set, a table,
+ * A data card (SPEC §6.1a, schema cards and data cards): the view of a data asset's AssetCard (a record set, a table,
  * a saved query, a declared typed asset) that names the schemas its data conforms to. It is a profile of the AssetCard's
  * open {@code access} map, not an advertisement of its own: {@code access.conformsTo} lists zero or more schema
  * references, {@code <iri>@<version>}, each optionally pinned as {@code <iri>@<version>#<digest>}, and

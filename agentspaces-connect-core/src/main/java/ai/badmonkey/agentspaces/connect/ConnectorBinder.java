@@ -32,7 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * turns a declared agent into a bound one. The provider describes one AssetCard per declared asset with the
  * {@code access} keys a hand-written provider sets, checks each request against the declaration, and calls the
  * method or the descriptor's handler. It never publishes, holds a connection or touches the runtime: hand it to a
- * {@link ConnectorRuntime} (or Evolution's host) as any provider.
+ * {@link ConnectorRuntime} (or a platform's host) as any provider.
  *
  * <pre>{@code
  * AssetProvider provider = ConnectorBinder.bind(new LedgerConnector(api));

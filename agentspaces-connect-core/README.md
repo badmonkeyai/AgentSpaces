@@ -20,7 +20,7 @@ SPI and protocol stay Apache 2 so anyone can build a connector.
 | `SchemaCard` | The schema card view of an AssetCard of shape `schema:<iri>@<version>`: IRI, version, digest, canonical form, renderings, `query`/`parameters` (`format`), optional bundle `root`/`size`, identity; the builder, whose id carries its issuer (`schema.<name>@<version>~<issuer>`). |
 | `SchemaCards` | The resolver: finds a schema card local first across trusted publishers, reads it by query (`DataQueryClient`, shared by hash) or from its bundle (an injected fetch: this module cannot call the content swarm, which builds on it), verifies the digest of canonical JSON (RFC 8785), caches by digest, reports conflicts, and checks a typed result's issuer, its schema against the data card's `conformsTo` (`not-declared`), its digest and its items. `SchemaCards.Server` publishes and answers the schema cards of a provider's typing documents (`SchemaCards.Source`) beside its runtime. |
 | `SchemaRenderings` | Renderings derived from JSON Schema: JSON-LD (OWL class, SHACL shape) and Malli (`application/edn;profile=malli`, refusing what it cannot map); an EDN writer for Malli text and EDN export lines; `jsonSchemaOfMalli`, the JSON Schema a Malli schema maps to (release 2). |
-| `spi/SchemaForm`, `SchemaForms` | The schema card form SPI (release 2, srad/a2ui-remix.md §6.3.6): a form renders from JSON Schema, may be canonical (its canonical bytes give a card's digest) and may map back to JSON Schema for checks. `SchemaForms` holds JSON Schema, JSON-LD and Malli and finds the rest through `ServiceLoader` (`agentspaces-connect-schemas`); `SchemaForms.renderers()` serves them all (`SchemaRenderings.standard()` is its deprecated alias). |
+| `spi/SchemaForm`, `SchemaForms` | The schema card form SPI (SPEC §6.1a canonical forms; `REGISTRY.md` §5): a form renders from JSON Schema, may be canonical (its canonical bytes give a card's digest) and may map back to JSON Schema for checks. `SchemaForms` holds JSON Schema, JSON-LD and Malli and finds the rest through `ServiceLoader` (`agentspaces-connect-schemas`); `SchemaForms.renderers()` serves them all (`SchemaRenderings.standard()` is its deprecated alias). |
 | `Edn` | EDN read into plain values and written in canonical EDN (SPEC §6.1a), the bytes of a Malli schema card's digest. |
 | `MaterializingAssetProvider` | Pushes source changes into a space as leased entries. |
 | `DataSpaces` | Wires the block exchange so bulk results travel content-addressed. |
@@ -56,7 +56,7 @@ public class ClaimsSource {
 - `key` names the field whose value keys each item. Empty: the field `key`, else `id`, else the item's position.
 - A declared asset answers in one schema. An asker that names another one of a data card's schemas in `accepts`
   (`schema:<iri>@<version>`) is refused with `unknown-schema`; an asset with several schemas implements
-  `AssetProvider.queryItems(asset, params, schema)` itself (srad/a2ui-remix.md §10.19, L4).
+  `AssetProvider.queryItems(asset, params, schema)` itself (SPEC §6.1a, a schema chosen with `accepts`).
 
 ## Key dependencies
 

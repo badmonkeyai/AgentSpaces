@@ -156,12 +156,12 @@ public final class ConnectorRuntime implements AutoCloseable {
     /** How many times a query is answered again when its asset changed while it was answered (§10.22). */
     private static final int ANSWER_RETRIES = 3;
     /**
-     * srad/a2ui-remix.md §6.8 L12: the longest lease of the answer that stands after {@link #ANSWER_RETRIES}, when its
+     * The longest lease of the answer that stands after {@link #ANSWER_RETRIES}, when its
      * asset changed while each answer was read. A burst of changes then leaves no stale answer beyond it.
      */
     public static final Duration CAPPED_ANSWER_LEASE = Duration.ofSeconds(2);
     /**
-     * srad/a2ui-remix.md §10.22: each asset's change count, bumped by {@link #withdrawResults(String)}. An answer notes
+     * Each asset's change count, against the race of a change landing during a read, bumped by {@link #withdrawResults(String)}. An answer notes
      * it before it reads the source and looks again once its result is registered: a change that landed in between
      * found nothing yet to withdraw, so the answer withdraws its own result and answers again.
      */
@@ -618,7 +618,7 @@ public final class ConnectorRuntime implements AutoCloseable {
             executed.incrementAndGet();
             EntryHandle handle = dataSpace.complete(taken, answer, Lease.of(freshness));
             Issued issued = track(query.asset(), handle, freshness);
-            // srad/a2ui-remix.md §10.22: a change that landed between the read and the registration withdrew nothing
+            // A change that landed between the read and the registration withdrew nothing
             // of this answer, which would then serve every identical query for its whole lease. Withdraw it and
             // answer again, a bounded number of times.
             for (int retry = 1; issued != null && changes(query.asset()).get() != seen; retry++) {
@@ -659,7 +659,7 @@ public final class ConnectorRuntime implements AutoCloseable {
      * only text gets the rows under its own hash.
      */
     private DataResult negotiate(DataQuery query, String hash) {
-        // srad/a2ui-remix.md §6.3.6 L4: accepts may name one of the data card's schemas as schema:<iri>@<version>. The
+        // SPEC §6.1a: accepts may name one of the data card's schemas as schema:<iri>@<version>. The
         // answer is in that schema, or a refusal with unknown-schema; a schema the card does not list in conformsTo is
         // refused before the provider runs. The entry asks for typed items, so it implies items.
         java.util.Optional<SchemaRef> wanted;

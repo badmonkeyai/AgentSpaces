@@ -55,7 +55,7 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
- * The schema card service (SPEC §6.1a, srad/a2ui-remix.md §6.3.5, D23): resolves the schemas a {@link DataCard} names in
+ * The schema card service (SPEC §6.1a, schema cards and data cards): resolves the schemas a {@link DataCard} names in
  * {@code conformsTo} to verified {@link SchemaCard}s, and checks typed results against them. Data and schema are both
  * assets, as in RDF/OWL; the data card links to its schema cards, and nothing links the other way.
  *
@@ -221,7 +221,7 @@ public final class SchemaCards {
     public record Resolved(SchemaCard card, SchemaRef ref, Map<String, Object> schema, Map<String, String> renderings) {
 
         /**
-         * Whether items are checked against this card (srad/a2ui-remix.md §6.3.6 L3): false for a canonical form that
+         * Whether items are checked against this card (SPEC §6.1a): false for a canonical form that
          * describes data (Turtle), whose {@link #schema()} is empty.
          */
         public boolean checks() {
@@ -503,7 +503,7 @@ public final class SchemaCards {
         String form = card.form().isBlank() ? SchemaCard.CANONICAL : card.form();
         Optional<SchemaForm> canonical = SchemaForms.find(form).filter(SchemaForm::canonical);
         if (canonical.isEmpty()) {
-            // srad/a2ui-remix.md §6.3.6 L1: a reader holds the forms its classpath gives it; one it does not hold, it
+            // SPEC §6.1a: a reader holds the forms its classpath gives it; one it does not hold, it
             // cannot verify, so the data stands unchecked as with any card that cannot be read
             report(new Finding("unresolved", iri, version, "the schema card's canonical form " + form
                     + " is not a canonical form this reader holds", List.of(digest), ""));
@@ -582,7 +582,7 @@ public final class SchemaCards {
     }
 
     /**
-     * Reads a card whose canonical form is not JSON Schema (srad/a2ui-remix.md §6.3.6 L2, L3) by query, checks the
+     * Reads a card whose canonical form is not JSON Schema (SPEC §6.1a, canonical forms) by query, checks the
      * document's digest over the form's canonical bytes, and derives the JSON Schema its items are checked through. A form
      * that describes data (Turtle) derives none: the resolved schema is empty, so nothing is checked and nothing reported.
      */
@@ -791,7 +791,7 @@ public final class SchemaCards {
     }
 
     /**
-     * The finding kinds that make a whole typed result untrusted (srad/a2ui-remix.md §6.8, Phase C decision 2): it came from
+     * The finding kinds that make a whole typed result untrusted (SPEC §6.1a, resolving and trust): it came from
      * another issuer than its data card's, it names a schema its data card does not declare, or its digest is not the one a
      * verified schema card publishes.
      */
@@ -820,7 +820,7 @@ public final class SchemaCards {
     }
 
     /**
-     * The default check of a reader of typed results (srad/a2ui-remix.md §6.8, Phase C decision 2; the rule of the app feed):
+     * The default check of a reader of typed results (SPEC §6.1a, resolving and trust; the rule an app feed applies too):
      * {@link #check(DataResult, DataCard, PeerId, boolean)} with the result entry's verified writer as the issuer and an
      * aggregate's items ({@link #aggregate(Map)} of the query's parameters) not checked as records. A result with an
      * {@code issuer}, {@code not-declared} or {@code digest} finding is refused whole: no items, its error saying why and its
@@ -1095,7 +1095,7 @@ public final class SchemaCards {
     /**
      * One schema a provider types its assets with (D23): the document the host serves on its schema card.
      *
-     * <p>Since release 2 (srad/a2ui-remix.md §6.3.6 L2) its canonical form may be any canonical {@link SchemaForms form}:
+     * <p>Since December 2026 (SPEC §6.1a, canonical forms) its canonical form may be any canonical {@link SchemaForms form}:
      * {@code form} names it and {@code text} holds the document in it, and the digest is taken over that form's canonical
      * bytes. {@code document} is then the JSON Schema the form maps to without loss (Malli, Avro, Iceberg, CSVW, Parquet),
      * from which the other renderings are derived and through which items are checked, or empty for a form that describes

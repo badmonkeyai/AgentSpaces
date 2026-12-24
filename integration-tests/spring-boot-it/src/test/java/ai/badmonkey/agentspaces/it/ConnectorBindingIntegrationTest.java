@@ -150,7 +150,7 @@ class ConnectorBindingIntegrationTest {
             assertThat(anas.get().result().rows()).containsExactly(Map.of("id", "a-1", "owner", "ana", "balance", "10.50"));
             assertThat(card.get().access()).as("a text query lists no typed results").doesNotContainKey("results");
 
-            // review drift D2 (srad/a2ui-remix.md §10.11): the starter carries the typed path of a declared source
+            // The starter carries the typed path of a declared source
             Optional<AssetCard> typed = Optional.empty();
             while (typed.isEmpty() && Instant.now().isBefore(until)) {
                 typed = group.discovery().find(AssetCard.class, c -> c.asset().equals("finance.positions")).stream().findFirst();
@@ -168,7 +168,7 @@ class ConnectorBindingIntegrationTest {
             });
             assertThat(positions.get().as(Position.class)).extracting(Position::lots).containsExactly(3);
 
-            // srad/a2ui-remix.md D23 (§10.17, owner-approved for the starters): the data card names the schema, and the
+            // SPEC §6.1a, schema cards and data cards: the data card names the schema, and the
             // ledger's peer publishes its schema card, issuer in the id, and answers it by query with no content swarm
             ai.badmonkey.agentspaces.connect.DataCard dataCard = ai.badmonkey.agentspaces.connect.DataCard.of(typed.get());
             assertThat(dataCard.declared(positions.get().result().schema())).isPresent();

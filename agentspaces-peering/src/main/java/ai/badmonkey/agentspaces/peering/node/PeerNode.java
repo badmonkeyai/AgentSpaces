@@ -7818,8 +7818,8 @@ public final class PeerNode implements AutoCloseable {
     static final Duration REVOKED_NOTICE_GRACE = Duration.ofSeconds(1);
 
     /**
-     * Enforcement when a revocation lands: tell the revoked peer, evict, cut the link, and log. The notice (SP-11 of
-     * srad/card-deployer.md) is the signed revocation itself, on the revocation stream with no hops left, so the revoked
+     * Enforcement when a revocation lands: tell the revoked peer, evict, cut the link, and log. The notice
+     * is the signed revocation itself, on the revocation stream with no hops left, so the revoked
      * peer records why the group cut it off and its host can stop what it runs for the group; before it, a revoked peer
      * was cut off by every member and never learned of it. The link closes {@link #REVOKED_NOTICE_GRACE} later so the
      * notice is written first; meanwhile nothing the peer sends is taken (it is evicted, and its frames are refused at

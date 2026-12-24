@@ -234,7 +234,7 @@ class WarrantsVectorsTest {
     }
 
     /**
-     * srad/person-subject.md (2026-12-20): the spec's own golden.json carries {@code warrants_role_grant_person_cbor}, a
+     * SPEC §7.5a, Person subjects (2026-12-20): the spec's own golden.json carries {@code warrants_role_grant_person_cbor}, a
      * founder's grant of the custom role {@code analyst} to {@code person:<sha-256 of https://idp.example.org|ana>}. Read
      * from the spec's source file, not the vendored copy: the owner reviews the new vector before it is synced.
      */

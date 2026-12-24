@@ -53,7 +53,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Choosing a schema with {@code accepts} (SPEC §6.1a, srad/a2ui-remix.md §6.3.6 L4): an asker names one of a data card's
+ * Choosing a schema with {@code accepts} (SPEC §6.1a): an asker names one of a data card's
  * schemas as {@code schema:<iri>@<version>}, and the provider answers in it or refuses with {@code unknown-schema}; with no
  * such entry it answers in the first schema of its {@code conformsTo}. The entry is part of the query hash, so it needs no
  * wire change. A provider of several schemas overrides {@link AssetProvider#queryItems(String, Map, SchemaRef)}; the default

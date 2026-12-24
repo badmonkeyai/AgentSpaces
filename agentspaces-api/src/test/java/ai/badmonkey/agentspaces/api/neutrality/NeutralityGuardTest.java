@@ -193,7 +193,8 @@ class NeutralityGuardTest {
                 "the QA2 workstreams and the PERF2 round",
                 "the DTLS revision (SRAD dtls-support)",
                 "(HLC round six, 2026-11-08, owner ruling F4)",
-                "the owner's rulings of that day, and the owner answers 3");
+                "the owner's rulings of that day, and the owner answers 3",
+                "(docs/systems-engineering/srad/person-subject.md, owner-accepted)");
 
         assertThat(NeutralityGuard.scanSpecification("SPEC.md", text)).extracting(Finding::line, Finding::name)
                 .containsExactly(
@@ -212,7 +213,8 @@ class NeutralityGuardTest {
                         tuple(7, "HLC round"),
                         tuple(7, "owner ruling"),
                         tuple(8, "owner's rulings"),
-                        tuple(8, "owner answers"));
+                        tuple(8, "owner answers"),
+                        tuple(9, "srad/"));
     }
 
     @Test
@@ -251,6 +253,83 @@ class NeutralityGuardTest {
         assertThat(report.read()).contains("agentspaces/tools/golden/golden.json");
         assertThat(report.findings())
                 .as("platform names in the neutral inputs, or internal references in the specification"
+                        + " (run agentspaces/tools/neutrality-check.sh)")
+                .isEmpty();
+    }
+
+    @Test
+    void publicTextFindsPlantedPlatformDocumentsAndNamesInEveryRepository(@TempDir Path workspace) throws IOException {
+        Path core = workspace.resolve("agentspaces");
+        write(core.resolve(NeutralityGuard.PLATFORM_DOCUMENTS), "# rule B\na2ui-remix\nkismet-life-patterns\ncards\n");
+        write(core.resolve("agentspaces-api/src/main/java/A.java"),
+                "/** Typed results are checked by default (srad/a2ui-remix.md §6.8). */\nclass A {\n}\n");
+        write(core.resolve("agentspaces-api/src/test/java/ATest.java"), "// a runtime of its own, as Evolution's hosts do\n");
+        write(core.resolve("README.md"), "# Core\n\nRun it beside bma-console.\n");
+        write(core.resolve("docs/own.md"), "See srad/replica-caught-up.md and srad/durable-spaces.md §3, SPEC §6.1a.\n");
+        write(core.resolve("agentspaces-api/target/classes/x.txt"), "srad/a2ui-remix.md\n");
+        write(core.resolve("tools/other/platform-documents.txt"), "a2ui-remix\n");
+        write(core.resolve("agentspaces-api/src/test/java/PublicTextTest.java"), "// srad/a2ui-remix.md planted by a guard\n");
+        write(workspace.resolve("agentspaces-a2ui-geo/src/main/java/G.java"),
+                "class G {\n    // labels kept off the windows (kismet-life-patterns §10.13)\n}\n");
+        write(workspace.resolve("agentspaces-spec/SPEC.md"), "# SPEC\n\nThe threads (srad/cards.md §3.9).\n");
+        write(workspace.resolve("agentspaces-spec/sync-golden.sh"), "cp enterprise-platform/golden-examples.json .\n");
+        write(workspace.resolve("agentspaces-rust/src/lib.rs"), "// bma-console\n");
+
+        NeutralityGuard.Report report = NeutralityGuard.publicText(core);
+
+        assertThat(report.findings()).extracting(Finding::file, Finding::line, Finding::name).containsExactly(
+                tuple("agentspaces-a2ui-geo/src/main/java/G.java", 2, "kismet-life-patterns §"),
+                tuple("agentspaces-spec/SPEC.md", 3, "srad/cards"),
+                tuple("agentspaces/README.md", 3, "bma-console"),
+                tuple("agentspaces/agentspaces-api/src/main/java/A.java", 1, "srad/a2ui-remix"),
+                tuple("agentspaces/agentspaces-api/src/test/java/ATest.java", 1, "Evolution"));
+        assertThat(report.read()).contains("agentspaces/docs/own.md")
+                .noneMatch(file -> file.contains("/target/") || file.contains("agentspaces-rust") || file.endsWith(".sh")
+                        || file.contains("platform-documents") || file.contains("PublicText"));
+    }
+
+    @Test
+    void publicTextNeedsTheListOfPlatformDocuments(@TempDir Path workspace) throws IOException {
+        Path core = workspace.resolve("agentspaces");
+        write(core.resolve("README.md"), "# Core\n");
+
+        assertThatThrownBy(() -> NeutralityGuard.publicText(core))
+                .isInstanceOf(NoSuchFileException.class)
+                .hasMessageContaining("platform-documents.txt");
+    }
+
+    @Test
+    void theListFindsPathsNamesAndSectionsButNeverTheCoresOwnDocuments() throws IOException {
+        java.util.regex.Pattern documents = NeutralityGuard.documentsPattern(NeutralityGuard.platformDocuments(Path.of("..")));
+        String text = String.join("\n",
+                "the default check (srad/a2ui-remix.md §6.8, Phase C decision 2)",
+                "labels kept inside the map (kismet-life-patterns §10.13)",
+                "the attribute inventory is in cards.md",
+                "see docs/systems-engineering/srad/person-subject.md",
+                "the review folder reviews/a2ui-remix-adversarial-2026-12-15",
+                "spiral two (bma-spiral2-console.md)",
+                "SPEC §6.1a; srad/replica-caught-up.md; srad/durable-spaces.md §3; srad/agentspaces-pdt.md",
+                "provider cards/issuers, and typed-results-and-schema-cards.md",
+                "a card host that runs many cards in one JVM");
+
+        assertThat(NeutralityGuard.scanPublicText("X.java", text, documents)).extracting(Finding::line, Finding::name)
+                .containsExactly(
+                        tuple(1, "srad/a2ui-remix"),
+                        tuple(2, "kismet-life-patterns §"),
+                        tuple(3, "cards.md"),
+                        tuple(4, "srad/person-subject"),
+                        tuple(5, "a2ui-remix"),
+                        tuple(6, "bma-spiral2-console.md"),
+                        tuple(6, "bma-spiral2-console"));
+    }
+
+    @Test
+    void theOpenRepositoriesPublicTextCitesNoPlatform() throws IOException {
+        NeutralityGuard.Report report = NeutralityGuard.publicText(Path.of(".."));
+
+        assertThat(report.read()).contains("agentspaces/pom.xml");
+        assertThat(report.findings())
+                .as("rule B: platform-only design documents or platform names in the open repositories' public text"
                         + " (run agentspaces/tools/neutrality-check.sh)")
                 .isEmpty();
     }

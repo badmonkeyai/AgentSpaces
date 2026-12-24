@@ -119,7 +119,7 @@ public final class LocalSpace implements Space, AutoCloseable,
     private final java.util.concurrent.atomic.AtomicLong changes = new java.util.concurrent.atomic.AtomicLong();
     /**
      * What a waiting take, read or {@link #awaitChange} waits on, outside {@link #lock}: it parks on a real-time clock,
-     * so a virtual thread never holds its carrier in {@code Object.wait} (srad/card-deployer.md, 2026-12-02).
+     * so a virtual thread never holds its carrier in {@code Object.wait} (a card host running many cards in one JVM, 2026-12-02).
      */
     private final ai.badmonkey.agentspaces.common.time.ChangeSignal waitSignal;
     /** Told after each change; each only wakes (a registration's wake or a flag). */

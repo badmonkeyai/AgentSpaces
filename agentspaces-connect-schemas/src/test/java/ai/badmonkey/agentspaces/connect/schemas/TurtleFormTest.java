@@ -26,7 +26,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * RDF/OWL with SHACL in Turtle (srad/a2ui-remix.md §6.3.6 L2, L3): the canonical bytes are RDFC-1.0 canonical N-Quads
+ * RDF/OWL with SHACL in Turtle (SPEC §6.1a, canonical forms): the canonical bytes are RDFC-1.0 canonical N-Quads
  * (golden {@code claim.ttl.canonical}, written by hand: every directive form, relative IRIs, literals of each kind, sorted
  * lines); blank nodes are relabelled canonically, so a graph's labels and order never reach its digest (golden
  * {@code blank.ttl.canonical}); the rendering has no blank nodes; and the form is descriptive, with no JSON Schema.
@@ -82,7 +82,7 @@ class TurtleFormTest {
         }
     }
 
-    /** S5 (srad/a2ui-remix.md §10.37): nesting 10,000 deep is refused with the reader's bound, never a stack overflow. */
+    /** A hostile document: nesting 10,000 deep is refused with the reader's bound, never a stack overflow. */
     @Test
     void aDocumentNestedTooDeepIsRefusedCleanly() {
         String lists = "<urn:s> <urn:p> " + "(".repeat(10_000) + ")".repeat(10_000) + " .";

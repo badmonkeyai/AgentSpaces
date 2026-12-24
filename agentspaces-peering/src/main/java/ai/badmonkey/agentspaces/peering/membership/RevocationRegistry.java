@@ -209,7 +209,7 @@ public final class RevocationRegistry implements ReconcilableState {
      */
     /**
      * The signed revocation this registry accepted for a peer, as every member verifies it: what a member sends the
-     * revoked peer itself, so it learns why the group cut it off (srad/card-deployer.md SP-11).
+     * revoked peer itself, so it learns why the group cut it off and its host can stop what it runs for the group.
      *
      * @param peer the revoked peer
      * @return the signed revocation, or empty when the peer is not revoked here

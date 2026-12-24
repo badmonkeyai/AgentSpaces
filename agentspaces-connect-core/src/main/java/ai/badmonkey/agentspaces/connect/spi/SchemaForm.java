@@ -19,7 +19,7 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * One form of a schema card (SPEC §6.1a, {@code REGISTRY.md} §5, srad/a2ui-remix.md §6.3.6 L1 to L3): a way of writing a
+ * One form of a schema card (SPEC §6.1a, {@code REGISTRY.md} §5): a way of writing a
  * schema that a card may serve as a rendering, and may name as its canonical form ({@code access.form}).
  *
  * <p>Forms are found with {@link java.util.ServiceLoader}: a jar lists its forms in

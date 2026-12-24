@@ -133,7 +133,7 @@ public interface TimeSource extends InstantSource {
 
     /**
      * Whether a wait on this source passes in real time, so a waiter may park ({@code java.util.concurrent}) instead
-     * of waiting on a monitor through {@link #waitOn} (srad/card-deployer.md, the measurement hang of 2026-12-02: a
+     * of waiting on a monitor through {@link #waitOn} (the measurement hang of 2026-12-02 on a host running many cards in one JVM: a
      * virtual thread in {@code Object.wait} can pin its carrier, and enough pinned waits starve every other virtual
      * thread; a parked one always unmounts). False for a source whose waits a test's advance releases, which tracks
      * its waiters through {@link #waitOn}; a source that delegates its waits to a base answers as its base.

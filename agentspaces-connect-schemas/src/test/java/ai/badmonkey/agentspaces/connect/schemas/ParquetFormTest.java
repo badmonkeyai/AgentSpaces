@@ -27,7 +27,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * The Parquet message type form (srad/a2ui-remix.md §6.3.6 L2, L3): the canonical bytes are the message type as Parquet
+ * The Parquet message type form (SPEC §6.1a, canonical forms): the canonical bytes are the message type as Parquet
  * parses and prints it (golden {@code order.parquet.txt.canonical}: layout gone, the legacy {@code UTF8} printed as
  * {@code STRING}), the JSON Schema of its fields, and the rendering (golden {@code claim.parquet.expected}).
  */
@@ -72,7 +72,7 @@ class ParquetFormTest {
                 .hasMessageContaining("Parquet: #/properties/a b");
     }
 
-    /** S5 (srad/a2ui-remix.md §10.37): groups nested 10,000 deep are refused before Parquet's parser recurses. */
+    /** A hostile document: groups nested 10,000 deep are refused before Parquet's parser recurses. */
     @Test
     void aMessageNestedTooDeepIsRefusedCleanly() {
         String deep = "message m { " + "required group g { ".repeat(10_000) + "required int32 x; " + "} ".repeat(10_000) + "}";

@@ -559,7 +559,7 @@ public final class GroupMembership implements PeerSampler {
 
     /**
      * Probes whose drop a contact refuted: the member's own verified frame arrived after the probe started (the replaced
-     * card host of 2026-12-07, srad/card-deployer.md §10.0j), so the member is alive whatever the probe's answer.
+     * card host of 2026-12-07, a pod replaced under the same identity), so the member is alive whatever the probe's answer.
      */
     public long probesRefuted() {
         return probesRefuted.get();

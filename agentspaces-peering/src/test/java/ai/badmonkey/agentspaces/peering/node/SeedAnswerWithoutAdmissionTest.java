@@ -43,7 +43,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A spoiler seed (the replaced card host of 2026-12-07, srad/card-deployer.md §10.0j): it answers a node's introduction
+ * A spoiler seed (the replaced card host of 2026-12-07, a pod replaced under the same identity): it answers a node's introduction
  * with one verified frame and closes the link without ever admitting the node, as the console did when a probe of the
  * node's predecessor dropped the member a second after the node's link opened.
  *

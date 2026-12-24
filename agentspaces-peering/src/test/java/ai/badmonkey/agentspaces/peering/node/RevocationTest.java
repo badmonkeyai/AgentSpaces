@@ -127,7 +127,7 @@ class RevocationTest {
     }
 
     /**
-     * srad/card-deployer.md SP-11: the revoked peer is told. Every member that accepts the revocation sends the signed
+     * The revoked peer is told. Every member that accepts the revocation sends the signed
      * revocation to the revoked peer before it cuts the link, so the revoked peer records why the group cut it off (and
      * its host can stop what it runs there); before, it was cut off by everyone and never learned of it.
      */

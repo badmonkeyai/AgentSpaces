@@ -36,7 +36,7 @@ import java.util.TreeMap;
 import java.util.regex.Pattern;
 
 /**
- * EDN read and written in its canonical form (SPEC §6.1a, srad/a2ui-remix.md §6.3.6 L2, D24): the bytes a Malli schema
+ * EDN read and written in its canonical form (SPEC §6.1a, canonical EDN): the bytes a Malli schema
  * card's digest is taken over.
  *
  * <p>{@link #read} reads one EDN value (the {@code edn-format} specification) into plain Java values: {@code nil} as
@@ -67,7 +67,7 @@ import java.util.regex.Pattern;
  * </ul>
  * The canonical text of a document is the canonical text of its one value, in UTF-8, with no newline after it.
  *
- * <p><b>Bounds</b> (srad/a2ui-remix.md §10.37, the adversarial review's S5): {@link #read} refuses a document longer than
+ * <p><b>Bounds</b> (so a hostile document never overflows the reader's stack): {@link #read} refuses a document longer than
  * {@link #MAX_BYTES} bytes of UTF-8, or nested deeper than {@link #MAX_DEPTH} levels, where each list, vector, map, set,
  * tagged element and {@code #_} discard is one level; {@link #canonical} refuses a value nested deeper. Both refuse with
  * {@link IllegalArgumentException}, so no document a peer serves can exhaust a reader's stack. The ports read the same bounds.

@@ -111,7 +111,7 @@ class GroupScopedAuthorizerTest {
     }
 
     /**
-     * srad/card-deployer.md CDP-I-03: a signed request judged by its agent and the key it signed with. A revoked key of
+     * A signed request judged by its agent and the key it signed with. A revoked key of
      * the agent refuses before the token is asked, another key of the same name does not; a revoked peer and a
      * non-member refuse as on the peer path; and the wrapped authorizer is asked with the key.
      */

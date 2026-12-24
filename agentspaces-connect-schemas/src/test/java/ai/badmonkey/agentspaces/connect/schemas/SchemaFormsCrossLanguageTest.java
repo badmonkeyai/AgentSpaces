@@ -69,7 +69,7 @@ import java.util.function.Predicate;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The canonical forms across languages (srad/a2ui-remix.md §6.8, release 2 deferred items): Python
+ * The canonical forms across languages (SPEC §6.1a, the same canonical bytes in every client): Python
  * ({@code agentspaces-python/tests/workers/schema_worker.py}) and TypeScript
  * ({@code packages/connect/build/test/workers/schema-worker.js}) hold Malli, Avro (L10), Iceberg and CSVW as canonical
  * forms beside JSON Schema, with Java's bytes:

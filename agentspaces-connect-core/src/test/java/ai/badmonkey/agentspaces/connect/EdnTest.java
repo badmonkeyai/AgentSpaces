@@ -34,7 +34,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Canonical EDN (SPEC §6.1a, srad/a2ui-remix.md §6.3.6 L2, D24): the bytes a Malli schema card's digest is taken over.
+ * Canonical EDN (SPEC §6.1a, canonical EDN): the bytes a Malli schema card's digest is taken over.
  * Golden fixtures under {@code schema-forms/} pin the canonical bytes of a Malli schema and of a value that exercises every
  * rule; round trips show the canonical text is a fixed point; refusals show what EDN or the canonical form does not carry.
  */
@@ -138,7 +138,7 @@ class EdnTest {
         assertThat(Edn.canonical(Edn.read("[:map [:a :int] [:b {:optional true} :int]]"))).isNotEqualTo(a);
     }
     /**
-     * The reader's bounds (srad/a2ui-remix.md §10.37, the adversarial review's S5; SPEC §6.1a): a 10,000-deep vector, a
+     * The reader's bounds (SPEC §6.1a; a hostile document never overflows the stack): a 10,000-deep vector, a
      * chain of discards as deep, and a document past 1 MiB are refused with {@link IllegalArgumentException}, never a
      * {@link StackOverflowError}; 64 levels read, 65 do not. The Python and TypeScript ports hold the same two limits.
      */

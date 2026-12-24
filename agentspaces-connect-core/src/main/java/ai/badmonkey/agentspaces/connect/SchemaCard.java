@@ -30,7 +30,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * A schema card (SPEC §6.1a, srad/a2ui-remix.md §6.3.5, D23): the view of a schema asset's AssetCard, shape
+ * A schema card (SPEC §6.1a, schema cards and data cards): the view of a schema asset's AssetCard, shape
  * {@code schema:<iri>@<version>}, which names the schema by the digest of its canonical document (JSON Schema 2020-12, or
  * since release 2 another canonical form named in {@code access.form}, {@link SchemaForms}) and serves the document by query ({@code access.query}, a {@code DataQuery} with an optional {@code format}), as a bundle
  * on the content swarm ({@code access.root}), or both. It is a profile of the AssetCard's open {@code access} map, not
@@ -217,7 +217,7 @@ public record SchemaCard(AssetCard card, String iri, String version, String dige
     }
 
     /**
-     * A schema card whose canonical form is any canonical {@link SchemaForms form} (srad/a2ui-remix.md §6.3.6 L2): the
+     * A schema card whose canonical form is any canonical {@link SchemaForms form} (SPEC §6.1a, canonical forms): the
      * digest is computed here from the document's canonical bytes in that form, and the version, when none is named, is
      * the digest's first 12 hex digits.
      *

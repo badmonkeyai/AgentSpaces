@@ -53,9 +53,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * srad/a2ui-remix.md §10.22: a change to an asset that lands between the connector's read of the source and the
+ * A change to an asset that lands between the connector's read of the source and the
  * registration of its result withdrew nothing, so the stale result answered every identical query for its whole
- * freshness lease (seen in bma-app-feed's SurveyCrudIntegrationTest as 11 rows for 90 s after "seeded 12"). The
+ * freshness lease (seen in a platform app feed's integration test as 11 rows for 90 s after "seeded 12"). The
  * provider here holds its read on a latch while the test changes the source and withdraws, as a records provider
  * does on every change; the next identical query must see the change. The text path, the typed path and the typed
  * path with a named schema alike.

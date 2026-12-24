@@ -27,7 +27,7 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * CSVW metadata ({@code application/csvm+json}, srad/a2ui-remix.md §6.3.6 L2): a table description of the W3C Metadata
+ * CSVW metadata ({@code application/csvm+json}, SPEC §6.1a canonical forms): a table description of the W3C Metadata
  * Vocabulary for Tabular Data, whose {@code tableSchema} lists the columns.
  *
  * <ul>

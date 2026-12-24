@@ -135,7 +135,7 @@ class TypedResultTrustTest {
         assertThat(fetched).isPresent();
         assertThat(fetched.get().fromCache()).as("the forgery is not a cache hit").isFalse();
         assertThat(fetched.get().items()).extracting(Item::key).containsExactly("1", "3");
-        // srad/a2ui-remix.md §10.35 (T4): the answer names the writer of its entry as the space verified it, the card's issuer
+        // The answer names the writer of its entry as the space verified it, the card's issuer
         assertThat(fetched.get().writer()).isNotNull();
         assertThat(fetched.get().writer().peer()).isEqualTo(conn.identity().peerId());
 

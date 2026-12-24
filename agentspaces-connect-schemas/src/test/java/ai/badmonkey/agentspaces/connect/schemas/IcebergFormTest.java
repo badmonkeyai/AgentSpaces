@@ -27,7 +27,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * The Iceberg schema form (srad/a2ui-remix.md §6.3.6 L2, L3): canonical JSON (golden {@code order.iceberg.json.canonical}),
+ * The Iceberg schema form (SPEC §6.1a, canonical forms): canonical JSON (golden {@code order.iceberg.json.canonical}),
  * the JSON Schema its items are checked through, and the rendering's field ids and round trip.
  */
 class IcebergFormTest {

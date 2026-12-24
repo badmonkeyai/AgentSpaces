@@ -321,7 +321,7 @@ class WarrantsModelTest {
     }
 
     /**
-     * srad/person-subject.md decisions 1 to 3 (SPEC §7.5a draft, 2026-12-20): {@code person:<sha-256 hex of
+     * SPEC §7.5a, Person subjects (draft, 2026-12-20): {@code person:<sha-256 hex of
      * issuer|sub>}, a subject that names custom roles only, revokes like any other, is never an officer, never names a
      * signer, and never rides the roles hint.
      */

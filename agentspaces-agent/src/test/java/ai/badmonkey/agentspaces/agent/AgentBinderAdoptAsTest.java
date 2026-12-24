@@ -46,7 +46,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * srad/card-deployer.md CDP-I-01: a card a runtime builds itself (a prompted agent's, a gateway's) is adopted under the
+ * A card a runtime builds itself (a prompted agent's, a gateway's) is adopted under the
  * agent's own identity, the binder's {@link AgentBinder#agentIdentity(String)}: with subordinate agent keys the card
  * carries a key of its own and the peer's certificate for it, renewed at every refresh; with peer keys, the default,
  * nothing differs from {@link AgentBinder#adopt(AgentCard)}. And the refresh keeps a card's threads.

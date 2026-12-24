@@ -29,7 +29,7 @@ import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 
 /**
- * The schema card forms this peer holds (SPEC §6.1a, {@code REGISTRY.md} §5, srad/a2ui-remix.md §6.3.6 L1, L2): JSON
+ * The schema card forms this peer holds (SPEC §6.1a, {@code REGISTRY.md} §5): JSON
  * Schema 2020-12, JSON-LD and Malli from the connector SDK, then every {@link SchemaForm} its classpath lists through
  * {@link ServiceLoader} ({@code agentspaces-connect-schemas} adds Avro, Iceberg, CSVW, Parquet, Turtle and XSD). A form
  * the SDK holds is never replaced by one from the classpath.

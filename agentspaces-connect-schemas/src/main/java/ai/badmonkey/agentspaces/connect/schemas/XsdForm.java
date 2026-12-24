@@ -22,8 +22,8 @@ import ai.badmonkey.agentspaces.connect.spi.SchemaForm;
 import java.util.Map;
 
 /**
- * XML Schema 1.1 ({@code xsd}, srad/a2ui-remix.md §6.3.6 L2): a rendering only, never a schema card's canonical form in
- * release 2, and never used for checks.
+ * XML Schema 1.1 ({@code xsd}, SPEC §6.1a canonical forms): a rendering only, never a schema card's canonical form,
+ * and never used for checks.
  *
  * <p>The schema's object becomes a named complex type (the {@code title}, or the {@code $id}'s last segment) with a global
  * element of the same name, in the target namespace of the {@code $id} when it has one. Its properties are the elements of

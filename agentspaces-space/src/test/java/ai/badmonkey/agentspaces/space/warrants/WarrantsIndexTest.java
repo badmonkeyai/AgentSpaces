@@ -462,7 +462,7 @@ class WarrantsIndexTest {
     }
 
     /**
-     * srad/person-subject.md §5 (core half), decisions 1 to 3: a {@code person:} grant is looked up by
+     * SPEC §7.5a, Person subjects: a {@code person:} grant is looked up by
      * {@link WarrantsIndex#personRoles}: live, expired, ended (D65) and revoked; outranked by D46 like any grant; counted
      * against the subject cap. It names only the book's custom roles that carry no permission, and it never gives any
      * agent or peer a right: no write, take or read, no standing, no officer.

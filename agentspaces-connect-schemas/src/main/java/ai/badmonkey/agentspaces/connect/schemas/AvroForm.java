@@ -31,7 +31,7 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * Avro ({@code application/vnd.apache.avro+json}, srad/a2ui-remix.md §6.3.6 L2): a record schema in JSON.
+ * Avro ({@code application/vnd.apache.avro+json}, SPEC §6.1a canonical forms): a record schema in JSON.
  *
  * <ul>
  *   <li><b>Rendering.</b> An object becomes a record named by the schema's {@code title} (or its {@code $id}'s last
@@ -45,7 +45,7 @@ import java.util.Optional;
  *       are left out. A decimal without a precision, a non-text enum, a free value ({@code {}}) or a name Avro does not
  *       allow is refused, naming its path.</li>
  *   <li><b>Canonical form.</b> The Avro Parsing Canonical Form (Avro specification, "Parsing Canonical Form for
- *       Schemas") with logical types kept (srad/a2ui-remix.md §6.8 L10), in UTF-8: the digest is its SHA-256. It keeps
+ *       Schemas") with logical types kept (SPEC §6.1a), in UTF-8: the digest is its SHA-256. It keeps
  *       names, types, fields, symbols, items, values and sizes, then {@code logicalType}, and a decimal's
  *       {@code precision} and {@code scale}; it drops docs, defaults, aliases and every other property
  *       ({@link #parsingFormWithLogicalTypes}).</li>
@@ -190,7 +190,7 @@ public final class AvroForm implements SchemaForm {
     }
 
     /**
-     * srad/a2ui-remix.md §6.8 L10, SPEC §6.1a: the Avro Parsing Canonical Form (Avro specification, as
+     * SPEC §6.1a: the Avro Parsing Canonical Form (Avro specification, as
      * {@code SchemaNormalization.toParsingForm} writes it) with each schema's {@code logicalType} kept, and a decimal's
      * {@code precision} and {@code scale} (0 when absent), after the attributes the form keeps. A schema with a logical type
      * is therefore never written in its primitive's simple form. Two schemas that differ only in a logical type have

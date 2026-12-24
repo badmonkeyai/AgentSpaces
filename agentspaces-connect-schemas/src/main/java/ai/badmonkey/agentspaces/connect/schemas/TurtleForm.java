@@ -30,7 +30,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * RDF/OWL with SHACL in Turtle ({@code text/turtle}, srad/a2ui-remix.md §6.3.6 L2, L3): a schema as an ontology and its
+ * RDF/OWL with SHACL in Turtle ({@code text/turtle}, SPEC §6.1a canonical forms): a schema as an ontology and its
  * shapes.
  *
  * <ul>

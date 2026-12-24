@@ -77,6 +77,14 @@ import java.util.stream.Stream;
  * principle P2, an owner who renews a lease, or an adversarial review. They read the specification alone; the core,
  * a2ui, and commerce sources keep their own references.
  *
+ * <p><b>Rule B</b> (owner, 2026-12-22): the open repositories' public text holds no platform-only document paths and
+ * no platform names. Public text is every comment and Javadoc in source, test sources included, every document, README
+ * and CHANGELOG, and every data file that ships. {@link #publicText} reads all of it in the core and in the published
+ * repositories beside it ({@link #SIBLINGS}), and finds a reference to a design document about the platform (the list
+ * {@value #PLATFORM_DOCUMENTS}, defined once) and any platform name. The core still cites its own design documents,
+ * the ones about open features, such as {@code srad/replica-caught-up.md}. A platform name that travels as data in a
+ * generic field takes a neutral example name in open code.
+ *
  * <p>The core gate runs it as {@code NeutralityGuardTest}. The plain command line, from the workspace root, is
  * {@code agentspaces/tools/neutrality-check.sh}, or with the JDK alone
  * {@code java agentspaces/agentspaces-api/src/test/java/ai/badmonkey/agentspaces/api/neutrality/NeutralityGuard.java agentspaces};
@@ -116,7 +124,7 @@ public final class NeutralityGuard {
     /** What a public specification document never names: references into the vendor's own planning and reviews. */
     private static final List<Deny> INTERNAL = List.of(
             new Deny(Pattern.compile("(?<![A-Za-z0-9_])ISSUE-[A-Za-z0-9][A-Za-z0-9-]*"), "an internal ticket name"),
-            new Deny(Pattern.compile("(?<![A-Za-z0-9_/.-])(?:srad|reviews)/"), "a path into the internal planning or review folders"),
+            new Deny(Pattern.compile("(?<![A-Za-z0-9_.-])(?:srad|reviews)/"), "a path into the internal planning or review folders"),
             new Deny(Pattern.compile("(?<![A-Za-z0-9_-])(?:P2|PD|S6|AD|LB|CQ|FR|A4|ASF|JC|JD|JS|G2|PRF|TODO)-(?:[A-Z]-)?[0-9]{1,3}(?![0-9A-Za-z])"),
                     "an internal plan or finding id"),
             new Deny(Pattern.compile("(?<![A-Za-z0-9_])(?:QA|PERF)[0-9](?![0-9A-Za-z])"), "an internal review or performance pass"),
@@ -124,6 +132,27 @@ public final class NeutralityGuard {
             new Deny(Pattern.compile("(?<![A-Za-z0-9_])HLC round(?![A-Za-z0-9_])"), "an internal review-round label"),
             new Deny(Pattern.compile("(?i)(?<![A-Za-z0-9_])owner(?:'s)? (?:rulings?|decisions?|answers?)(?![A-Za-z0-9_])"),
                     "process wording about internal decisions"));
+
+    /**
+     * What public text never names (rule B): the platform names of {@link #DENIED}, the platform's runtime project, and
+     * the platform's product name {@code Evolution} (case-sensitive, as a word).
+     */
+    private static final List<Deny> PUBLIC_NAMES = Stream.concat(DENIED.stream(), Stream.of(
+            new Deny(Pattern.compile("enterprise-runtime"), "the platform's runtime project"),
+            new Deny(Pattern.compile("(?<![A-Za-z])Evolution(?![A-Za-z])"), "the platform's product name"))).toList();
+
+    /** The list of platform-only design documents, relative to the core directory. */
+    static final String PLATFORM_DOCUMENTS = "tools/neutrality/platform-documents.txt";
+
+    /**
+     * The open repositories beside the core whose public text the rule B sweep reads when they are present: every
+     * published Java project and the specification. {@code agentspaces-rust} is never read; its own
+     * {@code public_text} test enforces a stricter rule.
+     */
+    static final List<String> SIBLINGS = List.of("agentspaces-model-wire", "agentspaces-langchain4j", "agentspaces-springai",
+            "agentspaces-micronaut", "agentspaces-groovy", "agentspaces-connect-celld", "agentspaces-bootstrap",
+            "agentspaces-bootstrap-dns", "agentspaces-bootstrap-social", "agentspaces-beacon", "agentspaces-commerce",
+            "agentspaces-a2ui-geo", "agentspaces-a2ui", "agentspaces-spec");
 
     /** The specification documents a sweep requires beside {@code golden.json}. */
     private static final List<String> SPEC_DOCUMENTS = List.of("SPEC.md", "TECH-SPEC.md", "REALM.md", "REGISTRY.md");
@@ -214,6 +243,140 @@ public final class NeutralityGuard {
         return scan(file, text, true);
     }
 
+    /**
+     * Sweeps the public text of the open repositories for rule B: the core directory itself and each of
+     * {@link #SIBLINGS} that sits beside it (only the Markdown documents of {@code agentspaces-spec}, its public text).
+     * Every text file the repository's git lists, tracked or untracked but not ignored, is read (with no git, every
+     * file outside {@code target}, {@code node_modules} and {@code .git}), but a guard's own files: this class, its
+     * test, a list of platform-only documents ({@code platform-documents*}), and a repository's own rule B guard (a
+     * file named for public text). Each line is matched against the platform-only document references and the
+     * platform names of {@link #PUBLIC_NAMES}.
+     *
+     * @param core the core directory, {@code agentspaces/}
+     * @return the files read and the references and names found
+     * @throws IOException when the list of platform-only documents is missing or a file cannot be read
+     */
+    public static Report publicText(Path core) throws IOException {
+        Path root = core.toAbsolutePath().normalize();
+        Path workspace = root.getParent();
+        Pattern documents = documentsPattern(platformDocuments(root));
+        List<Path> files = new ArrayList<>(listed(root));
+        for (String sibling : SIBLINGS) {
+            Path repo = workspace.resolve(sibling);
+            if (Files.isDirectory(repo)) {
+                listed(repo).stream()
+                        .filter(file -> !sibling.equals("agentspaces-spec") || file.getFileName().toString().endsWith(".md"))
+                        .forEach(files::add);
+            }
+        }
+        List<String> read = new ArrayList<>();
+        List<Finding> findings = new ArrayList<>();
+        for (Path file : files) {
+            if (isGuardFile(file.getFileName().toString()) || !Files.isRegularFile(file)) {
+                continue;
+            }
+            byte[] bytes = Files.readAllBytes(file);
+            if (isBinary(bytes)) {
+                continue;
+            }
+            String name = workspace.relativize(file).toString().replace(file.getFileSystem().getSeparator(), "/");
+            read.add(name);
+            findings.addAll(scanPublicText(name, new String(bytes, StandardCharsets.UTF_8), documents));
+        }
+        findings.sort(Comparator.comparing(Finding::file).thenComparingInt(Finding::line).thenComparingInt(Finding::column));
+        return new Report(List.copyOf(read), List.copyOf(findings));
+    }
+
+    /**
+     * Finds every platform-only document reference and every platform name in one file of public text (rule B).
+     *
+     * @param file      the file's name, as the findings report it
+     * @param text      the file's text
+     * @param documents the references to find, from {@link #documentsPattern}
+     * @return the findings, by line and column
+     */
+    public static List<Finding> scanPublicText(String file, String text, Pattern documents) {
+        List<Finding> found = new ArrayList<>();
+        String[] lines = text.split("\n", -1);
+        for (int index = 0; index < lines.length; index++) {
+            Map<String, Finding> named = new LinkedHashMap<>();
+            match(file, index + 1, 0, lines[index], null, named,
+                    List.of(new Deny(documents, "a platform-only design document (rule B)")));
+            match(file, index + 1, 0, lines[index], null, named, PUBLIC_NAMES);
+            named.values().stream().sorted(Comparator.comparingInt(Finding::column)).forEach(found::add);
+        }
+        return found;
+    }
+
+    /**
+     * The names of the platform-only design documents, from {@link #PLATFORM_DOCUMENTS} under the core directory:
+     * one per line, {@code #} lines and blank lines left out.
+     *
+     * @param core the core directory
+     * @return the names, in the list's order
+     * @throws IOException when the list is missing or empty
+     */
+    public static List<String> platformDocuments(Path core) throws IOException {
+        Path list = core.resolve(PLATFORM_DOCUMENTS);
+        if (!Files.isRegularFile(list)) {
+            throw new java.nio.file.NoSuchFileException(list.toString(), null,
+                    "the list of platform-only design documents (rule B) is missing");
+        }
+        List<String> names = Files.readAllLines(list, StandardCharsets.UTF_8).stream().map(String::strip)
+                .filter(line -> !line.isEmpty() && !line.startsWith("#")).toList();
+        if (names.isEmpty()) {
+            throw new IOException(list + " names no platform-only design document");
+        }
+        return names;
+    }
+
+    /**
+     * What a reference to a platform-only design document looks like: {@code srad/} and the name, or the name followed
+     * by {@code .md}, {@code .html} or {@code §} (after at most one space); any {@code bma-*} document counts too, and
+     * {@code a2ui-remix} counts anywhere (it names the program's reviews and notes as well).
+     *
+     * @param names the platform-only design documents
+     * @return the pattern
+     */
+    public static Pattern documentsPattern(List<String> names) {
+        String alternatives = Stream.concat(Stream.of("bma-[A-Za-z0-9-]+"),
+                        names.stream().sorted(Comparator.comparingInt(String::length).reversed()).map(Pattern::quote))
+                .collect(java.util.stream.Collectors.joining("|"));
+        return Pattern.compile("(?<![A-Za-z0-9_-])(?:srad/(?:" + alternatives + ")(?![A-Za-z0-9_-])|(?:" + alternatives
+                + ")(?:\\.md|\\.html|\\s?§)|a2ui-remix)");
+    }
+
+    private static boolean isGuardFile(String name) {
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        return name.startsWith("NeutralityGuard") || lower.startsWith("platform-documents") || lower.startsWith("platform_documents")
+                || lower.contains("public-text") || lower.contains("public_text") || lower.contains("publictext");
+    }
+
+    /** The files of a repository: what git lists (tracked, and untracked but not ignored), or a walk without git. */
+    private static List<Path> listed(Path repo) throws IOException {
+        try {
+            Process git = new ProcessBuilder("git", "ls-files", "-co", "--exclude-standard", "-z")
+                    .directory(repo.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+            byte[] out = git.getInputStream().readAllBytes();
+            if (git.waitFor() == 0) {
+                List<Path> files = new ArrayList<>();
+                for (String entry : new String(out, StandardCharsets.UTF_8).split("\0")) {
+                    if (!entry.isEmpty()) {
+                        files.add(repo.resolve(entry));
+                    }
+                }
+                files.sort(Comparator.naturalOrder());
+                return files;
+            }
+        } catch (IOException e) {
+            // no git on this machine: walk instead
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted listing " + repo, e);
+        }
+        return tree(repo, file -> true);
+    }
+
     private static List<Finding> scan(String file, String text, boolean specification) {
         List<Finding> found = new ArrayList<>();
         String[] lines = text.split("\n", -1);
@@ -242,11 +405,16 @@ public final class NeutralityGuard {
      * @throws IOException when a required file is missing or a file cannot be read
      */
     public static void main(String[] args) throws IOException {
-        Report report = sweep(Path.of(args.length > 0 ? args[0] : "."));
+        Path core = Path.of(args.length > 0 ? args[0] : ".");
+        Report report = sweep(core);
         report.findings().forEach(System.out::println);
         System.out.printf("neutrality check: %d files read, %d platform names or internal references found%n",
                 report.read().size(), report.findings().size());
-        if (!report.findings().isEmpty()) {
+        Report publicText = publicText(core);
+        publicText.findings().forEach(System.out::println);
+        System.out.printf("public text (rule B): %d files read, %d platform-only document references or platform names found%n",
+                publicText.read().size(), publicText.findings().size());
+        if (!report.findings().isEmpty() || !publicText.findings().isEmpty()) {
             System.exit(1);
         }
     }

@@ -43,7 +43,7 @@ import java.util.function.BooleanSupplier;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A spoiler for the replaced process (srad/card-deployer.md §10.0j, "a replaced pod can stay outside its group",
+ * A spoiler for the replaced process ("a replaced pod can stay outside its group",
  * 2026-12-07): a member's process dies while the link it dialed in on stays open at the node it dialed, swallowing
  * every frame both ways as a forwarder that never closes does (Docker Desktop's, on k3d), and a new process under the
  * same identity dials in on a new link.

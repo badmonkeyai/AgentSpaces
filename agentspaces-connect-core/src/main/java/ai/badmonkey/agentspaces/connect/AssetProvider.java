@@ -76,7 +76,7 @@ public interface AssetProvider {
     }
 
     /**
-     * Answers one typed query in the schema the asker named (SPEC §6.1a, srad/a2ui-remix.md §6.3.6 L4): {@code accepts}
+     * Answers one typed query in the schema the asker named (SPEC §6.1a): {@code accepts}
      * named {@code schema:<iri>@<version>}, one of the schemas the asset's data card lists in {@code conformsTo}. The
      * {@link ConnectorRuntime} calls this form when the asker named a schema, and {@link #queryItems(String, Map)} when it
      * named none, which a provider answers in the first schema of its {@code conformsTo}.

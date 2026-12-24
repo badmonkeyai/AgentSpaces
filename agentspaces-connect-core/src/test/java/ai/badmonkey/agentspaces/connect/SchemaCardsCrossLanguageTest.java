@@ -64,7 +64,7 @@ import java.util.function.Predicate;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Schema cards across languages (srad/a2ui-remix.md §6.3.6 L5, §10.21): a Java connector host publishes a typed asset
+ * Schema cards across languages (SPEC §6.1a, in every client): a Java connector host publishes a typed asset
  * that conforms to two schemas and, beside it, their schema cards ({@link SchemaCards.Server} in a second
  * {@link ConnectorRuntime}, as {@code ConnectorHost} runs it), and a Python reader
  * ({@code agentspaces-python/tests/workers/schema_worker.py}) and a TypeScript reader
@@ -74,7 +74,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * a Python host and a TypeScript host serve the same two schemas, and a Java reader verifies their cards, finds their
  * digests equal to the ones Java computes, chooses a schema, is refused an unlisted one, and reads renderings byte-equal
  * to {@link SchemaRenderings}'. And with no network, each port's canonical EDN, its Malli to JSON Schema mapping and
- * its Malli rendering of whole double bounds are Java's bytes (srad/a2ui-remix.md §6.8). Needs the Python client's virtualenv ({@code PYTHON}, else {@code agentspaces-python/.venv}, else {@code /tmp/aspace-venv4})
+ * its Malli rendering of whole double bounds are Java's bytes. Needs the Python client's virtualenv ({@code PYTHON}, else {@code agentspaces-python/.venv}, else {@code /tmp/aspace-venv4})
  * and Node with the built connect package; skipped otherwise unless {@code -Dtsclient.required=true}. No sleeps: the
  * cards are awaited on the discovery cache's change signal and the workers' lines on a condition.
  */
@@ -323,7 +323,7 @@ class SchemaCardsCrossLanguageTest {
                             "e": {"enum": [1.0, 2, "x"]}, "c": {"const": 3.0}, "big": {"type": "number", "maximum": 1e10}}}""";
 
     /**
-     * srad/a2ui-remix.md §6.8 (release 2 deferred items): Python and TypeScript hold Malli as a canonical form, with
+     * Python and TypeScript hold Malli as a canonical form, with
      * Java's canonical EDN and Java's JSON Schema mapping, and render a whole double bound in Malli as Java does
      * ({@code 1.0}). Each worker, in its {@code forms} mode, reads the documents Java writes and prints what it computes.
      */

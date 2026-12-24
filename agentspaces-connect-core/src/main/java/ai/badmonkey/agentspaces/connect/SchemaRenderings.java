@@ -26,8 +26,8 @@ import java.util.TreeMap;
 import java.util.function.Function;
 
 /**
- * Renderings a schema card serves beside its canonical JSON Schema 2020-12 document (SPEC §6.1a, srad/a2ui-remix.md
- * §6.3.5, D23, D24), each derived from the canonical document alone, so a rendering never changes the type and a reader
+ * Renderings a schema card serves beside its canonical JSON Schema 2020-12 document (SPEC §6.1a,
+ * schema cards and canonical forms), each derived from the canonical document alone, so a rendering never changes the type and a reader
  * that needs certainty derives it itself from the verified canonical form:
  * <ul>
  *   <li>{@link #malli}: the Malli schema of Clojure programs ({@code application/edn;profile=malli}), for the JSON Schema
@@ -52,9 +52,9 @@ public final class SchemaRenderings {
 
     /**
      * The renderings a connector host serves, by media type: JSON-LD and Malli, then every other form its classpath holds
-     * ({@link SchemaForms}, srad/a2ui-remix.md §6.3.6 L1), such as those of {@code agentspaces-connect-schemas}.
+     * ({@link SchemaForms}, {@code REGISTRY.md} §5), such as those of {@code agentspaces-connect-schemas}.
      *
-     * @deprecated the same map as {@link SchemaForms#renderers()}, the one name to use (srad/a2ui-remix.md Phase D part 4);
+     * @deprecated the same map as {@link SchemaForms#renderers()}, the one name to use;
      *             this alias goes in the next release
      */
     @Deprecated(since = "0.8.0", forRemoval = true)
@@ -205,7 +205,7 @@ public final class SchemaRenderings {
     // ------------------------------------------------------------------ Malli to JSON Schema (release 2)
 
     /**
-     * The JSON Schema 2020-12 a Malli schema maps to without loss (srad/a2ui-remix.md §6.3.6 L3): the inverse of
+     * The JSON Schema 2020-12 a Malli schema maps to without loss (SPEC §6.1a, canonical forms): the inverse of
      * {@link #malli}, so a schema card whose canonical form is Malli has its items checked through it. It maps
      * {@code [:map ...]} (with {@code {:closed true}} and {@code {:optional true}} keys), {@code :string}, {@code :int},
      * {@code :double}, {@code number?}, {@code :boolean}, {@code :nil}, {@code :any} and the predicates {@code string?},

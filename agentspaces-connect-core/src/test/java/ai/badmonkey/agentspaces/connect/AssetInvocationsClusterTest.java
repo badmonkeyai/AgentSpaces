@@ -353,7 +353,7 @@ class AssetInvocationsClusterTest {
     }
 
     /**
-     * srad/card-deployer.md CDP-I-03: on a replica the gate judges the agent that signed the invocation with the key it
+     * On a replica the gate judges the agent that signed the invocation with the key it
      * signed with, so two agents of one peer (two cards of one card host) hold different privileges. A peer can certify
      * keys for any of its names, so a second key it mints under the granted agent's name earns nothing, and neither does
      * the peer itself.

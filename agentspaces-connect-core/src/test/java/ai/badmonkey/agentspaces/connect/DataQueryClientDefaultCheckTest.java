@@ -49,7 +49,7 @@ import java.util.Optional;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The default check of typed results (srad/a2ui-remix.md §6.8, Phase C decision 2): {@link DataQueryClient#items} applies
+ * The default check of typed results (SPEC §6.1a, resolving and trust): {@link DataQueryClient#items} applies
  * {@link SchemaCards#checked} unless the read or the client opts out. The schema card is served by query by a second
  * connector runtime ({@link SchemaCards.Server}), as a connector host serves it, and resolved through
  * {@link DataQueryClient#schemaCards(DiscoveryService)}, whose reads of the schema card itself are unchecked.

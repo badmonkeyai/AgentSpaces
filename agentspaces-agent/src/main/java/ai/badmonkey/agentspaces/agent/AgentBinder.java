@@ -1483,7 +1483,7 @@ public final class AgentBinder implements AutoCloseable {
     }
 
     /**
-     * Adopts a card built elsewhere under the agent's own identity (srad/card-deployer.md CDP-I-01): as
+     * Adopts a card built elsewhere under the agent's own identity (so several agents of one process, such as the cards of one card host, each sign with their own key): as
      * {@link #adopt(AgentCard)}, and when the identity has a key of its own the card carries that key and the
      * certificate covering its issue time, renewed at every refresh as a bound agent's card is. A peer-signed identity
      * publishes the card as {@link #adopt(AgentCard)} does.
@@ -1517,7 +1517,7 @@ public final class AgentBinder implements AutoCloseable {
 
     /**
      * Forgets the identity {@link #agentIdentity(String)} made for an agent, when the agent leaves for good (undeployed
-     * or retired, srad/card-deployer.md CDP-I-08): a later agent of that name signs with a fresh key, never the old one.
+     * or retired): a later agent of that name signs with a fresh key, never the old one.
      *
      * @param agent the agent
      * @return the identity forgotten, so its key can be revoked (CDP-I-08); empty when none was made
@@ -1754,7 +1754,7 @@ public final class AgentBinder implements AutoCloseable {
         @Override
         public void close() {
             running = false;
-            // Leave the binder's list (srad/card-deployer.md CDP-F-21): refreshCards() re-publishes every listed card,
+            // Leave the binder's list: refreshCards() re-publishes every listed card,
             // so a closed binding kept its card advertised for the binder's life; now it lapses at its TTL as an
             // unbound one does.
             bound.remove(this);

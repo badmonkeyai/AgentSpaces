@@ -7,13 +7,13 @@ through a schema card's `format` parameter, and a reader verifies cards whose ca
 of them. The module holds the libraries the forms need, so the SDK stays free of them.
 
 **Architecture position.** Gateways and served interfaces. SPEC §6.1a (schema cards, canonical
-forms), `REGISTRY.md` §5 (the forms); srad/a2ui-remix.md §6.3.6 (L1 to L3) and §10.19.
+forms), `REGISTRY.md` §5 (the forms); SPEC §6.1a, canonical forms.
 
 ## Key files
 
 | File | What it is |
 | --- | --- |
-| `AvroForm` | `application/vnd.apache.avro+json`. Rendering: a record schema (nested records `<Parent>_<field>`, optional fields as `["null", T]` with default `null`, date and time formats as logical types, a decimal with `x-precision` as a `bytes` decimal). Canonical bytes: the Avro Parsing Canonical Form with each `logicalType`, and a decimal's `precision` and `scale` (0 when absent), kept (srad/a2ui-remix.md §6.8 L10, SPEC §6.1a), so a logical type reaches the digest. Checks: the JSON Schema of the document, logical types read from it. |
+| `AvroForm` | `application/vnd.apache.avro+json`. Rendering: a record schema (nested records `<Parent>_<field>`, optional fields as `["null", T]` with default `null`, date and time formats as logical types, a decimal with `x-precision` as a `bytes` decimal). Canonical bytes: the Avro Parsing Canonical Form with each `logicalType`, and a decimal's `precision` and `scale` (0 when absent), kept (SPEC §6.1a), so a logical type reaches the digest. Checks: the JSON Schema of the document, logical types read from it. |
 | `IcebergForm` | `application/vnd.apache.iceberg.schema+json`, plain JSON with no Iceberg library. Rendering: a `struct` with field ids numbered depth first. Canonical bytes: canonical JSON (RFC 8785). Checks: the JSON Schema of the struct. |
 | `CsvwForm` | `application/csvm+json`. Rendering: a table description with one column per property, facets in the datatype, a text enum as the pattern `^(?:a\|b)$`; nested objects and arrays are refused. Canonical bytes: canonical JSON. Checks: the JSON Schema of the columns. |
 | `ParquetForm` | `application/vnd.apache.parquet.schema`. Rendering: a message type (`parquet-column`'s `MessageTypeParser`). Canonical bytes: the message type parsed and printed again by Parquet. Checks: the JSON Schema of the message (`LIST` groups and repeated fields as arrays). |

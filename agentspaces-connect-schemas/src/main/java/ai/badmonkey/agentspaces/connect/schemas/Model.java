@@ -25,7 +25,7 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
- * The subset of JSON Schema 2020-12 the forms of this module render (srad/a2ui-remix.md §6.3.6 L2), read into one tree so
+ * The subset of JSON Schema 2020-12 the forms of this module render (SPEC §6.1a, canonical forms), read into one tree so
  * every form maps the same reading. It is the subset the SDK's Malli rendering maps, plus {@code contentEncoding} (binary
  * data) and the extension keywords {@code x-precision} and {@code x-scale} (a decimal's precision and scale, which Avro,
  * Iceberg and Parquet need and JSON Schema does not say). Annotations and other {@code x-} keywords are ignored; every

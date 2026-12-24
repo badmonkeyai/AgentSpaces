@@ -28,7 +28,7 @@
   <artifactId>agentspaces-connect-schemas</artifactId>
   <name>AgentSpaces :: Connector schema forms</name>
   <description>
-    The schema card forms beyond the connector SDK's own (srad/a2ui-remix.md §6.3.6, L1): Avro, Iceberg,
+    The schema card forms beyond the connector SDK's own (SPEC §6.1a, REGISTRY.md §5): Avro, Iceberg,
     CSVW, Parquet, RDF/OWL with SHACL in Turtle, and XSD, each a SchemaForm the SDK finds through
     ServiceLoader. A connector host with this module on its classpath serves every one of them through
     the schema card query parameter format, and a reader verifies the cards whose canonical form is one

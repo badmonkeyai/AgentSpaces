@@ -818,7 +818,7 @@ class WarrantedSpaceTest {
     }
 
     /**
-     * srad/person-subject.md (core half): the signer writes a {@code person:} grant of a custom role that carries no
+     * SPEC §7.5a, Person subjects: the signer writes a {@code person:} grant of a custom role that carries no
      * permission, refuses one naming a role that does, renews it like any grant it signed, and never carries it in its
      * roles hint; a member's replica looks it up by {@link WarrantsIndex#personRoles}.
      */

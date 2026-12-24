@@ -28,7 +28,7 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <p>On a source whose waits pass in real time ({@link TimeSource#realTimeWaits()}) a waiter parks on a
  * {@link Condition}, which always unmounts a virtual thread; an {@code Object.wait} could pin its carrier, and enough
- * pinned waiters starved every other virtual thread of a card host (srad/card-deployer.md, 2026-12-02). On a virtual
+ * pinned waiters starved every other virtual thread of a card host running many cards in one JVM (2026-12-02). On a virtual
  * source a waiter waits on this object's monitor through {@link TimeSource#waitOn}, which the test's advance releases.
  *
  * <p>{@link #run()} takes only this object's own lock, briefly, and calls nothing else, so it may be called while

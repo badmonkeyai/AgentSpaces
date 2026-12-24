@@ -51,7 +51,7 @@ public final class DataQueryEntries {
 
     /**
      * The prefix of an {@code accepts} entry that names the schema an asker wants its items in (SPEC §6.1a,
-     * srad/a2ui-remix.md §6.3.6 L4): {@code schema:<iri>@<version>}, one of the schemas the data card lists in
+     * SPEC §6.1a): {@code schema:<iri>@<version>}, one of the schemas the data card lists in
      * {@code conformsTo}. With none, a provider answers in the first schema of its {@code conformsTo}.
      */
     public static final String SCHEMA_ACCEPT = "schema:";

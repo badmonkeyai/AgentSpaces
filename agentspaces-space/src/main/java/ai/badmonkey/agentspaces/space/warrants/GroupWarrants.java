@@ -196,7 +196,7 @@ public final class GroupWarrants implements AutoCloseable {
         List<RoleGrant> grants = new ArrayList<>();
         for (GrantSource source : sources) {
             for (RoleGrant g : source.grants(group)) {
-                // a person: grant never rides the roles hint (srad/person-subject.md decision 3)
+                // a person: grant never rides the roles hint (SPEC §7.5a, Person subjects)
                 if (g.group().equals(group) && g.verifies() && !grants.contains(g) && !WarrantRules.isPersonSubject(g.subject())) {
                     grants.add(g);
                 }
@@ -455,7 +455,7 @@ public final class GroupWarrants implements AutoCloseable {
     }
 
     /**
-     * A {@code person:} grant names custom roles only (srad/person-subject.md decision 3): the signer refuses a role
+     * A {@code person:} grant names custom roles only (SPEC §7.5a, Person subjects): the signer refuses a role
      * the counted book gives permissions, since a person never acts on the fabric. A built-in role is refused by the
      * record itself.
      */

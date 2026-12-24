@@ -109,7 +109,7 @@ class PythonConnectorClientTest {
                 access.put("invoke", AssetInvocations.CAPABILITY);
                 access.put(AssetInvocations.INVOKE_OPS, "reserve");
                 // the data card (D23): typed items conforming to the order schema, which a reader's default check holds
-                // the result to (srad/a2ui-remix.md §6.8, Phase C decision 2)
+                // the result to (SPEC §6.1a, checked by default)
                 DataCard.declare(access, new DataQueryEntries.SchemaRef(TypedOrders.IRI, TypedOrders.VERSION, ""));
                 return new AssetCard(card.id(), card.issuer(), card.group(), card.issued(), card.ttl(), card.asset(),
                         card.uri(), card.description(), card.shape(), card.freshness(), card.costHints(),
@@ -220,7 +220,7 @@ class PythonConnectorClientTest {
                 Clock.systemUTC(), Duration.ofMinutes(1));
         connector.start();
         // the schema card of the orders schema, served by query as a connector host serves it (D23), so the Python agent's
-        // default check (srad/a2ui-remix.md §6.8, Phase C decision 2) resolves it and checks the typed result against it
+        // default check (SPEC §6.1a) resolves it and checks the typed result against it
         schemas = new ConnectorRuntime(data, discovery, identity, "java-connector-schemas", new SchemaCards.Server(
                 () -> List.of(new SchemaCards.Schema("Order", TypedOrders.REF, TypedOrders.SCHEMA, List.of("id"), "An order")),
                 Duration.ofHours(1), SchemaRenderings.standard()), groupId, Clock.systemUTC(), Duration.ofMinutes(1));

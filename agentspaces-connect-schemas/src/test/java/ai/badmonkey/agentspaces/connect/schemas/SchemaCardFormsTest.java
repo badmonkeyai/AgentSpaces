@@ -40,7 +40,7 @@ import java.util.Optional;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Schema cards of every form on the classpath (srad/a2ui-remix.md §6.3.6 L1 to L3): the SDK finds this module's forms
+ * Schema cards of every form on the classpath (SPEC §6.1a, canonical forms; {@code REGISTRY.md} §5): the SDK finds this module's forms
  * through ServiceLoader; a server of a JSON Schema serves each of them through {@code format}; a card whose canonical form
  * is Avro, Iceberg, CSVW or Parquet is verified over that form's canonical bytes and checks items through the JSON Schema it
  * maps to; a Turtle card verifies and checks nothing.

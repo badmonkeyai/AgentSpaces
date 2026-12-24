@@ -32,7 +32,7 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * A Parquet message type ({@code application/vnd.apache.parquet.schema}, srad/a2ui-remix.md §6.3.6 L2): the schema text
+ * A Parquet message type ({@code application/vnd.apache.parquet.schema}, SPEC §6.1a canonical forms): the schema text
  * Parquet prints for a file's footer schema ({@code message Name { required binary id (STRING); ... }}).
  *
  * <ul>
@@ -161,7 +161,7 @@ public final class ParquetForm implements SchemaForm {
     }
 
     private static MessageType parse(String document) {
-        // S5 (srad/a2ui-remix.md §10.37): Parquet's parser recurses once per group, so a document nested past the reader's
+        // A hostile document: Parquet's parser recurses once per group, so a document nested past the reader's
         // bound is refused before it runs
         int depth = 0;
         for (int i = 0; i < document.length(); i++) {

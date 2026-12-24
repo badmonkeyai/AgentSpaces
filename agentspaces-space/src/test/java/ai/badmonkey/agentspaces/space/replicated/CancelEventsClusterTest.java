@@ -50,7 +50,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Core cancel events (2026-11-09; enterprise-platform CQRS-BUILD.md, the console issuer's gate, G7): a cancel in a
+ * Core cancel events (2026-11-09, asked for by a platform console's gate): a cancel in a
  * replicated space withdraws the entry on every member and raises {@code EXPIRED}, the kind {@code LocalSpace} raises
  * for a cancel, once on each member that held the entry, the cancelling one included. A redelivered cancel raises
  * nothing more, and a cancel that races a take, a completion, or a lease lapse still leaves one {@code EXPIRED} at

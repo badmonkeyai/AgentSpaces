@@ -58,10 +58,10 @@ public final class DataQueryClient {
      * @param fromCache    whether a live space result answered with no new query
      * @param confirmation whether the result stands (PT-Q-03)
      * @param writer       who wrote the result entry, as the space verified it (its signer), so a reader checks the issuer
-     *                     of a typed result against its data card with the entry's own writer (srad/a2ui-remix.md D23,
-     *                     RMX-Q-SEC-09); null when the answer was made without a space entry
-     * @param findings     what the default check of a typed result found ({@link SchemaCards#checked}, srad/a2ui-remix.md
-     *                     §6.8, Phase C decision 2): empty when it held, when the result is text rows, or when the read
+     *                     of a typed result against its data card with the entry's own writer, as SPEC §6.1a
+     *                     asks; null when the answer was made without a space entry
+     * @param findings     what the default check of a typed result found ({@link SchemaCards#checked}, SPEC
+     *                     §6.1a): empty when it held, when the result is text rows, or when the read
      *                     opted out of the check
      */
     public record Fetched(DataResult result, boolean fromCache, java.util.concurrent.CompletionStage<Confirmation> confirmation,
@@ -145,11 +145,11 @@ public final class DataQueryClient {
     public static final Duration DEFAULT_SCHEMA_WAIT = Duration.ofSeconds(5);
     /** The resolver of the default check; null until set or first needed. */
     private volatile SchemaCards schemaCards;
-    /** Whether typed results are checked by default (srad/a2ui-remix.md §6.8, Phase C decision 2). */
+    /** Whether typed results are checked by default (SPEC §6.1a: a default reader checks, with an opt-out). */
     private volatile boolean checkSchemas = true;
 
     /**
-     * Sets the schema card resolver the default check of typed results uses (srad/a2ui-remix.md §6.8, Phase C decision 2).
+     * Sets the schema card resolver the default check of typed results uses (SPEC §6.1a).
      * A client given none resolves no schema card: it still checks a result's issuer and declaration, and every digest is
      * {@code unresolved}, so the result stands unchecked against its schema. Give it one, or {@link #schemaCards(DiscoveryService)},
      * to check digests and items too.
@@ -201,8 +201,8 @@ public final class DataQueryClient {
     }
 
     /**
-     * Turns the default check of typed results off or on for every read of this client (the opt-out of srad/a2ui-remix.md
-     * §6.8, Phase C decision 2); a single read opts out with the {@code check} argument of {@code items}.
+     * Turns the default check of typed results off or on for every read of this client (the opt-out
+     * SPEC §6.1a asks a client library to offer); a single read opts out with the {@code check} argument of {@code items}.
      *
      * @param check false to return typed results as they came
      * @return this client
@@ -318,7 +318,7 @@ public final class DataQueryClient {
      * {@link #items(String, Map, Duration)}, checked or not. With no card there is no issuer or declaration check: the
      * digest and the items are checked ({@link SchemaCards#checked}).
      *
-     * @param check false to return the result as it came (the opt-out of srad/a2ui-remix.md §6.8, Phase C decision 2)
+     * @param check false to return the result as it came (the opt-out of the default check, SPEC §6.1a)
      */
     public Optional<Fetched> items(String asset, Map<String, String> parameters, Duration timeout, boolean check) {
         Optional<Fetched> f = fetch(asset, parameters, List.of(DataQueryEntries.ITEMS), null, timeout);
@@ -332,7 +332,7 @@ public final class DataQueryClient {
      * from the card's issuer, on top of this client's own trust rule. Read the answer with
      * {@link Fetched#items()} or {@link Fetched#as(Class)}, which read both forms.
      *
-     * <p>A typed answer is checked by default (srad/a2ui-remix.md §6.8, Phase C decision 2; {@link SchemaCards#checked}):
+     * <p>A typed answer is checked by default (SPEC §6.1a; {@link SchemaCards#checked}):
      * the result entry's verified writer against the card's issuer, the result's schema against the card's
      * {@code conformsTo}, its digest against a verified schema card ({@link #schemaCards(SchemaCards)}), and each item
      * against the schema, an aggregate's excepted. A result that fails is refused (no items, error code
@@ -351,7 +351,7 @@ public final class DataQueryClient {
     /**
      * {@link #items(AssetCard, Map, Duration)}, checked or not.
      *
-     * @param check false to return the result as it came (the opt-out of srad/a2ui-remix.md §6.8, Phase C decision 2)
+     * @param check false to return the result as it came (the opt-out of the default check, SPEC §6.1a)
      */
     public Optional<Fetched> items(AssetCard card, Map<String, String> parameters, Duration timeout, boolean check) {
         Objects.requireNonNull(card, "card");
@@ -361,7 +361,7 @@ public final class DataQueryClient {
     }
 
     /**
-     * Fetches one asset query in one of the schemas its data card lists (SPEC §6.1a, srad/a2ui-remix.md §6.3.6 L4): the
+     * Fetches one asset query in one of the schemas its data card lists (SPEC §6.1a): the
      * query names {@code items} and {@code schema:<iri>@<version>} in {@code accepts}, so the provider answers in that
      * schema or refuses with {@code unknown-schema}; and the answer is accepted from the card's issuer only. A card whose
      * {@code results} key does not list {@code items} answers no typed results, so it is asked as
@@ -383,7 +383,7 @@ public final class DataQueryClient {
     /**
      * {@link #items(AssetCard, Map, DataQueryEntries.SchemaRef, Duration)}, checked or not.
      *
-     * @param check false to return the result as it came (the opt-out of srad/a2ui-remix.md §6.8, Phase C decision 2)
+     * @param check false to return the result as it came (the opt-out of the default check, SPEC §6.1a)
      */
     public Optional<Fetched> items(AssetCard card, Map<String, String> parameters, DataQueryEntries.SchemaRef schema,
                                    Duration timeout, boolean check) {
@@ -396,7 +396,7 @@ public final class DataQueryClient {
         return check ? f.map(got -> checked(got, card, parameters)) : f;
     }
 
-    /** A fetch as the default check leaves it: the result to use and the findings (srad/a2ui-remix.md §6.8, decision 2). */
+    /** A fetch as the default check leaves it: the result to use and the findings (SPEC §6.1a). */
     private Fetched checked(Fetched got, AssetCard card, Map<String, String> parameters) {
         if (!got.result().typed()) {
             return got;

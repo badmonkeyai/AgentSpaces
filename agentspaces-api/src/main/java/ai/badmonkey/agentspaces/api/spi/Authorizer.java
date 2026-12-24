@@ -150,7 +150,7 @@ public interface Authorizer {
 
     /**
      * Whether an agent, authenticated by the key it signed with, may perform an
-     * operation in a scope (srad/card-deployer.md CDP-I-03): the question an
+     * operation in a scope: the question an
      * enforcement point asks when it holds the signed request itself, as a
      * connector does for an invocation. {@code attestingKey} is the agent's own
      * key the replica verified the request against and the agent's peer

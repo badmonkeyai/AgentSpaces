@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 /**
- * Schema card forms beyond the connector SDK's own (SPEC §6.1a, {@code REGISTRY.md} §5, srad/a2ui-remix.md §6.3.6):
+ * Schema card forms beyond the connector SDK's own (SPEC §6.1a, {@code REGISTRY.md} §5):
  * {@link ai.badmonkey.agentspaces.connect.schemas.AvroForm}, {@link ai.badmonkey.agentspaces.connect.schemas.IcebergForm},
  * {@link ai.badmonkey.agentspaces.connect.schemas.CsvwForm}, {@link ai.badmonkey.agentspaces.connect.schemas.ParquetForm},
  * {@link ai.badmonkey.agentspaces.connect.schemas.TurtleForm} and {@link ai.badmonkey.agentspaces.connect.schemas.XsdForm},

@@ -289,11 +289,11 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
      * What a waiting take or read waits on, outside {@link #lock}: {@link #signal()} runs it after it bumps
      * {@link #signals}. On a real-time source its waiters park, so a virtual thread never holds its carrier in
      * {@code Object.wait}: forty connector loops waiting on one shared replica pinned every carrier of a card host and
-     * starved its other virtual threads (srad/card-deployer.md, the measurement hang of 2026-12-02).
+     * starved its other virtual threads (the measurement hang of 2026-12-02).
      */
     private final ai.badmonkey.agentspaces.common.time.ChangeSignal changes;
     /**
-     * The change signal of each entry type a take or read waits for (srad/card-deployer.md, 2026-12-02: forty connector
+     * The change signal of each entry type a take or read waits for (2026-12-02: forty connector
      * loops on one shared replica all woke, and re-scanned under the lock, on every change of any type). A change to
      * an entry of a known type wakes that type's waiters; a change whose types are not known (a sweep, an arrival, a
      * claim before its entry) wakes every waiter, so no change a waiter could act on is missed.
@@ -1584,8 +1584,8 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
     /**
      * The replica a space is or stands for: the space itself when it is a replica, the replica behind it when it is a
      * per-agent view ({@link #as}), else empty. A capability that judges a taken entry by its record (the claim, the
-     * attesting key) reads the replica, while the agent writes through its own view (srad/card-deployer.md phase 7:
-     * several agents of one peer share one replica of a space, each writing under its own key).
+     * attesting key) reads the replica, while the agent writes through its own view
+     * (several agents of one peer share one replica of a space, each writing under its own key).
      *
      * @param space a space
      * @return its replica, if it has one
@@ -3233,8 +3233,8 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
      * The agent key that signed an entry, when its writer signed with a key of
      * its own that its peer certified (an {@code AGENT_ATTESTED} entry): the key
      * this replica verified the entry's signature against. Empty for an entry
-     * its peer asserted, or one this replica does not hold (srad/card-deployer.md
-     * CDP-I-03: an authorizer binds an agent's privileges to this key).
+     * its peer asserted, or one this replica does not hold (an
+     * authorizer binds an agent's privileges to this key).
      *
      * @param entryId the entry
      * @return a copy of the agent's raw public key, when the entry is attested
@@ -9008,7 +9008,7 @@ public final class ReplicatedSpace implements Space, AutoCloseable,
         @Override
         public void close() {
             closed = true;
-            // Leave the list now (srad/card-deployer.md CDP-F-20): the prune in fire() runs only at this space's next
+            // Leave the list now: the prune in fire() runs only at this space's next
             // event, so on a quiet space a closed subscription kept its listener, and all it held, reachable.
             subscriptions.remove(this);
         }

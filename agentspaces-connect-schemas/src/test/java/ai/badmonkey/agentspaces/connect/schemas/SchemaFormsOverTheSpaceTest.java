@@ -51,7 +51,7 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The schema runtime a connector host runs (SchemaCards.Server in a ConnectorRuntime, srad/a2ui-remix.md §6.3.6 L1, L2),
+ * The schema runtime a connector host runs (SchemaCards.Server in a ConnectorRuntime, SPEC §6.1a),
  * over a simulated network: a card whose canonical form is Avro is published, a reader on another peer resolves it by a
  * {@code DataQuery} to its issuer and verifies it over the Avro Parsing Canonical Form, and asks a rendering of this module
  * (Parquet) through {@code format}, with no content swarm anywhere.

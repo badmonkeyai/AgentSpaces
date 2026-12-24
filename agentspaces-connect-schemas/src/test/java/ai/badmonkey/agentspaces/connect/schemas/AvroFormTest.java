@@ -28,7 +28,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * The Avro form (srad/a2ui-remix.md §6.3.6 L2, L3, §6.8 L10): its canonical bytes are the Avro Parsing Canonical Form
+ * The Avro form (SPEC §6.1a, canonical forms): its canonical bytes are the Avro Parsing Canonical Form
  * with logical types kept (golden fixtures {@code order.avsc.canonical} and {@code policy.avsc.canonical}, written by hand
  * from the Avro specification's rules and L10's), its items are checked through
  * the JSON Schema of the document, and its rendering from JSON Schema reads back to the same structure.

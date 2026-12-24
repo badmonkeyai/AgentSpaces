@@ -30,7 +30,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * An Iceberg schema ({@code application/vnd.apache.iceberg.schema+json}, srad/a2ui-remix.md §6.3.6 L2): the JSON
+ * An Iceberg schema ({@code application/vnd.apache.iceberg.schema+json}, SPEC §6.1a canonical forms): the JSON
  * serialization of an Iceberg table schema (Iceberg table specification, appendix C), read and written as plain JSON with
  * no Iceberg library.
  *

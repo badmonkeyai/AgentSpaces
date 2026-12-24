@@ -42,7 +42,7 @@ import java.util.concurrent.TimeoutException;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * srad/card-deployer.md, the measurement hang of 2026-12-02: forty connector loops waiting in {@code take} on one
+ * The measurement hang of 2026-12-02 on a card host running many cards in one JVM: forty connector loops waiting in {@code take} on one
  * shared replica held every carrier of the virtual-thread scheduler (the JDK's pin reason: "Native or VM frame on
  * stack", on {@code Object.wait}), so no other virtual thread ran, the card host's web requests among them. Takes
  * waiting on a replica, more of them than the machine has cores, must leave the scheduler free.

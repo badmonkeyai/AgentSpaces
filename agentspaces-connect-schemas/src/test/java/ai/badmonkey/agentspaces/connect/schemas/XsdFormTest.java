@@ -29,7 +29,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * The XSD form (srad/a2ui-remix.md §6.3.6 L2): a rendering only (golden {@code claim.xsd.expected}), well-formed XML, with
+ * The XSD form (SPEC §6.1a, canonical forms): a rendering only (golden {@code claim.xsd.expected}), well-formed XML, with
  * JSON Schema patterns anchored the XSD way; never a canonical form.
  */
 class XsdFormTest {

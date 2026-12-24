@@ -95,7 +95,7 @@ public record AgentCard(
         @com.fasterxml.jackson.annotation.JsonInclude(
                 com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
         CardSpill spill,
-        // Appended in v0.1.38 (srad/cards.md §3.9, decision D12 of revision 3), omitted when absent or empty: the
+        // Appended in v0.1.38 (SPEC §6.1), omitted when absent or empty: the
         // conversations the agent answers, each a space, a thread key, and a scope, so a console, a planner or another
         // agent reads from the card which channel the agent chats on. A card without it is byte-identical to v0.1.37.
         // A new advertisement field: a reader before v0.1.38 refuses it and drops the card (0.7.0, every implementation).

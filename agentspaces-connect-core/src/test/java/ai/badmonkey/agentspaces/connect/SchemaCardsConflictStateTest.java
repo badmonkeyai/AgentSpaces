@@ -33,7 +33,7 @@ import java.util.Optional;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The A2UI Remix adversarial review of 2026-12-15 (srad/a2ui-remix.md §10.38):
+ * Findings of an adversarial review of the schema card service (2026-12-15):
  * <ul>
  *   <li>T2: the conflict state is judged again on each resolve, from the cards live now and only the digests whose card
  *       verifies, so it clears once the stale card lapses, and a card that cannot be read raises no conflict;</li>

@@ -46,7 +46,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A closed subscription lets go of its listener at once (srad/card-deployer.md CDP-F-20, phase 0 of 2026-12-01).
+ * A closed subscription lets go of its listener at once (2026-12-01).
  * Before, {@code close()} only marked it closed and the space dropped it at its next event, so on a quiet space every
  * closed subscription kept its listener, and whatever the listener held, reachable: in one long-lived JVM that
  * deploys and undeploys agents, every undeployed agent.

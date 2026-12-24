@@ -44,7 +44,7 @@ import java.util.function.Supplier;
  * {@code agentspaces.connectors.bind=true}: each bean is bound by {@link ConnectorBinder} and served by a
  * {@link ConnectorRuntime} in its group ({@code @AssetSource(group = ...)}, or the only group) over the group's data
  * space ({@code agentspaces.connectors.data-space}, default {@code data}). Off by default (CB-S-02), because a host
- * that builds its own runtimes, as Evolution's do, must not get a second one.
+ * that builds its own runtimes, as a platform's do, must not get a second one.
  */
 @AutoConfiguration
 @ConditionalOnClass(name = "ai.badmonkey.agentspaces.connect.ConnectorBinder")
@@ -76,7 +76,7 @@ public class AgentSpacesConnectorsAutoConfiguration {
         private final Supplier<InstantSource> clock;
         private final Map<String, Object> sources = new LinkedHashMap<>();
         private final List<ConnectorRuntime> runtimes = new ArrayList<>();
-        /** srad/a2ui-remix.md D23 (§10.17): the schema cards of the sources' typed assets, a runtime per typed source. */
+        /** SPEC §6.1a: the schema cards of the sources' typed assets, a runtime per typed source. */
         private final List<ConnectorRuntime> schemaCards = new ArrayList<>();
         private volatile boolean running;
 
@@ -124,7 +124,7 @@ public class AgentSpacesConnectorsAutoConfiguration {
                         source.name(), provider, group.runtime().id(), clock.get(), settings.getRefresh());
                 runtime.start();
                 runtimes.add(runtime);
-                // srad/a2ui-remix.md D23 (§10.17), as a platform connector host does: the schemas the source's typed assets
+                // SPEC §6.1a, schema cards, as a platform connector host does: the schemas the source's typed assets
                 // conform to are published and answered as schema cards by a runtime beside the source's, on the same
                 // peer and data space, so a reader resolves the data card's conformsTo by query
                 if (!SchemaCards.Source.of(provider).isEmpty()) {

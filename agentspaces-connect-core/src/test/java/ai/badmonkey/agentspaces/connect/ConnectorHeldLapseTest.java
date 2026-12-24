@@ -66,7 +66,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * again: it answers from the result it remembers, so the target never runs twice (CC-L-08). That retake is the one
  * completion and the one result, and it comes only after the lapsed run returned (the invoke loop is one thread). The
  * tests wait for it and count it ({@link ConnectorRuntime#repeated()}); before, they read the completions at a moment
- * that raced the loop (slice 6.7 of srad/cards.md §8.7: the sleep test failed with one completion, the claim test
+ * that raced the loop (the sleep test failed with one completion, the claim test
  * passed only because it read first).
  *
  * <p>The invocation space is a {@link LocalSpace} behind a fake that can say a take's claim is gone (another

@@ -6,6 +6,9 @@
 # ticket name, no srad/ or reviews/ path, no internal plan or finding id, no SRAD or review-round label, and no process
 # wording about the owner's rulings, decisions, or answers. It needs only a JDK, prints each platform name or internal
 # reference as file:line:column, and exits 1 when it finds one.
+# It also sweeps the public text for rule B (owner, 2026-12-22): every git-listed text file of the core and of the
+# published repositories beside it (and agentspaces-spec's Markdown) cites no platform-only design document (the list
+# tools/neutrality/platform-documents.txt) and names no platform.
 # The core gate runs the same sweep as NeutralityGuardTest in agentspaces-api.
 #
 # Usage: agentspaces/tools/neutrality-check.sh   (from anywhere; it reads the core and the directories beside it)

@@ -257,7 +257,7 @@ final class Turtle {
 
     /**
      * The blank-node property lists and collections open at {@code pos}; past {@link ai.badmonkey.agentspaces.connect.Edn#MAX_DEPTH}
-     * the document is refused, so no answer exhausts the reader's stack (srad/a2ui-remix.md §10.37, S5).
+     * the document is refused, so no answer exhausts the reader's stack.
      */
     private int depth;
 

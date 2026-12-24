@@ -33,7 +33,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * A member's own frame that arrives after a probe of it started refutes that probe (the replaced card host of
- * 2026-12-07, srad/card-deployer.md §10.0j): the probe asked a process that had stopped, its replacement under the same
+ * 2026-12-07, a pod replaced under the same identity): the probe asked a process that had stopped, its replacement under the same
  * identity dialled in and spoke, and the probe's timeout still dropped the member, closing the replacement's link a
  * second after it opened. Contact is a verified frame the member sent of its own accord, so it is proof of life the
  * probe was looking for; an ACK alone is not contact and changes nothing here.

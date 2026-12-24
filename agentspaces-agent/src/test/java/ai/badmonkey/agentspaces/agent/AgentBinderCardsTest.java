@@ -130,7 +130,7 @@ class AgentBinderCardsTest {
     }
 
     /**
-     * A closed binding is no longer re-published (srad/card-deployer.md CDP-F-21): close() leaves the binder's list,
+     * A closed binding is no longer re-published: close() leaves the binder's list,
      * so its card lapses at its TTL as an unbound one does, instead of being refreshed for as long as the binder runs.
      */
     @Test

@@ -31,7 +31,7 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** SPEC §6.1 v0.1.38: the threads an AgentCard names (srad/cards.md §3.9, CA-C-05). */
+/** SPEC §6.1 v0.1.38: the threads an AgentCard names. */
 class ChatThreadTest {
 
     static AgentCard card(List<ChatThread> threads) {

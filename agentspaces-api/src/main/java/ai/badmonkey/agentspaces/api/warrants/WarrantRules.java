@@ -93,7 +93,7 @@ public final class WarrantRules {
     public static final String AGENT_PREFIX = "agent:";
     public static final String DELEGATION_PREFIX = "delegation:";
     /**
-     * The prefix of a person subject (srad/person-subject.md, SPEC §7.5a draft, 2026-12-20): {@code person:} and the
+     * The prefix of a person subject (SPEC §7.5a, Person subjects, draft, 2026-12-20): {@code person:} and the
      * SHA-256, in lower-case hex, of the UTF-8 text {@code issuer|sub}. Looked up only: a person never acts on the
      * fabric, so no agent is judged under it.
      */
@@ -349,7 +349,7 @@ public final class WarrantRules {
     }
 
     /**
-     * The subject that names a person by the pair a trusted door proved (srad/person-subject.md decision 2):
+     * The subject that names a person by the pair a trusted door proved (SPEC §7.5a, Person subjects):
      * {@code person:} and the SHA-256 hex of the UTF-8 text {@code issuer|sub}, so no name or email reaches the
      * replicated {@code warrants} space.
      *
@@ -402,7 +402,7 @@ public final class WarrantRules {
     }
 
     /**
-     * Whether a person grant's role counts under a book (srad/person-subject.md decision 3): the book defines it as a
+     * Whether a person grant's role counts under a book (SPEC §7.5a, Person subjects): the book defines it as a
      * custom role that carries no permission. A built-in role never does (a person grant naming one is undecodable),
      * and a role that carries a permission never counts for a person, whatever book named it when the grant was
      * signed.

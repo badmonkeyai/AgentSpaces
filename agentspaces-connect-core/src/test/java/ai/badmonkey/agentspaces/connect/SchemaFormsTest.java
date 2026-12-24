@@ -40,7 +40,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Schema card forms in the connector SDK (srad/a2ui-remix.md §6.3.6 L1 to L3): the {@link SchemaForm} registry, the
+ * Schema card forms in the connector SDK (SPEC §6.1a, canonical forms; {@code REGISTRY.md} §5): the {@link SchemaForm} registry, the
  * per-form digest rule, Malli as a canonical form (its digest over canonical EDN, its items checked through the JSON Schema
  * it maps to), and a schema card of any canonical form built, served by query and verified.
  */
@@ -221,7 +221,7 @@ class SchemaFormsTest {
     }
 
     /**
-     * S5 (srad/a2ui-remix.md §10.37): a Malli card whose answer nests 10,000 deep is a finding, never a
+     * A hostile document: a Malli card whose answer nests 10,000 deep is a finding, never a
      * {@link StackOverflowError} out of {@code verify}.
      */
     @Test

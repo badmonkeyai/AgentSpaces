@@ -1277,7 +1277,7 @@ public final class GoldenVectors {
         AgentCard uiCard = actionCard.withUi(exampleUi());
         require(codec.toBytes(uiCard.withUi(null)).length == codec.toBytes(actionCard).length, "a card without ui keeps its bytes");
         json.append(field("agent_card_ui_cbor", hex.formatHex(codec.toBytes(uiCard))));
-        // v0.1.38 (srad/cards.md §3.9, CA-C-05): the same card with threads appended last, and what a reader refuses.
+        // v0.1.38 (SPEC §6.1): the same card with threads appended last, and what a reader refuses.
         json.append(threadVectors(codec, hex, uiCard));
         // v0.1.28 (ISSUE-AppHost, SPEC §6.1a.4): an AppCard with a host group appended last; the same bytes the api
         // module pins in src/test/resources/vectors/app_card_host_cbor.hex (AppCardHostTest).
@@ -1792,7 +1792,7 @@ public final class GoldenVectors {
     }
 
     /**
-     * v0.1.38 (SPEC §6.1; srad/cards.md §3.9, decision D12 of revision 3): an AgentCard's threads.
+     * v0.1.38 (SPEC §6.1): an AgentCard's threads.
      *   agent_card_threads_cbor              agent_card_ui_cbor's card with threads [main tree, agent-research exact,
      *                                        findings all] appended last
      *   adv_agent_card_threads_scope_cbor    a scope outside exact, tree, all
@@ -3103,7 +3103,7 @@ public final class GoldenVectors {
                 founder.rawPublicKey(), null), founderSigns));
         verdict.accept(new Object[] {"warrants_role_grant_revoke_cbor", "grant", "founder", judgedAt.toString(), "valid",
                 "a newer, empty grant for the delegation revokes warrants_role_grant_cbor"});
-        // srad/person-subject.md (2026-12-20, owner-accepted): a person: subject, the SHA-256 hex of the UTF-8 text
+        // SPEC §7.5a, Person subjects (2026-12-20): a person: subject, the SHA-256 hex of the UTF-8 text
         // issuer|sub, naming a custom role. Looked up only; it never acts, signs or rides the roles hint
         String person = ai.badmonkey.agentspaces.api.warrants.WarrantRules.personSubject("https://idp.example.org", "ana");
         require(person.equals("person:" + hex.formatHex(Digests.sha256("https://idp.example.org|ana".getBytes(StandardCharsets.UTF_8)))),

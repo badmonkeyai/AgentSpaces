@@ -28,7 +28,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * The CSVW metadata form (srad/a2ui-remix.md §6.3.6 L2, L3): canonical JSON (golden {@code orders.csvm.json.canonical}), the
+ * The CSVW metadata form (SPEC §6.1a, canonical forms): canonical JSON (golden {@code orders.csvm.json.canonical}), the
  * JSON Schema of its columns, and a rendering that keeps facets and enums and refuses what is not a cell.
  */
 class CsvwFormTest {

@@ -389,7 +389,7 @@ class AgentBinderTest {
     }
 
     /**
-     * srad/card-deployer.md CDP-I-01: a voter that signs with its own key votes through its view of the decisions space
+     * A voter that signs with its own key votes through its view of the decisions space
      * (a rule agent's jury on a card host); its ballot is its attested record, so the tally counts it. A capability whose
      * voter is not its view's writer is refused at once, since every ballot it cast would be dropped as forged.
      */

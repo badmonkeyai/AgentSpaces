@@ -1225,7 +1225,7 @@ public final class WarrantsIndex {
     }
 
     /**
-     * The roles a person holds now (srad/person-subject.md decisions 1 to 4; SPEC §7.5a draft, 2026-12-20): of the
+     * The roles a person holds now (SPEC §7.5a, Person subjects, draft, 2026-12-20): of the
      * counted grant of its {@code person:} subject, when it is live, each role the counted book defines as a custom role
      * that carries no permission. A lookup only: no agent, peer or delegation is ever judged under a person subject
      * ({@link #subjectsOf}), so a person grant admits no write, take or read, gives no standing and never rides the

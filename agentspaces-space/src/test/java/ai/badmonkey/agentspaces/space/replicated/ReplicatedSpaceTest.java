@@ -227,7 +227,7 @@ class ReplicatedSpaceTest {
     }
 
     /**
-     * The replica behind a space (srad/card-deployer.md phase 7): a replica is its own, a per-agent view stands for
+     * The replica behind a space (several agents of one peer share one replica): a replica is its own, a per-agent view stands for
      * its replica, so a capability that reads a taken entry's record can be handed an agent's view; a space that is no
      * replica has none.
      */

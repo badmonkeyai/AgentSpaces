@@ -15,11 +15,14 @@
  */
 package ai.badmonkey.agentspaces.spoilers;
 
+import com.tngtech.archunit.ArchConfiguration;
 import com.tngtech.archunit.core.domain.JavaClasses;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import com.tngtech.archunit.core.importer.ImportOption;
 import com.tngtech.archunit.core.importer.Location;
+import com.tngtech.archunit.lang.ArchRule;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -27,6 +30,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Stream;
+import javax.tools.ToolProvider;
 
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -55,10 +59,34 @@ class SpoilerGuardTest {
         JavaClasses main = new ClassFileImporter().withImportOption(MAIN_ONLY).importPackages("ai.badmonkey.agentspaces");
         assertThat(main.contain("ai.badmonkey.agentspaces.peering.node.PeerNode")).as("the core's main classes were imported").isTrue();
         // the spoilers' own main classes may use each other; the test-support fabric names only its own interfaces
-        noClasses().that().resideOutsideOfPackage(SPOILERS)
-                .should().dependOnClassesThat().resideInAPackage(SPOILERS)
-                .because("spoiler code never ships (srad/spoiler-peers.md SP-G-02)")
-                .check(main);
+        NO_SPOILER_USE.check(main);
+    }
+
+    private static final ArchRule NO_SPOILER_USE = noClasses().that().resideOutsideOfPackage(SPOILERS)
+            .should().dependOnClassesThat().resideInAPackage(SPOILERS)
+            .because("spoiler code never ships (srad/spoiler-peers.md SP-G-02)");
+
+    @TempDir
+    Path probes;
+
+    /**
+     * The rule refuses a class outside the spoilers that uses one (regression 2026-12-23, "ArchUnit on JDK 27: every rule
+     * proven"). The probe is compiled for Java 21 and imported with the JDK left as stubs, as ArchUnit 1.4.1 leaves it
+     * on JDK 27.
+     */
+    @Test
+    void theRuleCatchesAClassOutsideTheSpoilersThatUsesOne() throws IOException {
+        Path out = Files.createDirectories(probes.resolve("out"));
+        Path file = Files.createDirectories(probes.resolve("src/ai/badmonkey/agentspaces/peering/probe")).resolve("Shipped.java");
+        Files.writeString(file, "package ai.badmonkey.agentspaces.peering.probe;\npublic final class Shipped { "
+                + Ceiling.class.getName() + " ceiling; }\n");
+        List<String> args = List.of("--release", "21", "-cp", System.getProperty("java.class.path"), "-d", out.toString(), file.toString());
+        assertThat(ToolProvider.getSystemJavaCompiler().run(null, null, null, args.toArray(String[]::new))).as("javac").isZero();
+        JavaClasses probe = ArchConfiguration.withThreadLocalScope(config -> {
+            config.setResolveMissingDependenciesFromClassPath(false);
+            return new ClassFileImporter().importPath(out);
+        });
+        assertThat(NO_SPOILER_USE.evaluate(probe).hasViolation()).isTrue();
     }
 
     /**

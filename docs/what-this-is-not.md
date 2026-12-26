@@ -2,6 +2,8 @@
 
 Written for: Java developers who build with AgentSpaces.
 
+The boundaries of AgentSpaces: what it is built for, and where another tool fits better.
+
 Honest boundaries:
 
 - Not a database. The space holds coordination state and small payloads. Larger payloads get an identifer and stream directly between peers that require them. Databases and the like join the P2P network as assets, presenting an AssetCard and enabling agents to re-use their work (e.g. query results).

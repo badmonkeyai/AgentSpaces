@@ -12,8 +12,8 @@ Example 01 teaches the coordination model from the verbs up. This example
 teaches it from the annotations down, and the two meet in the middle: every
 annotation here compiles to the verbs example 01 calls by hand.
 
-Narrative walk-through: [examples guide, quickstart](../examples-guide.html#ex-11), and
-the [developer guide's quick start](../developer-guide.html#quick-start).
+The [examples chapter of the developer guide](https://badmonkey.ai/agentspaces/developer-guide-examples.html#ex-numbered) places this example among the others, and
+the [developer guide's quick start](https://badmonkey.ai/agentspaces/developer-guide.html#quick-start) walks through it.
 
 ## What it demonstrates
 
@@ -107,29 +107,14 @@ with no network at all.
 
 ## Next steps
 
-- **Move it into Spring Boot.** Add `agentspaces-spring-boot-starter`, replace
-  `@AgentSpec` with the `@SpaceAgent` stereotype (which is also a `@Component`),
-  and delete `startPeer`: the starter builds the peer, group, and space from
-  `agentspaces.*` properties and enrolls every annotated bean. The
+- **Move it into Spring Boot.** The
   [starter README](../../agentspaces-spring-boot-starter/README.md) has the
-  complete YAML.
-- **Add a model with Spring AI.** Inject a `ChatClient.Builder` into the
-  `Fulfiller` and let the model do the work inside `ship`. The model call and the
-  coordination are orthogonal: the space still hands the method one `Order` at a
-  time under a lease, and the returned record still completes the take.
-- **Graduate to Embabel.** When one method is not enough, make the worker an
-  Embabel `@Agent` with several `@Action`s and a goal. The GOAP planner sequences
-  the actions inside each worker, and the space distributes work between workers.
-  The [embabel-agentspaces](../../embabel-agentspaces/README.md) extension also
-  publishes each `@Agent` as an AgentCard.
-- **Learn the rest of the annotations.** `@BidFunction` (example 04), `@Ballot`
-  and `@OnDecision` (examples 05 and 08), `@OrderedTake` (example 12), and
-  subordinate agent keys (example 13) all follow the same shape: the parameter is
-  the cue and the return value is the next entry.
-- **Study a complete teaching application.** The
+  complete YAML: the starter builds the peer, group, and space and enrolls every
+  annotated bean.
+- **Learn the rest of the annotations.** `@BidFunction`
+  ([example 04](../example-04-auction/README.md)), `@Ballot` and `@OnDecision`
+  ([example 05](../example-05-quorum/README.md)), and `@OrderedTake`
+  ([example 12](../example-12-exactly-once-desk/README.md)) follow the same shape.
+- **Study a complete application.** The
   [PetClinic Fleet](https://github.com/badmonkeyai/agentspaces-example-apps/blob/main/agentspaces-petclinic-fleet/README.md)
-  runs a veterinary clinic purely by `@SpaceNotify` choreography over one space,
-  and is the gentlest of the example apps.
-- **Prefer Clojure?** [agentspaces-clj](https://github.com/badmonkeyai/agentspaces-clj) binds
-  the same fleet with maps, keywords, and a `fleet/start` config map that mirrors
-  the Spring starter.
+  runs a veterinary clinic by `@SpaceNotify` choreography over one space.

@@ -12,7 +12,7 @@ unchanged and swaps `LocalSpace` for `ReplicatedSpace`, so the difference you
 see is only the assembly of a peer: an identity, a transport, a group, and a
 space.
 
-Narrative walk-through: [examples guide, example 02](../examples-guide.html#ex-02).
+The [examples chapter of the developer guide](https://badmonkey.ai/agentspaces/developer-guide-examples.html#ex-numbered) places this example among the others.
 
 ## What it demonstrates
 
@@ -107,23 +107,12 @@ mvn -q -pl examples/example-02-research-fleet test
 
 ## Next steps
 
-- **Add workers in other languages.** The coordinator mode of this example is
-  the Java side of `run-trilingual-demo.sh` at the workspace root: a Python
-  worker ([agentspaces-python](../../../agentspaces-python/README.md)) and a
-  TypeScript worker ([agentspaces-typescript](../../../agentspaces-typescript/README.md))
-  join the same group over the same wire protocol and race for the same tasks.
+- **Add workers in other languages.** A [Python](../../../agentspaces-python/README.md)
+  or [TypeScript](../../../agentspaces-typescript/README.md) worker joins the same
+  group over the same wire protocol and races for the same tasks.
 - **Let agents describe themselves.** [Example 03](../example-03-discovery-cards/README.md)
-  adds AgentCards, so a dispatcher can find which agent produces which entry
-  type without being configured with it.
-- **Replace the assembly with configuration.** Under Spring Boot, the
-  [starter](../../agentspaces-spring-boot-starter/README.md) builds this whole
-  peer from `agentspaces.bind`, `agentspaces.groups[].founding`,
-  `agentspaces.groups[].seeds`, and `agentspaces.groups[].spaces[].name`, and a
-  `@SpaceAgent` class with one `@SpaceTake` method replaces `workerLoop`.
-- **Make the workers real.** A research worker is a natural Embabel agent: an
-  `@Agent` whose `gather` and `write` actions call models through Spring AI, with
-  `@SpaceTake` on the goal action so its input arrives from this space. See the
-  [developer guide's Embabel section](../developer-guide.html#embabel).
-- **Harden the transport.** Swap `TcpTransport` for TLS 1.3 or QUIC (RFC 9000),
-  and choose a security profile (`DEV_LOCAL`, `MTLS`, `MTLS_OIDC`, `ZERO_TRUST`);
-  the [main README](../../docs/extending.md#adding-a-transport) explains the transport SPI.
+  adds AgentCards, so a dispatcher can find which agent produces which entry type.
+- **Replace the assembly with configuration.** The
+  [starter](../../agentspaces-spring-boot-starter/README.md) builds this whole peer
+  from `agentspaces.*` properties, and a `@SpaceAgent` class with one `@SpaceTake`
+  method replaces `workerLoop`.

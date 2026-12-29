@@ -229,12 +229,14 @@ class SeedRedialTest {
         System.out.printf("[seed-redial] silent first seed: joined through the second in %d ms%n", joined);
         assertThat(joined).as("a silent first seed costs 250 ms").isBetween(0L, SeedRedial.STAGGER_MILLIS + 50);
         assertThat(wire.instants("h", "s2", "RUMOR", start).get(0) - start).isEqualTo(SeedRedial.STAGGER_MILLIS);
-        time.advance(Duration.ofSeconds(30));
+        time.advance(Duration.ofSeconds(40));
         assertThat(wire.count("h", "s3", "RUMOR")).as("the seeds not yet started are never dialled").isZero();
         PeerNode.SeedLinkStats stats = host.seedLinkStats();
         assertThat(stats.lateSeedChannels()).as("s1's link, still waiting, closed when s2 answered").isEqualTo(1);
-        assertThat(stats.seedDials()).isEqualTo(2);
-        assertThat(wire.count("h", "s1", "RUMOR")).as("linked: no more rounds").isEqualTo(1);
+        assertThat(stats.seedDials()).as("linked: no more rounds").isEqualTo(2);
+        // Fail-back (owner decision 2026-12-28): the seed link is not the first seed, so s1 is dialled once, 30 s on.
+        assertThat(host.failBackCounts()).containsExactly(1, 0);
+        assertThat(wire.count("h", "s1", "RUMOR")).as("the round's introduction and the fail-back's").isEqualTo(2);
     }
 
     @Test

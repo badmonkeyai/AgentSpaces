@@ -16,7 +16,7 @@ Crash tolerance carries through the boundary as well: a worker that dies
 mid-task lets its take lease lapse, and the task honestly returns to
 `submitted` for another worker.
 
-Narrative walk-through: [examples guide, example 07](../examples-guide.html#ex-07).
+The [examples chapter of the developer guide](https://badmonkey.ai/agentspaces/developer-guide-examples.html#ex-numbered) places this example among the others.
 
 ## What it demonstrates
 
@@ -94,24 +94,11 @@ mvn -q -pl examples/example-07-a2a-fleet test
 
 ## Next steps
 
-- **Stream instead of polling.** The gateway also implements `message/stream`
-  and `tasks/resubscribe` over Server-Sent Events, `tasks/cancel` (which
-  withdraws the entry), and push notifications to allowlisted webhooks through
-  `tasks/pushNotificationConfig/set`. The
-  [module README](../../agentspaces-a2a/README.md) lists them.
-- **Secure the door.** The gateway shares the console's bearer principal model:
-  a token or an identity-provider JWT with the `aspace:a2a:client` scope, where a
-  refused token is `401`, a missing scope is `403`, and the audit trail names the
-  token's subject.
-- **Connect other agent frameworks.** The gateway is the integration point for
-  frameworks that already speak A2A, such as Google ADK agents or LangGraph
-  services, and for Python shops that would rather not run a native peer. For
-  Python or TypeScript code that should join the fleet as a full member, use the
-  [Python](../../../agentspaces-python/README.md) or
-  [TypeScript](../../../agentspaces-typescript/README.md) client instead.
-- **Build real workers.** Replace the echo worker with an `@SpaceTake` method on
-  `A2aTaskEntry` that calls a Spring AI `ChatClient` or runs an Embabel agent, and
-  return an `A2aTaskResult`; the gateway needs no change.
+- **Stream instead of polling.** The [module README](../../agentspaces-a2a/README.md)
+  covers `message/stream`, `tasks/resubscribe`, `tasks/cancel`, and push
+  notifications to allowlisted webhooks.
+- **Join as a full member.** Python or TypeScript code that should join the fleet
+  itself uses the [Python](../../../agentspaces-python/README.md) or
+  [TypeScript](../../../agentspaces-typescript/README.md) client.
 - **Watch the fleet.** [Example 09](../example-09-fleet-console/README.md) adds a
-  served console over the same kind of fleet, with its own HAL+JSON API and
-  Server-Sent Events stream.
+  served console with its own HAL+JSON API and Server-Sent Events stream.

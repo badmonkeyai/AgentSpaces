@@ -108,6 +108,28 @@ class InlineDeltaTest {
         System.out.printf("PD-Q-SEC-03: the forged head %s stayed on the forger; b and a deref %s%n", forged.root(), v1.root());
     }
 
+    /**
+     * A reader that opens the ref only after the head arrived (it never saw the head's WRITTEN event) still loads the
+     * version from the head's inline delta, with no member able to serve a fetch (harness-file-history, 2026-12-28:
+     * the PWS opens a resident's repository ref when it first lists it).
+     */
+    @Test
+    void aReaderThatOpensTheRefAfterTheHeadArrivedLoadsItFromTheInlineDelta() throws Exception {
+        String late = "late-opened";
+        RefFleet.Peer a = fleet.newPeer("a", 1);
+        RefFleet.Peer b = fleet.newPeer("b", 2, "a");
+        fleet.settle(6);
+        Ref<PMap<String, String>> onA = a.pdt().mapRef(late, RefFleet.STR, RefFleet.STR);
+        PMap<String, String> v1 = onA.swap(m -> m.assoc("k", "v"));
+        assertThat(fleet.runUntil(Duration.ofSeconds(10), () -> RefFleet.headEntries(b, late).stream()
+                .anyMatch(e -> e.value().root().equals(v1.root())))).isTrue();
+        assertThat(b.store().has(v1.root())).as("b never opened the ref, so it holds nothing yet").isFalse();
+        fleet.network.partition("a", "b"); // nobody can serve a fetch
+        Ref<PMap<String, String>> onB = b.pdt().mapRef(late, RefFleet.STR, RefFleet.STR);
+        assertThat(onB.deref().get("k")).contains("v");
+        assertThat(b.store().has(v1.root())).isTrue();
+    }
+
     @Test
     void inlineNodesThatFailVerificationOrReachabilityAreDroppedAndCounted() throws Exception {
         RefFleet.Peer a = fleet.newPeer("a", 1);

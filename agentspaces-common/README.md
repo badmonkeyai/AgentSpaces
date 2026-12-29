@@ -1,8 +1,8 @@
 # agentspaces-common
 
 The foundations every layer shares. No AgentSpaces dependencies: this is the bottom of the
-stack, and everything above it — identity, peering, the space, the capabilities, both
-non-JVM clients' Java twin — agrees on bytes because it agrees on what is here.
+stack, and everything above it (identity, peering, the space, the capabilities, both
+non-JVM clients' Java twin) agrees on bytes because it agrees on what is here.
 
 **Architecture position.** Foundations (shared by every layer). SPEC §4 (identifiers),
 §9 (canonical encoding), §11 (the bounded-drift clock); TECH-SPEC §1.

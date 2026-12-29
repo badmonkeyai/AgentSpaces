@@ -1,7 +1,5 @@
 # Architecture
 
-Written for: Java developers who build with AgentSpaces.
-
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │ Layer 4  CAPABILITY SERVICES (advertised, pluggable)            │
@@ -26,4 +24,4 @@ Written for: Java developers who build with AgentSpaces.
 
 Each layer depends only on the layers below it. A conforming minimal implementation comprises Layers 0 through 3 on a single LAN with the default conflict strategy; capability services and WAN topology are additive.
 
-The full design lives in `SPEC.md` (v0.1.17) with implementation detail in `TECH-SPEC.md`, both in `agentspaces-spec/` beside this repository, together with the golden vectors they define conformance by (`golden.json`, vendored here as `tools/golden/golden.json`).
+The full design lives in [SPEC.md](https://github.com/badmonkeyai/agentspaces-spec/blob/main/SPEC.md) with implementation detail in `TECH-SPEC.md`, both in `agentspaces-spec/` beside this repository, together with the golden vectors they define conformance by (`golden.json`, vendored here as `tools/golden/golden.json`).

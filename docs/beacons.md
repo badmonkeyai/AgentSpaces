@@ -1,7 +1,5 @@
 # Let your agent be handed a beacon
 
-Written for: Java developers who build with AgentSpaces.
-
 An agent you write for one fleet will be asked to join another. Beside `seeds` and a founding text, accept a
 **beacon**: a URL (or a DNS name, a social beacon, a seed list) the operator hands you as one parameter, from
 which the bootstrap chain fetches the group's signed document and joins. On the Spring Boot starter that is the

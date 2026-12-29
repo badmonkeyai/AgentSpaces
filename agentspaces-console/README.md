@@ -22,4 +22,4 @@ discovery, and space state over HTTP, plus command and control with a signed aud
 
 - Shares the bearer principal model with the A2A gateway: a static token or a per-request
   validated JWT yields a subject and scopes.
-- Pipe-bound capabilities are not visible to the console today (QA3 A3-6, deferred).
+- Pipe-bound capabilities are not visible to the console today.

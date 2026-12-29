@@ -2,7 +2,7 @@
 
 Written for: contributors who build and test the core.
 
-JDK 21+ and Maven are the only prerequisites. `BUILD.md` at the workspace root is the full runbook.
+JDK 21+ and Maven are the only prerequisites.
 
 Build and test everything (the release gate):
 
@@ -46,14 +46,6 @@ Run the first example:
 ```
 mvn -q -pl examples/example-01-hello-space exec:java
 ```
-
-The full workspace gate (about 15 minutes) is `verify-all.sh`, run from the workspace root where all repos have been checked out. It runs this reactor's gate and then every standalone project against the freshly installed libraries, which is how they are kept from drifting (QA4 A4-2) without being part of the core build:
-
-- A check that the golden-vector copies match.
-- The Python, TypeScript, Clojure, and Groovy clients.
-- The example apps and the Party Bus.
-- agentspaces-springai.
-- A compile of the perf harnesses.
 
 `docs/BUILD-ENVIRONMENTS.md` covers the version policy, the Spring stub architecture, and regenerating the shared golden vectors.
 

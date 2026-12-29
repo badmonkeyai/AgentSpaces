@@ -13,7 +13,7 @@ This example introduces the connector SDK (`agentspaces-connect-core`) and the
 they produce. Here the analyst asks a question in natural language and gets
 back a data asset.
 
-Narrative walk-through: [examples guide, example 10](../examples-guide.html#ex-10).
+The [examples chapter of the developer guide](https://badmonkey.ai/agentspaces/developer-guide-examples.html#ex-numbered) places this example among the others.
 
 ## What it demonstrates
 
@@ -95,23 +95,9 @@ mvn -q -pl examples/example-10-data-fleet test
 
 ## Next steps
 
-- **Swap in a real embedder.** `HashingEmbedder` keeps the demo dependency-free.
-  In a Spring AI application, implement the two-method `Embedder` SPI
-  (`embed(String)` and `dimensions()`) over an `EmbeddingModel` (OpenAI,
-  Ollama, Bedrock, and the rest) so that discovery
-  ranks by real semantic similarity. Every peer that answers queries should use
-  the same embedder.
-- **Connect a real source.** Implement `AssetProvider` over JDBC, a warehouse, or
-  a REST/JSON API, and set the freshness window to the staleness the business can
-  accept. `MaterializingAssetProvider` pushes source changes into a space as
-  leased entries, for sources that should stream rather than answer queries.
-- **Move bulk results efficiently.** `DataSpaces` wires the block exchange so
-  results larger than 64 KiB travel content-addressed.
-- **Control who serves and who reads.** `agentspaces.security.grants.connector-serve`
-  limits which peers may advertise assets and whose results the fleet trusts, and
-  the space's admission mode (`group`, `allowlist`, `credential`, or
-  `authorizer`) limits who can read the results.
-- **Give the planner a data source.** Wrap `DataQueryClient.fetch` in an Embabel
-  action or a Spring AI tool method, and an agent can decide for itself when to
-  ask the fleet for data, and benefit from every answer another agent already
-  paid for.
+- **Discover agents by card too.** [Example 03](../example-03-discovery-cards/README.md)
+  shows the AgentCards that semantic discovery ranks.
+- **Move bulk results.** [Example 29](../example-29-content-swarm/README.md) carries
+  a large artifact across a fleet on the content swarm.
+- **Put a database on a ref.** [Example 34](../example-34-store-and-graph/README.md)
+  holds a graph on a `db` ref that two writers share and a Python reader reads.

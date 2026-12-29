@@ -1,7 +1,7 @@
 # agentspaces-auth-oidc
 
 The `Authorizer` for the `MTLS_OIDC` and `ZERO_TRUST` profiles: privileged operations answer to
-the organization's identity provider through JWT scopes. Optional — fleets on `DEV_LOCAL`/`MTLS`
+the organization's identity provider through JWT scopes. It is optional: fleets on `DEV_LOCAL`/`MTLS`
 use `MembershipAuthorizer` in `agentspaces-peering` and never load this module.
 
 **Architecture position.** Layer 0, Identity (authorization). SPEC §11; TECH-SPEC §4.

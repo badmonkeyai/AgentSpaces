@@ -24,6 +24,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.InstantSource;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -55,6 +56,13 @@ public final class ApprovalGate {
     private final Function<AssetCard, Space> ticketSpaces;
     /** The approvals already used, until a little past their validity, so one approval runs one call. */
     private final Map<String, Instant> used = new ConcurrentHashMap<>();
+    /**
+     * The approvals {@link #admit admitted} to a call that has not answered yet, each with whether this gate holds its
+     * ticket; guarded by this gate's lock. A second call on one of them is pending until the first {@link #settle settles}.
+     */
+    private final Map<String, Boolean> inFlight = new HashMap<>();
+    /** The ticketed approvals given back after this gate took their ticket, until their use ends: a resend here takes none. */
+    private final Map<String, Instant> heldTickets = new HashMap<>();
 
     /**
      * @param cards   the group's live AssetCards, the desks among them
@@ -114,6 +122,40 @@ public final class ApprovalGate {
      * that passes uses its approval up.
      */
     public synchronized Optional<String> refusal(AssetCard card, AssetInvocation call) {
+        return judge(card, call, false);
+    }
+
+    /**
+     * As {@link #refusal}, for a call about to run: the approval it passes on is held in flight until the call's answer
+     * {@link #settle settles} it, and a second call on it meanwhile is {@code approval-pending}, so two calls never both
+     * run on one approval. The caller must settle every call this admits.
+     */
+    public synchronized Optional<String> admit(AssetCard card, AssetInvocation call) {
+        return judge(card, call, true);
+    }
+
+    /**
+     * Settles a call {@link #admit admitted}: a final answer (success or a final error) leaves its approval used; an
+     * answer that is not final (the provider was {@code unavailable}: it ran nothing) gives the approval back, so a resend
+     * runs on it (owner approved 2026-12-28). A ticket this gate took stays held here for that resend. A call that
+     * carried no approval, or was not admitted, changes nothing.
+     */
+    public synchronized void settle(AssetCard card, AssetInvocation call, boolean isFinal) {
+        if (required(card, call.operation()).isEmpty()) {
+            return;
+        }
+        String id = call.params().get(PARAM);
+        Boolean ticketHere = id == null ? null : inFlight.remove(id);
+        if (ticketHere == null || isFinal) {
+            return;
+        }
+        Instant until = used.remove(id);
+        if (ticketHere && until != null) {
+            heldTickets.put(id, until);
+        }
+    }
+
+    private Optional<String> judge(AssetCard card, AssetInvocation call, boolean hold) {
         Optional<String> desk = required(card, call.operation());
         if (desk.isEmpty()) {
             return Optional.empty();
@@ -125,6 +167,10 @@ public final class ApprovalGate {
         }
         Instant now = clock.instant();
         used.values().removeIf(t -> t.isBefore(now));
+        heldTickets.values().removeIf(t -> t.isBefore(now));
+        if (inFlight.containsKey(id)) {
+            return Optional.of("approval-pending: the approval " + id + " runs a call now; ask again once it answers");
+        }
         if (used.containsKey(id)) {
             return Optional.of("approval-used: the approval " + id + " ran a call already; one approval runs one call");
         }
@@ -147,7 +193,8 @@ public final class ApprovalGate {
         if (d.validUntil() != null && !now.isBefore(d.validUntil())) {
             return Optional.of("approval-expired: the approval was valid until " + d.validUntil());
         }
-        if (d.ticketed() && ticketSpaces != null) {
+        boolean ticketHere = d.ticketed() && ticketSpaces != null;
+        if (ticketHere && heldTickets.remove(id) == null) {
             Space space = ticketSpaces.apply(r.desk());
             if (space == null || !HitlTickets.take(space, r.desk().issuer(), id, hash, Duration.ofSeconds(2))) {
                 // srad/replica-caught-up.md §20: not used while the desk's space still catches up here; asked again
@@ -158,6 +205,9 @@ public final class ApprovalGate {
             }
         }
         used.put(id, (d.validUntil() == null ? now.plus(Hitl.DEFAULT_VALIDITY) : d.validUntil()).plus(Duration.ofMinutes(5)));
+        if (hold) {
+            inFlight.put(id, ticketHere);
+        }
         return Optional.empty();
     }
 }

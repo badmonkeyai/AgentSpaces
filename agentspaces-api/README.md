@@ -11,7 +11,7 @@ stay swappable.
 
 | Package | What it is |
 | --- | --- |
-| `api.space` | `Space` — the leased tuple space: `write`, `read`, `readAll`, `readAllIssued` (with each entry's authenticated issuer and its `Attestation`, `PEER_ASSERTED` or `AGENT_ATTESTED`), `take`, `complete`, `notify`, `writer()`. `Template` and `Matchers` (the matching DSL), `Lease`, `EntryHandle`, `TakenEntry`, `Subscription`, `SpaceEvent` (WRITTEN, TAKEN, COMPLETED, EXPIRED, REAPPEARED), `ConflictStrategyType`. |
+| `api.space` | `Space`, the leased tuple space: `write`, `read`, `readAll`, `readAllIssued` (with each entry's authenticated issuer and its `Attestation`, `PEER_ASSERTED` or `AGENT_ATTESTED`), `take`, `complete`, `notify`, `writer()`. `Template` and `Matchers` (the matching DSL), `Lease`, `EntryHandle`, `TakenEntry`, `Subscription`, `SpaceEvent` (WRITTEN, TAKEN, COMPLETED, EXPIRED, REAPPEARED), `ConflictStrategyType`. |
 | `api.entry` | `EntryRecord` (the signed wrapper around every entry: id, space, type, payload or content reference, issuer, HLC stamp, lease, tags, signature), `EntryId`, `LeaseInfo`, `LeaseKind`. |
 | `api.ad` | The advertisement family and its signed wrapper: `PeerAdvertisement`, `GroupAdvertisement`, `SpaceAdvertisement`, `CapabilityAdvertisement`, `AgentCard` (with space bindings and the appended `agentPublicKey` of an attested agent), `AssetCard`, `RevocationAdvertisement`, `SignedAdvertisement`. |
 | `api.security` | `SecurityProfile` (`DEV_LOCAL`, `MTLS`, `MTLS_OIDC`, `ZERO_TRUST`), `AgentCertificate` (the peer's certification of an agent's own key, SPEC §4.2), `BearerAuthenticator`. |

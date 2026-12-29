@@ -29,7 +29,7 @@
   <name>AgentSpaces :: Example 11 :: Quickstart</name>
   <description>
     The drop-annotations-on-a-POJO experience: two plain classes become a
-    two-peer fleet with a worker and a choreographed auditor — no space names
+    two-peer fleet with a worker and a choreographed auditor, with no space names
     (the sole space is inferred), simple duration strings, an injected space
     handle, and a composed stereotype. The whole fleet is this one file.
   </description>

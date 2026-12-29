@@ -37,7 +37,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Example 12 end to end over TCP: the leader is discoverable, every order is
- * confirmed exactly once, and the orders drain from the desk's replica — the
+ * confirmed exactly once, and the orders drain from the desk's replica, the
  * one that holds no claim and learns of each completion only by gossip.
  */
 class ExactlyOnceDeskFlowTest {

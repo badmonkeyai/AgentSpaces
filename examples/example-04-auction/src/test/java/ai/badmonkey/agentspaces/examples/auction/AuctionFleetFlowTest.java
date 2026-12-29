@@ -47,7 +47,7 @@ class AuctionFleetFlowTest {
 
     /**
      * QA4 A4-8: a space consults one cost function, so two bidders on one peer
-     * are refused — by name — rather than the second silently replacing the
+     * are refused (by name) rather than the second silently replacing the
      * first. The auction in the next test seats them on two peers, which is the
      * shape that works.
      */

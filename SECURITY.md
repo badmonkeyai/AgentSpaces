@@ -24,13 +24,13 @@ Questions can be sent to `oss [at] badmonkey.ai`
 ## Scope
 
 In scope: the Java modules, the Python and TypeScript clients, and anything
-that lets an attacker violate a guarantee the specs claim — signature or
+that lets an attacker violate a guarantee the specs claim: signature or
 admission bypass, forgery of entries, claims, state transitions or votes,
 confidentiality failures of group payload encryption, and resource-exhaustion
 attacks a single peer can mount against the fleet.
 
 Worth knowing before reporting: the specs deliberately document accepted risks
-and open gaps (`agentspaces-spec/TECH-SPEC.md` §11, `agentspaces-spec/SPEC.md` §11) — for example,
+and open gaps (`agentspaces-spec/TECH-SPEC.md` §11, `agentspaces-spec/SPEC.md` §11), for example
 lying AUCTION bidders and unauthenticated aggregation values. Reports that
 show a *documented* accepted risk to be worse than documented are still very
 welcome.

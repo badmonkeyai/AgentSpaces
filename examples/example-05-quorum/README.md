@@ -13,7 +13,7 @@ This is the first example that uses the Layer 4 capabilities (`aggregate` and
 act seats a council of three agents on one peer and shows how the authorizer
 decides who counts, and at what granularity.
 
-Narrative walk-through: [examples guide, example 05](../examples-guide.html#ex-05).
+The [examples chapter of the developer guide](https://badmonkey.ai/agentspaces/developer-guide-examples.html#ex-numbered) places this example among the others.
 
 ## What it demonstrates
 
@@ -135,23 +135,10 @@ mvn -q -pl examples/example-05-quorum test
 
 ## Next steps
 
-- **Put judgment behind the ballot.** A `@Ballot` method is the natural place
-  for a model call. With Spring AI, prompt a `ChatClient` with the proposal's
-  text and the agent's local context, and return the chosen option with
-  `.entity(...)`. With Embabel, the ballot can call an agent that gathers evidence
-  first. Either way, the space records one signed ballot per voter, which gives
-  a panel of LLM agents an auditable decision process.
 - **See panels at scale.** The [release-audit example app](https://github.com/badmonkeyai/agentspaces-example-apps/blob/main/agentspaces-audit-fleet/README.md)
-  adjudicates every finding by a QUORUM vote of discipline specialists, and the
-  [Party Bus](https://github.com/badmonkeyai/agentspaces-partybus) runs a safety panel and a
-  travelers' vote with `@Ballot` and `@OnDecision`.
+  adjudicates every finding by a QUORUM vote of discipline specialists.
 - **Apply it to a pipeline.** [Example 08](../example-08-intake-fleet/README.md)
   uses the same annotations to choose between two extraction candidates and file
   the winner with provenance.
-- **Spring Boot.** The `aggregate` and `vote` capabilities default on
-  (`agentspaces.capabilities.aggregate`, `agentspaces.capabilities.vote`, over the
-  space named by `agentspaces.capabilities.votes-space`, default `votes`). Set
-  `agentspaces.identity.agent-keys=subordinate` and list agents under
-  `agentspaces.security.grants.vote` to get act two's per-agent counting.
-- **Read the design.** `LAYER4-ANNOTATIONS.md` at the workspace root is the
-  review that produced `@Ballot`, `@OnDecision`, and the other Layer 4 annotations.
+- **Count one vote per agent.** [Example 13](../example-13-signed-agents/README.md)
+  explains the subordinate agent keys behind act two's per-agent counting.

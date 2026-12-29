@@ -1,6 +1,4 @@
-# How to use AI with AgentSpaces
-
-Written for: Java developers who build with AgentSpaces.
+# Your first fleet: a take, a crash, Spring Boot
 
 At the end of this section you will have an agent that takes work from a shared space, a second peer that writes that work and reads the result back, a worker whose crash hands its order to a worker on another peer, and the same agent enrolled as a Spring Boot bean by the starter with no peer code of your own. 
 

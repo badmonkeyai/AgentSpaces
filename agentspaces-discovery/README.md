@@ -20,6 +20,6 @@ local-first `find`, and escalates to hop-budgeted remote queries.
 ## Notes
 
 - Spaces and agents publish through it automatically (a space on creation, an agent when
-  bound); most fleets never call `find` — routing is the entry's type, not a lookup.
+  bound); most fleets never call `find`: routing is the entry's type, not a lookup.
 - Golden vectors `agent_card_cbor`, `signed_agent_card_cbor`, `space_ad_cbor`, and
   `agent_card_with_key_cbor` pin the advertisement bytes the cache stores.

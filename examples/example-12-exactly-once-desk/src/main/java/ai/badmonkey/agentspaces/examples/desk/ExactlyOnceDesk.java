@@ -53,8 +53,8 @@ import java.util.Optional;
  * log over the {@code payments} space; a fourth peer, the desk, writes payment
  * orders and never joins the log. Every order is confirmed by exactly one
  * clerk, the confirmation replicates as a signed entry, and the order drains
- * from <em>every</em> replica — the desk's included, although it holds no
- * claim of its own and learns of the completion only by gossip.
+ * from <em>every</em> replica (the desk's included, although it holds no
+ * claim of its own and learns of the completion only by gossip).
  *
  * <p>Three things this example is careful to show, because each was got wrong
  * in a flagship before it was got right here (QA3 A3-1, QA4 A4-3, QA4 A4-5):
@@ -128,7 +128,7 @@ public final class ExactlyOnceDesk {
 
     /**
      * Seats a clerk: joins the group, opens the payments space, and forms its
-     * member of the Raft log — registered as a capability so the peer tick
+     * member of the Raft log, registered as a capability so the peer tick
      * drives it and its leader lease is advertised to the fleet.
      *
      * @param identity this clerk's identity (the member set is fixed up front)

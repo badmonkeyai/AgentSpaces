@@ -42,7 +42,7 @@ import java.util.Optional;
 /**
  * Example 14: gossip learning. Three peers each hold a local model (a weight
  * vector fitted to their own data) and average it with random partners over
- * the fabric, round after round, until every peer holds the fleet's mean — no
+ * the fabric, round after round, until every peer holds the fleet's mean: no
  * parameter server, no coordinator, no one who sees all the data
  * ({@code aspace:cap/gossip-learn}, SPEC §8). The learner is registered on the
  * peer's {@link CapabilityRuntime}, so the peer tick drives the exchange and

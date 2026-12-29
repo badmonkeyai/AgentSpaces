@@ -2480,6 +2480,16 @@ public final class GossipBus {
     }
 
     private final java.util.concurrent.atomic.AtomicLong digestsIgnored = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong unbudgetedCut = new java.util.concurrent.atomic.AtomicLong();
+
+    /**
+     * Streams of unbudgeted answers this node cut at its own cap, leaving states for the asker's next round.
+     *
+     * @return the count since start
+     */
+    public long unbudgetedCut() {
+        return unbudgetedCut.get();
+    }
     private final java.util.concurrent.atomic.AtomicLong equalPullAnswers = new java.util.concurrent.atomic.AtomicLong();
 
     /**
@@ -2618,10 +2628,16 @@ public final class GossipBus {
      * here whose asker lacks nothing of it is answered too, with no delta and a remainder of 0 (srad/replica-caught-up.md
      * §22.2): the asker learns it holds every state this node holds there, which is the E3 cover of SPEC §7.3, where
      * before it heard nothing. An unbudgeted pull, from a node that reads no remainder, still draws nothing.
+     *
+     * <p>An unbudgeted answer is cut at this node's own cap too, with no remainder, since its asker reads none: whole,
+     * it could outgrow the frame cap (8 MiB, SPEC §5), and its send would fail and drop the asker's link. A dial-only
+     * peer's first pull on a new link carries no budget (it does not know its seed's card yet), so every redial of a
+     * member that lacked more than a frame drew an answer no transport carries, and the link closed again at once
+     * (harness-file-history, 2026-12-28). The asker's next round pulls what the cut left out.
      */
     private void answerPull(PeerId from, Bodies.Digest digest) {
         Long asked = digest.budget();
-        long cap = asked == null ? -1 : Math.min(asked, TrieAudit.BUDGET_CEILING);
+        long cap = asked == null ? TrieAudit.BUDGET_CEILING : Math.min(asked, TrieAudit.BUDGET_CEILING);
         Map<String, byte[]> deltas = new HashMap<>();
         Map<String, Long> remainder = asked == null ? null : new java.util.TreeMap<>();
         long[] used = {PULL_RESP_BASE};
@@ -2651,16 +2667,14 @@ public final class GossipBus {
                 }
                 continue;
             }
-            ReconcilableState.Bounded answer;
-            if (cap < 0) {
-                byte[] delta = text != null ? state.deltaFor(text) : state.statesFor(named);
-                answer = new ReconcilableState.Bounded(delta, 0);
-            } else {
-                long room = cap - used[0] - streamOverhead(streamId);
-                answer = text != null ? state.deltaFor(text, room, deltas.isEmpty())
-                        : state.statesFor(named, room, deltas.isEmpty());
+            long room = cap - used[0] - streamOverhead(streamId);
+            ReconcilableState.Bounded answer = text != null ? state.deltaFor(text, room, deltas.isEmpty())
+                    : state.statesFor(named, room, deltas.isEmpty());
+            if (remainder != null) {
                 remainder.put(streamId, Math.max(0, answer.left()));
                 remainderSent.addAndGet(Math.max(0, answer.left()));
+            } else if (answer.left() > 0) {
+                unbudgetedCut.incrementAndGet();
             }
             if (answer.delta().length > 0) {
                 deltas.put(streamId, answer.delta());

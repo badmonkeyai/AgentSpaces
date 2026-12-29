@@ -36,7 +36,13 @@ Practical notes:
 - Frames are capped at 8 MiB. Refuse larger frames, and treat a corrupt length prefix as a dead connection, since the stream cannot resynchronize.
 - Test a new binding with the pattern in `TcpTransportTest` and `TlsFabricTest`: two real `PeerNode`s over the transport, converging membership, then a frame round trip.
 - Under the Spring starter the security profile selects TCP or TLS. A custom transport is registered programmatically on the node today.
-- WebSocket is the next binding the specification names.
+
+### Bootstrap strategies
+
+The transport layer is pluggable, so a deployment chooses how a new peer finds its first seeds. The multicast beacon
+has limits in practice. Earlier peer-to-peer systems used well-known bootstrap sites and DHCP options that name bootstrap
+locations; we leave that choice open, so each adopter builds the bootstrap that fits its network architecture.
+[Let your agent be handed a beacon](beacons.md) shows the bootstrap chain that ships today.
 
 ## Customizing security providers
 

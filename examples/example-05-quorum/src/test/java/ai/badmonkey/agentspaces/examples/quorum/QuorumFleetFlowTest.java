@@ -92,7 +92,7 @@ class QuorumFleetFlowTest {
      * Act two (QA4 A4-7 phases 2 and 3): three seats on one peer, each an agent
      * with its own certified key voting through its own view; the authorizer
      * grants two. The two count, the intern does not, a quorum of two closes at
-     * AGENT granularity — and a worker counting per peer sees the whole council
+     * AGENT granularity, and a worker counting per peer sees the whole council
      * as one member with one ballot.
      */
     @Test

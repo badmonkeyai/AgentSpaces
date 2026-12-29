@@ -1,6 +1,6 @@
 # AgentSpaces
 
-**A peer-to-peer coordination fabric for agents, services, and the people who work with them**, from Bad Monkey AI. Java developers use it to build fleets of agents that share a replicated space, take work under leases, vote, and recover from each other's failures, with no broker, registry, or scheduler to run.
+**AgentSpaces is Bad Monkey AI's open-source peer-to-peer coordination framework for AI agents, services, and the people who work with them.** This repository is its reference Java peer: Java developers use it to build fleets of agents that share a replicated space, take work under leases, vote, and recover from each other's failures, with no broker, registry, or scheduler to run.
 
 ## Quick start: your first agent
 
@@ -15,8 +15,7 @@ public class Fulfiller {
 }
 ```
 
-Drop that in a Spring Boot app. Start a second instance. You now have competing consumers. Kill one mid-order and the order comes back for the other to pick up and run. That's the whole model: shared state across instances, time bound, with integrated failure handling. 
-
+Drop that in a Spring Boot app. Start a second instance. You now have competing consumers. Kill one mid-order and the order comes back for the other to pick up and run.
 
 To run the examples from source, with JDK 21+ and Maven:
 
@@ -26,7 +25,7 @@ mvn -f agentspaces/pom.xml install -DskipTests
 cd agentspaces && mvn -q -pl examples/example-11-quickstart exec:java
 ```
 
-Run it in five minutes. The full quickstart lives in `examples/example-11-quickstart`, the whole experience in one file.
+The full quickstart lives in `examples/example-11-quickstart`, in one file.
 
 ## What it is
 
@@ -44,7 +43,7 @@ Add the Spring Boot starter from Maven Central, or `agentspaces-agent` for plain
 <dependency>
   <groupId>ai.badmonkey.agentspaces</groupId>
   <artifactId>agentspaces-spring-boot-starter</artifactId>
-  <version>0.7.0</version>
+  <version>0.8.0</version>
 </dependency>
 ```
 
@@ -52,10 +51,11 @@ Add the Spring Boot starter from Maven Central, or `agentspaces-agent` for plain
 
 ## Where to read next
 
-1. **[The developer guide](https://www.badmonkey.ai/agentspaces/developer-guide.html)**: agents, the frameworks, the Space API, discovery, capabilities, large data, peering, security, and the other languages, chapter by chapter.
+1. **[The developer guide](https://badmonkey.ai/agentspaces/developer-guide.html)**: agents, the frameworks, the Space API, discovery, capabilities, large data, peering, security, and the other languages, chapter by chapter.
 2. **[The examples](examples/)**: the numbered examples, one primitive each, from a first space to a database on a ref and a store for the fleet.
-3. **[The documents](docs/README.md)**: everything this README leaves out, one topic per document, each with the reader it is written for.
-4. **[The architecture guide](https://www.badmonkey.ai/agentspaces/architecture-guide.html)** and **[the workflow guide](https://www.badmonkey.ai/agentspaces/workflow-guide.html)**: how to size and shape a fleet, and the coordination patterns.
+3. **[The architecture guide](https://badmonkey.ai/agentspaces/architecture-guide.html)** and **[the workflow guide](https://badmonkey.ai/agentspaces/workflow-guide.html)**: how to size and shape a fleet, and the coordination patterns.
+4. **[The AgentSpaces packages map](https://badmonkey.ai/agentspaces/packages.html)**: every open package on one page, by layer and language, with its guides and repository.
+5. **[The documents](docs/README.md)**
 
 ## License
 

@@ -1684,6 +1684,21 @@ public final class Refs implements AutoCloseable {
             if (head == null) {
                 continue;
             }
+            // A reader that opens the ref after a head arrived never saw its WRITTEN event, so the head's inline
+            // delta is taken here (harness-file-history, 2026-12-28): the version loads without a fetch, as it does for
+            // a reader that was watching. Each node is verified against its CID; a node that is not is dropped.
+            PRef record = entry.value();
+            if (!held(head.root()) && record.nodes() != null && !record.nodes().isEmpty()
+                    && !state.ownEntries.contains(entry.entryId())) {
+                InlineDelta.Accepted accepted = InlineDelta.accept(store, record.root(), record.nodes());
+                if (accepted.stored() > 0) {
+                    deltasInline.incrementAndGet();
+                    bytesReceived.addAndGet(accepted.bytes());
+                }
+                if (accepted.dropped() > 0) {
+                    nodesDropped.addAndGet(accepted.dropped());
+                }
+            }
             live.add(head);
             roots.add(head.root());
         }

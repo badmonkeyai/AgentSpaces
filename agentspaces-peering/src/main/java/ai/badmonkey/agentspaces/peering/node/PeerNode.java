@@ -646,6 +646,10 @@ public final class PeerNode implements AutoCloseable {
     private final boolean retirement;
     private final boolean postRetirement;
     private final long retireAfterMillis;
+    /** The first wait before a node whose seed link is not its first seed dials the first again (fail-back). */
+    private final long failBackAfterMillis;
+    private final AtomicLong failBackDials = new AtomicLong();
+    private final AtomicLong failBacks = new AtomicLong();
     private final RetirementList retirementList;
     /** How soon after a loss a lost member is first tried; also the redial table's first wait ({@link SeedRedial}). */
     static final long LOST_RETRY_INTERVAL_MILLIS = 5_000L;
@@ -1585,6 +1589,7 @@ public final class PeerNode implements AutoCloseable {
         this.retirement = builder.retirement;
         this.postRetirement = builder.postRetirement;
         this.retireAfterMillis = builder.retireAfter.toMillis();
+        this.failBackAfterMillis = builder.failBackAfter.toMillis();
         this.retirementList = new RetirementList(builder.stateDirectory, RetirementList.DEFAULT_BOUND);
         this.relayPolicy = builder.relayPolicy;
         this.relayOffload = builder.relayOffload;
@@ -1804,6 +1809,7 @@ public final class PeerNode implements AutoCloseable {
         private boolean retirement = true;
         private boolean postRetirement;
         private Duration retireAfter = Duration.ofMillis(RETIRE_AFTER_MILLIS);
+        private Duration failBackAfter = Duration.ofSeconds(30);
         private RelayPolicy relayPolicy = RelayPolicy.ALLOW;
         private RelayOffload relayOffload = RelayOffload.defaults();
         private int maxPathHops = 4;
@@ -1839,6 +1845,21 @@ public final class PeerNode implements AutoCloseable {
          */
         public Builder retirement(boolean on) {
             this.retirement = on;
+            return this;
+        }
+
+        /**
+         * How long after its seed link went to a seed other than its first this node dials the first seed again
+         * (default 30 s); each miss doubles the wait, up to 5 minutes (fail-back, owner decision 2026-12-28).
+         *
+         * @param after the first wait
+         * @return this builder
+         */
+        public Builder failBackAfter(Duration after) {
+            if (after == null || after.isNegative() || after.isZero()) {
+                throw new IllegalArgumentException("failBackAfter must be positive: " + after);
+            }
+            this.failBackAfter = after;
             return this;
         }
 
@@ -3961,6 +3982,11 @@ public final class PeerNode implements AutoCloseable {
                 }
             }
             adoptLateSeed(st);
+            if (!empty && st.round == null) {
+                failBack(runtime, st, mono);
+            } else {
+                st.failbackDueMillis = -1; // with nobody in view the rounds dial the seeds in list order
+            }
             if (empty && st.round == null && st.nextRoundMillis == Long.MAX_VALUE && st.seedKey != null
                     && !introLinks.containsKey(st.seedKey) && hasSeedsToDial(runtime.id())) {
                 // A round won while the view stayed empty: a seed answered on its link (any verified frame wins a round)
@@ -4234,6 +4260,95 @@ public final class PeerNode implements AutoCloseable {
         st.lastRoundLinks.clear();
     }
 
+    /** The first of a group's seeds this node can dial, in list order, or null. */
+    private PeerAdvertisement.Endpoint firstSeed(GroupId groupId) {
+        for (PeerAdvertisement.Endpoint seed : byPriority(groupSeeds.getOrDefault(groupId, List.of()))) {
+            if (dialableEndpoint(seed)) {
+                return seed;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Fail-back (owner decision 2026-12-28, the Rust client's {@code failback.rs}): while somebody is in view and the
+     * seed link is not the first seed (a fail-over went to a later seed, or the first seed's member left the view), the
+     * first seed becomes the seed link again as soon as it answers. A link this node holds to the member at its address
+     * answers at once; otherwise the first seed is dialled {@link Builder#failBackAfter} after the stretch began and
+     * again after twice the last wait on each miss, up to {@link SeedRedial#FAILBACK_MOST_MILLIS}. The seed link decides
+     * whose {@code DIGEST} a dial-only node answers whole, whom a wake PINGs first, and which silent link fails over
+     * at once; so without this, a node whose first seed restarted kept a dashboard or console as its seed for good, and
+     * the first seed's pulls drew only displaced claims. The other seed's link stays: a Java node keeps a link to each
+     * member it talks to. Under the redial's lock.
+     */
+    private void failBack(GroupRuntime runtime, SeedRedial st, long mono) {
+        PeerAdvertisement.Endpoint first = firstSeed(runtime.id());
+        String key = first == null ? null : SeedRedial.key(first);
+        if (first == null || key.equals(st.seedKey) && st.seedPeer != null) {
+            st.failbackDueMillis = -1;
+            st.failbackWaitMillis = -1;
+            st.failbackLink = null;
+            return;
+        }
+        PeerId member = memberAt(runtime, first);
+        if (member == null && st.failbackLink != null) {
+            DialedLink link = dialedLinks.get(st.failbackLink);
+            if (link == null) {
+                st.failbackLink = null; // closed unanswered
+            } else if (link.heardMillis >= 0 && link.peer != null) {
+                member = link.peer;
+            }
+        }
+        if (member != null) {
+            String was = st.seedKey;
+            st.seedKey = key;
+            st.seedPeer = member;
+            st.failbackDueMillis = -1;
+            st.failbackWaitMillis = -1;
+            st.failbackLink = null;
+            failBacks.incrementAndGet();
+            PeerId seed = member;
+            LOG.log(System.Logger.Level.INFO, () -> "group " + runtime.id().value() + ": the first seed " + key
+                    + " answers again as " + seed.display() + "; it is the seed link again"
+                    + (was == null ? "" : " (was " + was + ")"));
+            return;
+        }
+        if (st.failbackWaitMillis < 0) {
+            st.failbackWaitMillis = failBackAfterMillis;
+        }
+        if (st.failbackDueMillis < 0) {
+            st.failbackDueMillis = mono + st.failbackWaitMillis;
+            return;
+        }
+        if (mono < st.failbackDueMillis) {
+            return;
+        }
+        failBackDials.incrementAndGet();
+        st.failbackWaitMillis = Math.min(st.failbackWaitMillis * 2,
+                Math.max(SeedRedial.FAILBACK_MOST_MILLIS, failBackAfterMillis));
+        st.failbackDueMillis = mono + st.failbackWaitMillis;
+        GroupId groupId = runtime.id();
+        if (dialsOffLoop()) {
+            time.schedule(Duration.ZERO, () -> {
+                TransportConnection connection = introduceOn(groupId, first, true, false);
+                synchronized (st.lock) {
+                    st.failbackLink = connection;
+                }
+                GroupParticipants gp = participants.get(groupId);
+                if (gp != null) {
+                    gp.lost.wake();
+                }
+            });
+        } else {
+            st.failbackLink = introduceOn(groupId, first, true, false);
+        }
+    }
+
+    /** Fail-back dials of the first seed, and the times it became the seed link again; package-private, for tests. */
+    long[] failBackCounts() {
+        return new long[] {failBackDials.get(), failBacks.get()};
+    }
+
     /** A seed that answered after its round ended still names the seed link. Under the redial's lock. */
     private void adoptLateSeed(SeedRedial st) {
         if (st.round != null || st.seedPeer != null || st.lastRoundLinks.isEmpty()) {
@@ -4320,6 +4435,15 @@ public final class PeerNode implements AutoCloseable {
      * @return the link, or null when the endpoint has no transport here or the dial failed
      */
     private TransportConnection introduceOn(GroupId groupId, PeerAdvertisement.Endpoint seed, boolean seedRound) {
+        return introduceOn(groupId, seed, seedRound, seedRound);
+    }
+
+    /**
+     * {@link #introduceOn(GroupId, PeerAdvertisement.Endpoint, boolean)}, counted among the rounds' seed dials only
+     * when {@code roundDial}: a fail-back dial wakes the redial on its answer as a round's does, and counts apart.
+     */
+    private TransportConnection introduceOn(GroupId groupId, PeerAdvertisement.Endpoint seed, boolean seedRound,
+                                            boolean roundDial) {
         Transport transport = transports.get(seed.transport());
         if (loop.closed() || !groups.containsKey(groupId)) {
             return null; // a dial that ran off the loop after the node closed or left the group
@@ -4335,7 +4459,7 @@ public final class PeerNode implements AutoCloseable {
         if (previous != null && !connections.containsValue(previous) && introLinks.remove(key, previous)) {
             previous.close();
         }
-        if (seedRound) {
+        if (roundDial) {
             seedDials.incrementAndGet();
         }
         try {
@@ -5624,7 +5748,10 @@ public final class PeerNode implements AutoCloseable {
             if (round != null) {
                 return lastStartWaits(round) ? round.lastStartMillis + SeedRedial.STAGGER_MILLIS : Long.MAX_VALUE;
             }
-            return st.linkSinceMillis < 0 ? Math.min(st.nextRoundMillis, st.admitDeadline()) : Long.MAX_VALUE;
+            if (st.linkSinceMillis < 0) {
+                return Math.min(st.nextRoundMillis, st.admitDeadline());
+            }
+            return st.failbackDueMillis >= 0 ? st.failbackDueMillis : Long.MAX_VALUE; // fail-back, while linked
         }
     }
 

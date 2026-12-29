@@ -1,6 +1,4 @@
-# Version 0.4.0 Capabilities
-
-Written for: Java developers who build with AgentSpaces.
+# Capabilities
 
 Every specification layer (0 through 4) has a working implementation, and every clause the specification does not mark as planned has a pinning test.
 
@@ -22,9 +20,7 @@ Every specification layer (0 through 4) has a working implementation, and every 
 - QUIC (RFC 9000).
 - An opt-in multicast bootstrap beacon for LANs.
 - DTLS 1.2 (RFC 6347) with Connection ID (RFC 9146), on BouncyCastle, pure Java (`agentspaces-transport-dtls`).
-- Roadmap: WebSocket support
-
-The transport layer is pluggable, so more options can be built over time, including different strategies for initial bootstrap of the P2P network. The multicast option has linits in practice. In the past, we had well known sites for peers to bootstrap from, DHCP options that reference bootstrap locations, etc. We didn't want to prescribe one of these, but leave it open for adopters to build to their network architecture.
+- WebSocket, plain or over TLS (`agentspaces-transport-http`).
 
 **Discovery**
 

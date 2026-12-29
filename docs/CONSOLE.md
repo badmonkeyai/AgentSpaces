@@ -129,20 +129,20 @@ key is a future hardening, not a wire change to the entries themselves.
 
 **The commands.** Three come built in and one is open-ended. `dispatch`
 writes an application-typed entry into a space (through a `ConsoleCommand`)
-and tracks it so `cancel` can withdraw it later — the console can only cancel
+and tracks it so `cancel` can withdraw it later. The console can only cancel
 entries it wrote, because removal is issuer-signed (SPEC §11a.4), so a foreign
 entry cannot be cancelled from here. A directive broadcast writes a
 `Directive` (PAUSE, RESUME, DRAIN, for a named worker or `*`) into the control
 space; workers honor it through a `DirectiveGate` they attach to that space
 and consult before taking work. And the `ConsoleCommand` SPI (the command-side
 sibling of `ConsolePanel`) lets an application register its own typed
-operator actions — key rotation, capability invocations, custom fleet
-actions — each rendered as a form on the UI from the command's declared
+operator actions (key rotation, capability invocations, custom fleet
+actions), each rendered as a form on the UI from the command's declared
 fields.
 
 **The audit log.** Every command becomes a signed, leased entry: dispatched
 tasks and directives land in their spaces, and, when an audit space is
-configured, a `C2Record` lands there too — so the fabric itself is the durable,
+configured, a `C2Record` lands there too, so the fabric itself is the durable,
 attributable command ledger. Commands also appear in the console's activity
 stream (kind `command`), so an operator watching the feed sees C2 actions
 alongside fleet activity.

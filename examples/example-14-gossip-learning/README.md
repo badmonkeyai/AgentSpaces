@@ -80,31 +80,12 @@ mvn -q -pl examples/example-14-gossip-learning test
 
 ## Next steps
 
-- **Learn something real.** `GossipLearning` wraps the default
-  `WeightAveraging` model, which suits any parameter vector: linear and logistic
-  regression weights, small neural network parameters, or embedding centroids.
-  For anything else (bandit statistics, sketches, bid policies), implement the
-  `MergeableModel` SPI, whose `merge` must be commutative so both sides of an
-  exchange agree, and run it through a `GossipLearner`. Larger models travel
-  content-addressed, and `endEpoch(epoch, evaluate)` produces per-epoch
-  `Evaluation`s so the fleet can see whether the merged model improves.
-- **Federate across sites.** Combine this example with
-  [example 06](../example-06-wan-rendezvous/README.md): sites that cannot share
-  raw data (hospitals, branches, devices at the edge) can still converge on a
-  shared model, with only weights crossing the WAN.
-- **Close the loop with the other capabilities.** Use `aggregate`
-  ([example 05](../example-05-quorum/README.md)) to sense the fleet's average
-  validation loss, and a `vote` to decide when a merged model is good enough to
-  promote.
-- **Where LLMs fit.** Gossip learning suits small, mergeable models that sit
-  beside an LLM agent: a router that learns which model tier answers a task type
-  best, a cost or latency predictor behind an auction `@BidFunction`
-  ([example 04](../example-04-auction/README.md)), or a relevance model over
-  Spring AI embeddings. Each agent improves from the whole fleet's experience
-  without a central training service.
-- **Spring Boot.** `agentspaces.capabilities.gossip-learn=true` wires the default
-  weight-averaging learner into every group; it defaults off because a learner
-  needs a model.
+- **Federate across sites.** With [example 06](../example-06-wan-rendezvous/README.md),
+  sites that cannot share raw data converge on a shared model, with only weights
+  crossing the WAN.
+- **Close the loop.** Use `aggregate` and a `vote`
+  ([example 05](../example-05-quorum/README.md)) to sense the fleet's validation
+  loss and decide when a merged model is good enough to promote.
 - **Read the design.** SPEC §8 in [agentspaces-spec](https://github.com/badmonkeyai/agentspaces-spec)
-  specifies the offer/accept exchange, content addressing, and epoch
+  specifies the offer and accept exchange, content addressing, and epoch
   evaluations.

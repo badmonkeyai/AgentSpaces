@@ -119,26 +119,11 @@ mvn -q -pl examples/example-13-signed-agents test
 
 ## Next steps
 
+- **Audit agent actions end to end.** An auditor can prove which agent confirmed a
+  payment ([example 12](../example-12-exactly-once-desk/README.md)) or which
+  extractor produced a filed reading ([example 08](../example-08-intake-fleet/README.md)).
+- **Count votes per agent.** [Example 05](../example-05-quorum/README.md)'s council
+  counts one vote per granted agent on a single peer.
 - **Turn it on with one property.** Under Spring Boot,
   `agentspaces.identity.agent-keys=subordinate` gives every bound agent its own
-  certified key, with no change to any agent class.
-- **Grant per agent.** Grant lists under `agentspaces.security.grants.*` accept
-  AgentIDs (`peer/localName`) as well as PeerIDs. An AgentID grant puts the
-  operation at AGENT granularity, which is how example 05's council counts one
-  vote per granted agent on a single peer.
-- **Audit agent actions end to end.** Take claims, ballots, and completions made
-  through a subordinate identity carry the agent's attestation too, so an
-  auditor can prove which agent confirmed a payment ([example 12](../example-12-exactly-once-desk/README.md))
-  or which extractor produced a filed reading ([example 08](../example-08-intake-fleet/README.md)).
-  For a fleet of LLM agents, this answers "which agent made this decision?"
-  from the space alone; put the model name in the result record if the audit
-  also needs to know which model the agent used.
-- **Tie agents to your identity provider.** The `MTLS_OIDC` and `ZERO_TRUST`
-  profiles bind each peer to an identity-provider JWT whose scopes decide what
-  it may do. Under those profiles the OIDC authorizer speaks at PEER granularity,
-  and every agent on the peer inherits its token's scopes (SPEC §11).
-- **Embabel.** An Embabel `@Agent` that also carries `@SpaceTake` or
-  `@SpaceNotify` methods binds through the space binder, so under
-  `agent-keys=subordinate` its takes and writes sign with its own key. The cards
-  the extension adopts for plain `@Agent` beans (`AgentBinder.adopt`) publish
-  under the peer's identity.
+  certified key ([starter README](../../agentspaces-spring-boot-starter/README.md)).

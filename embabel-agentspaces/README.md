@@ -22,15 +22,14 @@ with no Embabel artifact and activates only when Embabel is on the application c
 
 ## Notes
 
-- The Party Bus (`agentspaces-partybus/` at the workspace root) is the largest consumer: its
+- The [Party Bus](https://github.com/badmonkeyai/agentspaces-partybus) is the largest consumer: its
   planner finds the fleet's scouts as planner actions through this bridge.
 - Embabel's default platform replaces an agent deployed under the same name, so each generation
   replaces the last; when every fleet action lapses the deployer deploys a vacant generation, and it
   reads the platform back after each deploy (`generationsRetained()` counts a platform that kept more
   than one). `AgentPlatform` itself has no undeploy.
-- The second generation of the bridge (2026-11-12) is designed in
-  `reviews/embabel-agentspaces-review-2026-11-12.md` §7, one subsection per change, with the properties
-  under `agentspaces.embabel` that keep the earlier behaviour (`card-name`, `serve-actions`,
+- The second generation of the bridge (2026-11-12) keeps the earlier behaviour under properties
+  of `agentspaces.embabel` (`card-name`, `serve-actions`,
   `advertise-unserved`, `remote-action-retry`, `on-timeout`, `groups`, `take-mode`).
 - Large planner inputs and outputs (SPEC v0.1.23 §7.1): with
   `agentspaces.content.enabled=true` on the host, a `@SpaceTake` input or a result a remote action

@@ -1,7 +1,7 @@
 # agentspaces-spoilers
 
 Test only. Never deployed, not in the BOM, and no shipped module may depend on it (a guard test fails the build if one
-does). It is the Java harness of `srad/spoiler-peers.md`: a spoiler is a real member whose traffic follows a script, so
+does). It is the Java harness for spoiler peers: a spoiler is a real member whose traffic follows a script, so
 a race that load found at a rate reproduces every run.
 
 ## Writing a scenario

@@ -1,7 +1,7 @@
 # integration-tests
 
-`core-it` is in the core reactor: reactor-wide checks of the core (`srad/agentspaces-event-loop.md`). Today it holds
-`IdleCostIT`, the idle-cost harness (EL-M-01): groups of real peers, one JVM each, on TCP with the starter's defaults,
+`core-it` is in the core reactor: reactor-wide checks of the core. Today it holds
+`IdleCostIT`, the idle-cost harness: groups of real peers, one JVM each, on TCP with the starter's defaults,
 recording idle CPU, wakes, lateness, keepalive frames, detection and newcomer times in the measurements store. It runs
 only when asked, one shape per run:
 

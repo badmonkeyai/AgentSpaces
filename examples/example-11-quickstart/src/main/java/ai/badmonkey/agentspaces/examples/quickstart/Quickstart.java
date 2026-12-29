@@ -43,7 +43,7 @@ import java.util.List;
 /**
  * Example 11: the gentlest possible start. Two plain classes become a two-peer
  * fleet: a worker that takes orders and ships them, and an auditor that reacts
- * to every shipment with a receipt — choreography in one returning method. No
+ * to every shipment with a receipt: choreography in one returning method. No
  * space names appear anywhere (the group's sole space is inferred), durations
  * read like Spring properties ({@code "10m"}), a {@code @SpaceRef} field gives
  * the worker a handle for a mid-work progress entry, and the whole fleet is

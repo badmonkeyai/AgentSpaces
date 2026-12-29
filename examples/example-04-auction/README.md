@@ -11,7 +11,7 @@ Examples 02 and 03 used LEASE_RACE, where the first claim wins. This example
 changes one builder call, `.strategy(ConflictStrategyType.AUCTION)`, and adds
 one annotated method per worker.
 
-Narrative walk-through: [examples guide, example 04](../examples-guide.html#ex-04).
+The [examples chapter of the developer guide](https://badmonkey.ai/agentspaces/developer-guide-examples.html#ex-numbered) places this example among the others.
 
 ## What it demonstrates
 
@@ -91,19 +91,9 @@ mvn -q -pl examples/example-04-auction test
 
 ## Next steps
 
-- **Price real models.** Put a Spring AI `ChatClient` behind each worker, one
-  per provider or model tier, and compute the bid from the provider's token
-  price and an estimate of the prompt's size. The space then routes each task to
-  the cheapest model that is willing to take it, and adding a provider means
-  starting one more peer.
 - **See it at scale.** The [code-migration example app](https://github.com/badmonkeyai/agentspaces-example-apps/blob/main/agentspaces-code-fleet/README.md)
   allocates repository issues by AUCTION across specialist and generalist coding
-  agents, then reviews the changes under LEASE_RACE in a second space. The
-  [Party Bus](https://github.com/badmonkeyai/agentspaces-partybus) auctions each day of a trip
-  among activity planners.
-- **Spring Boot.** Set `strategy: AUCTION` on the space under
-  `agentspaces.groups[].spaces[]`; any bean with a `@BidFunction` method enrolls
-  automatically.
+  agents, then reviews the changes under LEASE_RACE in a second space.
 - **Decide together instead of bidding.** [Example 05](../example-05-quorum/README.md)
   moves from allocation to collective decisions with the aggregate and vote
   capabilities.

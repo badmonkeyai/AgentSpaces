@@ -14,7 +14,7 @@ Every agent is an annotated plain object bound through the `AgentSpaces`
 facade, and the `Voter` and `Auditor` agents hold a `@SpaceRef` so they can
 read the candidates mid-method.
 
-Narrative walk-through: [examples guide, example 08](../examples-guide.html#ex-08).
+The [examples chapter of the developer guide](https://badmonkey.ai/agentspaces/developer-guide-examples.html#ex-numbered) places this example among the others.
 
 ## What it demonstrates
 
@@ -107,23 +107,11 @@ mvn -q -pl examples/example-08-intake-fleet test
 
 ## Next steps
 
-- **Use real extractors.** Each extractor is a natural home for a different
-  model: a Spring AI `ChatClient` over a vision-capable model with
-  `.entity(ExtractionCandidate.class)` for structured output, a traditional OCR
-  engine, and a small local model, all racing on the same scan. The vote then
-  becomes an ensemble decision, and a disagreement can route to a human.
-- **Carry the real image.** Entries larger than 64 KiB travel content-addressed
-  (by CID) over the block exchange, and the space replicates only the record. The
+- **Build it at full size.** The
   [document intake example app](https://github.com/badmonkeyai/agentspaces-example-apps/blob/main/agentspaces-intake-fleet/README.md)
-  builds this pipeline at full size, with page images by CID, per-field
-  adjudication, a human review queue, and evidence counted per authenticated member.
+  carries page images by CID, adjudicates per field, and adds a human review queue.
 - **Make the chain provable per agent.** With subordinate keys
-  ([example 13](../example-13-signed-agents/README.md)), every candidate and
-  ballot reads as `AGENT_ATTESTED`, so the provenance names the extractor that
-  signed each reading rather than only its host peer.
-- **Embabel.** An Embabel `@Agent` can own a stage: its planner can run
-  "classify, extract, validate" inside the extractor, while the space carries the
-  result to the voters.
+  ([example 13](../example-13-signed-agents/README.md)), the provenance names the
+  extractor that signed each reading.
 - **Watch it run.** [Example 09](../example-09-fleet-console/README.md) serves a
-  console that shows queue depth, work in progress, and per-worker attribution
-  from the same replicated state.
+  console that shows queue depth, work in progress, and per-worker attribution.

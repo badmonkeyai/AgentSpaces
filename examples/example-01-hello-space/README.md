@@ -11,7 +11,7 @@ five verbs of the space API (`write`, `read`, `take`, `complete`, `notify`) and
 the lease, so that every later example reads as "the same verbs, over more
 machines".
 
-Narrative walk-through: [examples guide, example 01](../examples-guide.html#ex-01).
+The [examples chapter of the developer guide](https://badmonkey.ai/agentspaces/developer-guide-examples.html#ex-numbered) places this example among the others.
 
 ## What it demonstrates
 
@@ -105,13 +105,7 @@ capability, or binder that accepts an `InstantSource` can be driven the same way
   this exact flow across three peers over TCP, with `ReplicatedSpace` in place of
   `LocalSpace` and no other change to the verbs.
 - **Stop writing the loop.** [Example 11](../example-11-quickstart/README.md)
-  replaces the hand-written take and complete with one `@SpaceTake` method on a
-  plain class, and the binder owns the loop, the lease, and the retry.
-- **Put a model behind the worker.** The worker's body is where the model call
-  goes. With Spring AI, inject a `ChatClient` and return
-  `chat.prompt().user(task.topic()).call().entity(Finding.class)`; the space only
-  sees the `Finding` record. With Embabel, the same method becomes an `@Action`
-  on an `@Agent`, and the planner runs inside the worker while the space
-  distributes work between workers.
-- **Learn the full API.** The [developer guide](../developer-guide.html#space-api)
+  replaces the hand-written take and complete with one `@SpaceTake` method, and
+  the binder owns the loop, the lease, and the retry.
+- **Learn the full API.** The [developer guide](https://badmonkey.ai/agentspaces/developer-guide-space-api.html#space-api)
   covers every verb, template matcher, lease rule, and builder option.

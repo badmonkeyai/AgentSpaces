@@ -14,7 +14,7 @@ recovery. It then demonstrates command and control: an operator pauses a
 worker, dispatches a task that waits in the queue, and resumes the worker,
 all through a control space under the console peer's signed identity.
 
-Narrative walk-through: [examples guide, example 09](../examples-guide.html#ex-09).
+The [examples chapter of the developer guide](https://badmonkey.ai/agentspaces/developer-guide-examples.html#ex-numbered) places this example among the others.
 Console trust model and API reference: [docs/CONSOLE.md](../../docs/CONSOLE.md).
 
 ## What it demonstrates
@@ -122,23 +122,9 @@ mvn -q -pl examples/example-09-fleet-console test
 
 ## Next steps
 
-- **Turn it on with two properties.** Under Spring Boot, none of this assembly
-  appears. `agentspaces.console.enabled=true` and `agentspaces.console.port`
-  serve the same console; `agentspaces.console.command.enabled=true` with a token
-  (or `security.oidc.*` for JWT operators) turns on command and control. A
-  `ConsoleViewCustomizer` bean supplies worker attribution, and every
-  `ConsolePanel` or `ConsoleCommand` bean appears automatically. The
-  [starter README](../../agentspaces-spring-boot-starter/README.md) shows each one.
-- **Show what your agents know.** A panel is the cheapest way to show
-  domain state in the console: an Embabel agent's current plan, the model spend a Spring AI
-  advisor has counted, or the tally of an open vote, each as one JSON document.
-- **Export to your existing tools.** The HAL+JSON API and the SSE stream are the
-  integration points for dashboards and for an OpenTelemetry bridge, so the
-  console complements the observability stack you already run.
-- **Put the fleet behind operators you already trust.** Under the `MTLS_OIDC`
-  profile, the command routes validate the operator's JWT against your identity
-  provider and require the `aspace:console:operate` scope, and
-  `agentspaces.security.grants.directive-issuer` limits which peers workers obey.
-- **See a busy console.** The [Party Bus](https://github.com/badmonkeyai/agentspaces-partybus)
-  runs thirty-four agents under one console through a simulated week; its
-  `fleet/Turret.java` registers domain `ConsolePanel`s over the same server.
+- **Turn it on with two properties.** Under Spring Boot,
+  `agentspaces.console.enabled=true` and `agentspaces.console.port` serve the same
+  console; the [starter README](../../agentspaces-spring-boot-starter/README.md)
+  shows the command, panel, and customizer beans.
+- **Read the console guide.** [CONSOLE.md](../../docs/CONSOLE.md) covers its three surfaces,
+  extending it, and command and control.

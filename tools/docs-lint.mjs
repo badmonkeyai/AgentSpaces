@@ -200,15 +200,109 @@ function words(text) {
   return text.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
 }
 
+// The version check: an install snippet in the README or docs/ names the repository's own current version. The version
+// is read from pom.xml (the project's, else its parent's), build.gradle or gradle.properties, package.json, build.clj
+// or deps.edn; the snippets checked are those of the repository's Maven group (ai.badmonkey.agentspaces when no pom
+// names one) and its @agentspaces npm packages. CHANGELOG.md and docs/records/ keep the versions they record.
+let own = null;
+
+function ownVersion(repo) {
+  const read = (name) => (existsSync(join(repo, name)) ? readFileSync(join(repo, name), "utf8") : null);
+  const pom = read("pom.xml");
+  // the project's own coordinates sit before its properties, dependencies, build and modules
+  const top = pom && pom.split(/<(?:properties|dependencies|dependencyManagement|build|modules|profiles)>/)[0];
+  const group = top && /<groupId>([^<]+)<\/groupId>/.exec(top.replace(/<parent>[\s\S]*?<\/parent>/, ""));
+  const found = (top && (/<version>(\d[^<]*)<\/version>/.exec(top.replace(/<parent>[\s\S]*?<\/parent>/, ""))
+      ?? /<parent>[\s\S]*?<version>(\d[^<]*)<\/version>/.exec(top)))
+    ?? /^\s*version\s*=?\s*['"](\d[^'"]*)['"]/m.exec(read("build.gradle") ?? "")
+    ?? /^\s*(?:version|projectVersion)\s*=\s*(\d\S*)/m.exec(read("gradle.properties") ?? "")
+    ?? /"version"\s*:\s*"(\d[^"]*)"/.exec(read("package.json") ?? "")
+    ?? /\(def version "(\d[^"]*)"\)/.exec(read("build.clj") ?? "")
+    ?? /ai\.badmonkey\.agentspaces\/[\w.-]+\s*\{[^}]*:mvn\/version\s+"(\d[^"]*)"/.exec(read("deps.edn") ?? "");
+  return found ? { version: found[1], group: group ? group[1] : "ai.badmonkey.agentspaces" } : null;
+}
+
+function checkVersions(file, text, shown) {
+  if (!own || basename(file) === "CHANGELOG.md" || shown.split(sep).join("/").startsWith("docs/records/")) return;
+  const g = own.group.replace(/\./g, "\\.");
+  const forms = [
+    new RegExp(`['"\`]${g}:[\\w.-]+:(\\d[^'"\`@:\\s]*)['"\`]`, "g"),
+    new RegExp(`\\bid[ (]+['"]${g}[\\w.-]*['"]\\)?\\s+version\\s*\\(?['"](\\d[^'"]*)['"]`, "g"),
+    new RegExp(`\\b${g}/[\\w.-]+\\s*\\{[^}]*:mvn/version\\s+"(\\d[^"]*)"`, "g"),
+    /"@agentspaces\/[\w.-]+"\s*:\s*"[\^~]?(\d[^"]*)"/g,
+  ];
+  let ours = false;
+  text.split("\n").forEach((line, i) => {
+    const found = [];
+    for (const m of line.matchAll(/<groupId>([^<]*)<\/groupId>|<version>([^<]*)<\/version>|<\/(?:dependency|plugin|parent|extension)>|<agentspaces[\w.-]*\.version>([^<]*)</g)) {
+      if (m[1] !== undefined) ours = m[1].trim() === own.group;
+      else if (m[2] !== undefined) { if (ours) found.push(m[2].trim()); }
+      else if (m[3] !== undefined) found.push(m[3].trim());
+      else ours = false;
+    }
+    for (const form of forms) for (const m of line.matchAll(form)) found.push(m[1]);
+    for (const v of found) {
+      if (/^\d/.test(v) && v !== own.version) problem(shown, i + 1, `version ${v} in an install snippet; this repository is at ${own.version}`);
+    }
+  });
+}
+
+// The framework check: a README that names a framework version in its prose ("Spring Boot 4.2", "Spring AI 2.1.0") names
+// the one its build file holds. The version comes from a pom.xml property or a gradle.properties key; a framework the
+// build file does not name is not checked. A shorter version passes when the build's starts with it ("Spring Boot 4"
+// for 4.2.0, "LangChain4j 1.x" for 1.24.1); a different one, or a qualifier the build lacks ("2.1.0-RC2"), fails.
+// Java, Node, Python and Ruby are not checked: a README names the runtime a reader needs, while a build file holds a
+// compile target or a range, and the two cannot be compared reliably.
+const FRAMEWORKS = [
+  { name: "Spring Boot", pom: "spring-boot.version", gradle: "springBootVersion" },
+  { name: "Spring AI", pom: "spring-ai.version", gradle: "springAiVersion" },
+  { name: "Micronaut", pom: "micronaut.version", gradle: "micronautVersion" },
+  { name: "LangChain4j", pom: "langchain4j.version", gradle: "langchain4jVersion" },
+  { name: "Groovy", pom: "groovy.version", gradle: "groovyVersion" },
+  { name: "Grails", pom: "grails.version", gradle: "grailsVersion" },
+];
+
+function frameworkVersions(repo) {
+  const read = (name) => (existsSync(join(repo, name)) ? readFileSync(join(repo, name), "utf8") : "");
+  const pom = read("pom.xml");
+  const gradle = read("gradle.properties");
+  const found = new Map();
+  for (const f of FRAMEWORKS) {
+    const p = new RegExp(`<${f.pom.replace(/\./g, "\\.")}>\\s*(\\d[^<$\\s]*)\\s*<`).exec(pom);
+    const g = new RegExp(`^\\s*${f.gradle}\\s*=\\s*(\\d\\S*)`, "m").exec(gradle);
+    if (p) found.set(f.name, { version: p[1], source: `pom.xml ${f.pom}` });
+    else if (g) found.set(f.name, { version: g[1], source: `gradle.properties ${f.gradle}` });
+  }
+  return found;
+}
+
+function checkFrameworks(repo, rows, shown) {
+  const build = frameworkVersions(repo);
+  if (!build.size) return;
+  rows.forEach(({ line, code }, i) => {
+    if (code) return;
+    for (const [name, { version, source }] of build) {
+      const mention = new RegExp(`\\b${name}\\s+\`?(\\d+(?:\\.(?:\\d+|x))*(?:-[A-Za-z0-9]+(?:\\.[A-Za-z0-9]+)*)?)\`?`, "g");
+      for (const m of line.matchAll(mention)) {
+        const v = m[1];
+        const ok = v === version || version.startsWith(`${v}.`) || (v.endsWith(".x") && version.startsWith(v.slice(0, -1)));
+        if (!ok) problem(shown, i + 1, `${name} ${v} here; the build file says ${version} (${source})`);
+      }
+    }
+  });
+}
+
 function lintDocument(file, root, fix) {
   let text = readFileSync(file, "utf8");
   const shown = relative(root, file);
   const head = text.split("\n").slice(0, 6);
+  checkVersions(file, text, shown);
   if (!purpose(text.split("\n"))) {
     problem(shown, 1, `no purpose statement: the first paragraph under the title says in a sentence (${PURPOSE_WORDS} words or more) what this document is and why it exists`);
   }
   const lines = text.split("\n").length;
-  if (lines > TOC_AFTER && !head.some((l) => GENERATED.test(l))) {
+  // the lint's own TOC marker says "generated by" too; it does not make the document a generated one
+  if (lines > TOC_AFTER && !head.some((l) => GENERATED.test(l) && !l.startsWith(TOC_OPEN))) {
     const start = text.indexOf(TOC_OPEN);
     const end = text.indexOf(TOC_CLOSE);
     const body = start >= 0 && end > start ? text.slice(0, start) + text.slice(end + TOC_CLOSE.length) : text;
@@ -242,6 +336,7 @@ function lintReadme(repo, fix) {
     return;
   }
   const text = readFileSync(file, "utf8");
+  checkVersions(file, text, shown);
   const rows = scan(text);
   if (rows.length > README_LINES) problem(shown, rows.length, `${rows.length} lines, over the budget of ${README_LINES}`);
   const words = rows.filter((r) => !r.code).map((r) => r.line).join(" ").split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
@@ -265,6 +360,21 @@ function lintReadme(repo, fix) {
     if (at >= 0) next = Math.max(next, at + 1);
   }
   if (next < SECTIONS.length) problem(shown, rows.length, `missing sections at the end: ${SECTIONS.slice(next).map((s) => s.name).join(", ")}`);
+  // the site link: "Where to read next" sends a reader to the public guide, https://badmonkey.ai/agentspaces/ (the latest
+  // release); a private repository, whose License section reserves all rights, has no public page to link
+  const sectionOf = (title) => {
+    const at = headings.findIndex((h) => h.title === title);
+    if (at < 0) return null;
+    const end = (headings[at + 1]?.line ?? rows.length + 1) - 1;
+    return { line: headings[at].line, text: rows.slice(headings[at].line, end).filter((r) => !r.code).map((r) => r.line).join("\n") };
+  };
+  const where = sectionOf("Where to read next");
+  const license = sectionOf("License") ?? sectionOf("Licence");
+  if (where && !/all rights reserved/i.test(license?.text ?? "")
+      && !/(?:\]\(\s*<?|href=")https:\/\/badmonkey\.ai\/agentspaces\//.test(where.text.replace(/`[^`]*`/g, ""))) {
+    problem(shown, where.line, `"Where to read next" has no link to the site: add one starting with https://badmonkey.ai/agentspaces/`);
+  }
+  checkFrameworks(repo, rows, shown);
   const quick = headings.find((h) => SECTIONS[0].test(h.title));
   if (quick && quick.line > FIRST_SCREEN) problem(shown, quick.line, `the quick start begins on line ${quick.line}, past the first screen (${FIRST_SCREEN})`);
   headings.forEach((h, i) => {
@@ -334,6 +444,7 @@ if (args[0] === "--links") {
 } else {
   const fix = args.includes("--fix");
   const repo = resolve(args.filter((a) => a !== "--fix")[0] ?? ".");
+  own = ownVersion(repo);
   lintReadme(repo, fix);
   lintDocsFolder(repo, fix);
 }

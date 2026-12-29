@@ -105,6 +105,18 @@ final class SeedRedial {
     /** The last round's links, kept past its end so a late answer still names the seed link. */
     final Map<TransportConnection, String> lastRoundLinks = new LinkedHashMap<>();
 
+    /** The longest wait between two fail-back dials of the first seed that it did not answer. */
+    static final long FAILBACK_MOST_MILLIS = 300_000;
+    /**
+     * When the next fail-back dial of the first seed is due, on the local base, or -1 while none is armed: armed while
+     * somebody is in view and the seed link is not the first seed (owner decision 2026-12-28).
+     */
+    long failbackDueMillis = -1;
+    /** The wait before the next fail-back dial: the node's first wait, doubled on each miss up to the most. */
+    long failbackWaitMillis = -1;
+    /** The link the last fail-back dial opened to the first seed, waiting for its answer, or null. */
+    TransportConnection failbackLink;
+
     /** One round of seed dials. */
     static final class Round {
         final List<PeerAdvertisement.Endpoint> order;

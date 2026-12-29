@@ -596,6 +596,42 @@ class BudgetedFetchTest {
         assertThat(answers.get(0).bytes()).isGreaterThan((int) BUDGET);
     }
 
+    /**
+     * An unbudgeted pull of more than this node's cap is cut at the cap, with no remainder, and the asker's later pulls
+     * take the rest: whole, the answer outgrew the 8 MiB frame cap, its send failed, and the asker's link was dropped at
+     * once, so a dial-only member whose first pull on a new link lacked more than a frame never kept a link to its seed
+     * (harness-file-history, 2026-12-28).
+     */
+    @Test
+    void anUnbudgetedPullOfMoreThanTheCapIsCutAtTheCapAndTheRestComesOnTheNextPull() {
+        Member a = member(false, 1);
+        Member b = member(false, 2);
+        b.bus().audit(null); // off wire.ae=2: its pulls carry no budget
+        a.bus().audit(p -> !p.equals(b.id()));
+        int count = 48;
+        for (int i = 0; i < count; i++) {
+            a.state().put("big" + i, i, 128 * 1024); // 6 MiB in all, past the 4 MiB cap
+        }
+
+        int rounds = 0;
+        while (b.state().items.size() < count && rounds < 10) {
+            b.bus().antiEntropyWith(a.id());
+            net.run();
+            rounds++;
+        }
+        assertThat(net.log.stream().filter(f -> f.from().equals(b.id()) && f.body() instanceof Bodies.Digest d
+                && d.budget() != null).count()).as("no pull carried a budget").isZero();
+
+        List<Frame> answers = net.pullResps(a.id(), b.id());
+        assertThat(answers).as("cut, then the rest on the next pull").hasSize(2);
+        assertThat(answers).allSatisfy(f -> {
+            assertThat((long) f.bytes()).isLessThanOrEqualTo(TrieAudit.BUDGET_CEILING);
+            assertThat(((Bodies.PullResp) f.body()).remainder()).as("its asker reads none").isNull();
+        });
+        assertThat(b.state().items).hasSize(count);
+        assertThat(a.bus().unbudgetedCut()).isEqualTo(1);
+    }
+
     /** RE-F-03: the fetch's paces are runtime settings within bounds; a window of one keeps one body in flight. */
     @Test
     void theFetchPacesAreBoundedAndSettable() {

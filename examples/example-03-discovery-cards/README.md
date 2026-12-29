@@ -11,7 +11,7 @@ specialists are plain classes with `@AgentSpec` and `@SpaceTake`; the
 `AgentBinder` turns each into a leased worker loop and derives its AgentCard
 from the method signatures.
 
-Narrative walk-through: [examples guide, example 03](../examples-guide.html#ex-03).
+The [examples chapter of the developer guide](https://badmonkey.ai/agentspaces/developer-guide-examples.html#ex-numbered) places this example among the others.
 
 ## What it demonstrates
 
@@ -94,21 +94,11 @@ mvn -q -pl examples/example-03-discovery-cards test
 ## Next steps
 
 - **Let the planner use the cards.** The
-  [Embabel extension](../../embabel-agentspaces/README.md) runs this idea in both
-  directions. `EmbabelBinder` publishes each Embabel `@Agent` as an AgentCard,
-  and `EmbabelRemoteActions` turns the fleet's foreign cards into typed planner
-  actions, so an Embabel GOAP planner in one JVM can plan over agents that run on
-  other machines. The [Party Bus](https://github.com/badmonkeyai/agentspaces-partybus)
-  planner finds its scouts this way.
-- **Discover by meaning.** [Example 10](../example-10-data-fleet/README.md)
-  queries cards by natural-language description through the semantic-discovery
-  capability; a Spring AI `EmbeddingModel` is a natural fit behind the pluggable
-  `Embedder` SPI in place of the shipped hashing embedder.
+  [Embabel extension](../../embabel-agentspaces/README.md) publishes each Embabel
+  `@Agent` as an AgentCard and turns the fleet's foreign cards into typed planner
+  actions.
 - **Expose the cards to other frameworks.** [Example 07](../example-07-a2a-fleet/README.md)
   serves these same cards as A2A agent cards over HTTP.
 - **Prove who wrote the card.** [Example 13](../example-13-signed-agents/README.md)
   gives each agent a certified key of its own, so its card carries the agent's
-  public key and its entries read as `AGENT_ATTESTED`.
-- **Spring Boot.** Under the starter, any `@SpaceAgent` or `@AgentSpec` bean
-  publishes its card into every joined group automatically, and
-  `agentspaces.card-refresh-millis` controls the refresh.
+  public key.

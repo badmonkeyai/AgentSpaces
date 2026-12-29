@@ -241,7 +241,7 @@ public final class QuorumFleet {
      * an authorizer that grants {@code VOTE} to exactly {@code granted}. With an
      * AgentId granted the authorizer speaks at AGENT granularity, so every
      * granted, attested seat counts once and an ungranted seat on the same peer
-     * counts for nothing — which is the rule that makes one-member-one-vote hold
+     * counts for nothing, which is the rule that makes one-member-one-vote hold
      * however a peer is seated (SPEC §8, §11).
      *
      * @param host    the peer the council sits on

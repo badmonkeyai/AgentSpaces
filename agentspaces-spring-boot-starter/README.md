@@ -4,7 +4,7 @@ Add this starter and Spring Boot to an application, configure the
 `agentspaces` properties, and the fabric boots with the application:
 
 ```xml
-<!-- pom.xml, with the agentspaces-dependencies BOM imported (or add <version>0.7.0</version>) -->
+<!-- pom.xml, with the agentspaces-dependencies BOM imported (or add <version>0.8.0</version>) -->
 <dependency>
   <groupId>ai.badmonkey.agentspaces</groupId>
   <artifactId>agentspaces-spring-boot-starter</artifactId>
@@ -18,7 +18,7 @@ Add this starter and Spring Boot to an application, configure the
 ```kotlin
 // build.gradle.kts
 dependencies {
-    implementation(platform("ai.badmonkey.agentspaces:agentspaces-dependencies:0.7.0"))
+    implementation(platform("ai.badmonkey.agentspaces:agentspaces-dependencies:0.8.0"))
     implementation("ai.badmonkey.agentspaces:agentspaces-spring-boot-starter")
     implementation("org.springframework.boot:spring-boot-starter")
 }
@@ -27,7 +27,7 @@ dependencies {
 ```groovy
 // build.gradle
 dependencies {
-    implementation platform('ai.badmonkey.agentspaces:agentspaces-dependencies:0.7.0')
+    implementation platform('ai.badmonkey.agentspaces:agentspaces-dependencies:0.8.0')
     implementation 'ai.badmonkey.agentspaces:agentspaces-spring-boot-starter'
     implementation 'org.springframework.boot:spring-boot-starter'
 }
@@ -110,9 +110,9 @@ ConsoleCommand dispatchTask(/* ... */) { /* ctx.dispatch("tasks", task, lease) *
 `agentspaces.security.profile` selects the whole posture (`dev-local`, `mtls`
 (default), `mtls-oidc`, `zero-trust`), and the profile also selects who
 answers "may this peer do that?" for every privileged operation: the
-`Authorizer` bean. Under `dev-local` and `mtls` it is membership-rooted — one
+`Authorizer` bean. Under `dev-local` and `mtls` it is membership-rooted (one
 `MembershipAuthorizer` per group over the group's admitted members, narrowed
-by the optional grant lists — and under `mtls-oidc` and `zero-trust` it is an
+by the optional grant lists), and under `mtls-oidc` and `zero-trust` it is an
 `OidcAuthorizer` over your identity provider's JWTs, where each peer presents
 its token inside its signed self-advertisement (`aspace:oidc` hint) and the
 scopes `aspace:<operation>[:<scope>]` decide (`aspace:space-write:tasks`,
@@ -144,11 +144,11 @@ agentspaces:
 | Property | Default | Meaning |
 | --- | --- | --- |
 | `agentspaces.security.profile` | `mtls` | The posture; `mtls-oidc` and `zero-trust` authorize through the identity provider and require the three `oidc` settings below. |
-| `agentspaces.security.oidc.issuer` | — | The token issuer the fleet trusts (matched exactly). Required under the OIDC profiles; startup fails fast naming it when missing. |
-| `agentspaces.security.oidc.audience` | — | The audience tokens must carry. Required under the OIDC profiles. |
-| `agentspaces.security.oidc.jwks-url` | — | The issuer's JWKS document (cached, outage-tolerant). Required under the OIDC profiles. |
-| `agentspaces.security.oidc.token` | — | This node's own access token, bound to its PeerID by the `agentspaces_peer` claim; carried in its self-advertisement. |
-| `agentspaces.security.oidc.token-file` | — | A file holding the token instead; re-read on every card-refresh tick (`agentspaces.card-refresh-millis`) so a sidecar can rotate it. `token` wins when both are set. |
+| `agentspaces.security.oidc.issuer` | none | The token issuer the fleet trusts (matched exactly). Required under the OIDC profiles; startup fails fast naming it when missing. |
+| `agentspaces.security.oidc.audience` | none | The audience tokens must carry. Required under the OIDC profiles. |
+| `agentspaces.security.oidc.jwks-url` | none | The issuer's JWKS document (cached, outage-tolerant). Required under the OIDC profiles. |
+| `agentspaces.security.oidc.token` | none | This node's own access token, bound to its PeerID by the `agentspaces_peer` claim; carried in its self-advertisement. |
+| `agentspaces.security.oidc.token-file` | none | A file holding the token instead; re-read on every card-refresh tick (`agentspaces.card-refresh-millis`) so a sidecar can rotate it. `token` wins when both are set. |
 | `agentspaces.security.grants.raft-voter` | (any member) | Membership profiles: PeerIDs permitted to vote and lead the ordered log. Empty leaves the operation open to every admitted member. |
 | `agentspaces.security.grants.directive-issuer` | (any member) | PeerIDs whose command-and-control directives workers obey. On a node with `console.command.enabled=true` its own peer is added automatically, which narrows the operation to the console; worker nodes list the console's PeerID here. |
 | `agentspaces.security.grants.connector-serve` | (any member) | PeerIDs whose data-query results are trusted and who may advertise assets. |
@@ -157,13 +157,13 @@ agentspaces:
 | `agentspaces.security.grants.space-take` | (any member) | PeerIDs admitted to take and complete in `admission: authorizer` spaces. |
 | `agentspaces.groups[].spaces[].admission` | `group` | `group`, `allowlist` (with `allowed-agents`), `credential` (issuer-signed `SpaceCredential` entries admit), or `authorizer` (the profile's authorizer decides per space name). |
 | `agentspaces.groups[].spaces[].credential-issuer` | this node | Under `admission: credential`, the PeerID whose signed credentials admit agents; only that node may `grant` and `revoke`. |
-| `agentspaces.console.command.token` | — | The static operator secret for the command routes. When set it always wins over the identity provider. |
+| `agentspaces.console.command.token` | none | The static operator secret for the command routes. When set it always wins over the identity provider. |
 | `agentspaces.console.command.required-scope` | `aspace:console:operate` | With `command.token` blank and `security.oidc.*` configured, the command routes validate each request's bearer JWT against the identity provider, audit the token's `sub` as the operator, and require this scope. |
 
 Any bean with `@AgentSpec` (or the `@SpaceAgent` stereotype) or
 `@SpaceTake`/`@SpaceNotify`/`@BidFunction` methods enrolls automatically:
 worker loops start, bids wire, and the bean's AgentCard publishes into the
-group. The one-annotation experience is `@SpaceAgent` — a stereotype that is
+group. The one-annotation experience is `@SpaceAgent`, a stereotype that is
 both `@Component` and `@AgentSpec`, so component scanning and fleet enrollment
 are the same drop:
 
@@ -179,7 +179,7 @@ public class Researcher {
 ```
 
 The annotations carry the whole coordination discipline. A `@SpaceNotify`
-method may *return* the next entry in a flow (react to X, produce Y) — the
+method may *return* the next entry in a flow (react to X, produce Y); the
 binder dedupes redeliveries, runs the reaction on its own virtual thread, and
 writes the result. A `@SpaceRef` field of type `Space` is injected at bind
 time for mid-method writes, which also makes `@Scheduled` + `@SpaceRef` the

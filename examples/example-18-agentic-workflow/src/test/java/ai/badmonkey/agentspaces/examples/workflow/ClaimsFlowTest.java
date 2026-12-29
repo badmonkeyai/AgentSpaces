@@ -63,6 +63,16 @@ import org.junit.jupiter.api.Timeout;
 /**
  * The whole flow over real TCP: four claims in, four cases closed, and the
  * properties each stage promises hold at every replica.
+ *
+ * <p>Stage 8 records two reserve timings separately. {@code workflow.reserve.convergence}
+ * starts at the final required priced input observed at peer-c and ends at the first
+ * estimate within 2%, sampled every 200 ms while the flow runs.
+ * {@code workflow.estimate.residual} is only the remaining wait when the assertions reach
+ * stage 8. The origin is peer-c's local observation, not the original writer's publication
+ * or full workflow completion. Sampling has a nominal 200 ms resolution, with additional
+ * delay possible from host scheduling. Leased and ordered joins are recorded separately.
+ * The old {@code workflow.settle.estimate} history is retained, but new runs do not compare
+ * that checkpoint wait with input-to-estimate latency.
  */
 class ClaimsFlowTest {
 

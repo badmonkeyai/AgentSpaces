@@ -64,7 +64,7 @@ artifact, and the `webrtc` tests skip with that reason.
   so later fields need no migration.
 - **Attestation.** Each side's DTLS certificate fingerprints go in the signed `fp` list; a remote
   SDP whose `a=fingerprint` lines differ is refused, and DTLS refuses a certificate that differs
-  from the SDP, so an open channel proves the remote PeerID signed for the key — `attestedPeer()`.
+  from the SDP, so an open channel proves the remote PeerID signed for the key (`attestedPeer()`).
 - **Bounds, none a cap on anything.** 6 offers per remote peer per minute, 64 candidates
   per session, 64 KiB per signal body, pending sessions expiring at the 15 s dial bound; a dial
   sends `END(2)` on timeout and the node falls through to the next endpoint or the relay. Nothing

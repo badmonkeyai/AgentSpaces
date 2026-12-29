@@ -11,7 +11,7 @@ neighbor. This example introduces peer roles: one peer advertises
 `PeerRole.RENDEZVOUS`, carries a discovery cache four times larger than the
 default, and acts as the well-known entry point that a WAN deployment needs.
 
-Narrative walk-through: [examples guide, example 06](../examples-guide.html#ex-06).
+The [examples chapter of the developer guide](https://badmonkey.ai/agentspaces/developer-guide-examples.html#ex-numbered) places this example among the others.
 
 ## What it demonstrates
 
@@ -85,25 +85,8 @@ mvn -q -pl examples/example-06-wan-rendezvous test
 
 ## Next steps
 
-- **Cross NAT.** Peers behind restrictive NAT register a peer with the RELAY
-  role and reach the fleet through relay forwarding in `agentspaces-peering`.
-  SPEC §5.4 describes both roles.
-- **Encrypt payloads between sites.** A group content key encrypts entry
-  payloads end to end, and the `key-wrap` capability (X25519, HKDF, AES-GCM)
-  distributes that key to the members the authorizer names. Under Spring Boot,
-  set `agentspaces.groups[].content-key`, and grant holders with
-  `agentspaces.security.grants.key-holder`.
-- **Harden the links.** Use TLS 1.3 with identity-endorsed channel certificates,
-  or QUIC (RFC 9000) through `agentspaces-transport-quic`, and choose the `MTLS`
-  or `ZERO_TRUST` security profile. The
+- **Harden the links.** The
   [starter README](../../agentspaces-spring-boot-starter/README.md#security-profile-and-authorization)
-  lists the properties.
-- **Skip seeds on a LAN.** Within one site, the multicast bootstrap beacon
-  (`agentspaces.multicast.enabled=true`) lets peers find each other with no seed
-  list at all.
-- **Spring Boot.** `agentspaces.roles: [RENDEZVOUS]` makes a node a rendezvous,
-  and `agentspaces.groups[].seeds` lists the rendezvous addresses on every other
-  node.
-- **Join by GroupID alone.** `agentspaces.groups[].join` lets a newcomer join a
-  self-certifying group by its GroupID, verifying the founding document a seed
-  hands it; the Python and TypeScript clients join the same way.
+  lists the TLS 1.3, QUIC, and security profile properties for links between sites.
+- **Federate a model across sites.** [Example 14](../example-14-gossip-learning/README.md)
+  converges sites on a shared model, with only weights crossing the WAN.

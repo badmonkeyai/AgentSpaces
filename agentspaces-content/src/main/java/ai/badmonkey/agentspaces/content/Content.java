@@ -2557,6 +2557,17 @@ public final class Content implements ai.badmonkey.agentspaces.api.spi.DueCapabi
                 advertised, manifest.get().treeLayout() ? nodes : 0));
     }
 
+    /**
+     * The space the swarm keeps its manifests and holdings in, for a host that keeps a durable copy of it (the
+     * personal workspace saves it with the group's other spaces, so its file list survives a restart). Read and
+     * exported only: writes go through the swarm.
+     *
+     * @return the content space
+     */
+    public Space space() {
+        return spaces.space();
+    }
+
     /** Every manifest the replica shows (LB-K-01). */
     public List<Manifest> list(int limit) {
         return spaces.manifests(limit);

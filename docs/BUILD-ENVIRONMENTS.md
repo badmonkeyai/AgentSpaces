@@ -2,9 +2,8 @@
 
 Written for: contributors and release engineers.
 
-The reference for the Java build itself. `BUILD.md` at the workspace root is the
-companion runbook: the commands for all four suites, the environment gaps, and
-the test-writing notes.
+The reference for the Java build itself: the version policy, the Spring stub
+architecture, and regenerating the shared golden vectors.
 
 AgentSpaces is a standard Maven project: every dependency and plugin resolves
 from Maven Central, versions are managed once in the parent POM (and mirrored
@@ -24,7 +23,7 @@ that boots the real-Spring integration test.
 Third-party versions live as properties in the parent POM and are kept
 current; Dependabot proposes bumps weekly and the OSV-Scanner workflow flags
 known-vulnerable versions on every push (see `.github/`). The Jackson
-artifacts are aligned on a single `jackson.version` — the CBOR dataformat
+artifacts are aligned on a single `jackson.version`: the CBOR dataformat
 parses every wire byte, so it is a security-sensitive dependency
 (security-findings ASF-018) and must never trail the rest of the Jackson tree.
 A Jackson bump can change the canonical CBOR bytes the codec emits; the golden
@@ -55,8 +54,8 @@ entries it already holds (the clients pin the order of the PDT 2 entries) and ca
 forward; add `agentspaces-store/target/classes` to `CP` to regenerate the content store vectors instead of carrying
 them.
 
-The argument is the output path; the clients tree sits beside this repository
-at the workspace root (`agentspaces-spec/`, the specification and conformance kit), and the vendored copies (`tools/golden/golden.json` here, and in the Python and TypeScript clients) must
+The argument is the output path; the specification repository
+(`agentspaces-spec/`, the specification and conformance kit) sits beside this one, and the vendored copies (`tools/golden/golden.json` here, and in the Python and TypeScript clients) must
 stay byte-identical to it (both Java conformance tests look in both places).
 When the output file already exists the generator reloads the golden private
 key (and the adversarial forger's key and the subordinate agent key) from it, so signatures stay stable and
@@ -123,8 +122,8 @@ no published library the tests skip with the native library's own reason
 ## The non-JVM clients
 
 The Python and TypeScript clients live in the `clients/` tree alongside this
-repository and are not Maven modules. Their suites — including the shared
-adversarial conformance vectors in `golden.json` — run with
+repository and are not Maven modules. Their suites (including the shared
+adversarial conformance vectors in `golden.json`) run with
 `python -m pytest tests/` (needs `cryptography` and `pytest`) and `npm test`
 respectively, and must stay green whenever the wire format or the golden
 vectors change.

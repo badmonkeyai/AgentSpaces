@@ -69,7 +69,7 @@ class QuickstartTest {
         }
 
         // Orders were taken and shipped, shipments audited into receipts, and
-        // the worker's @SpaceRef progress markers landed — all through the one
+        // the worker's @SpaceRef progress markers landed, all through the one
         // inferred space.
         assertThat(receipts).extracting(Receipt::summary).containsExactlyInAnyOrder(
                 "kite shipped by fulfiller", "compass shipped by fulfiller");

@@ -99,26 +99,10 @@ mvn -q -pl examples/example-12-exactly-once-desk test
 
 ## Next steps
 
-- **Choose the strategy by the cost of a duplicate.** Use LEASE_RACE for
-  idempotent work (research, summaries, most model calls), AUCTION when cost or
-  skill should decide who works, and ORDERED only where a duplicate side effect
-  is unacceptable (payments, bookings, external writes). Raft needs a fixed
-  member set and a quorum, so ORDERED costs more per take.
-- **Put a side effect behind it.** The `confirm` method is where a real payment
-  gateway, booking API, or ticketing system call belongs. The log guarantees that
-  one clerk holds each order at a time, and the receipt records which clerk and
-  which log index. A clerk that crashes after the external call but before the
-  receipt lets its lease lapse, and the log reassigns the order, so pass the
-  `orderId` to the external system as its idempotency key.
-- **Spring Boot.** `agentspaces.capabilities.ordered-log=true` deliberately
-  fails fast and asks for a `@ProvidesCapability` bean that wraps a `RaftLog`,
-  because only the application knows the member set. Restrict who may vote and
-  lead with `agentspaces.security.grants.raft-voter`.
-- **See it in an application.** The [Party Bus](https://github.com/badmonkeyai/agentspaces-partybus)
-  confirms every booking exactly once through `@OrderedTake` clerks, alongside
-  auctions and votes in the same fleet.
-- **Prove which agent confirmed.** Combine this example with subordinate keys
-  ([example 13](../example-13-signed-agents/README.md)): the committed claim then
+- **Prove which agent confirmed.** With subordinate keys
+  ([example 13](../example-13-signed-agents/README.md)), the committed claim
   carries the clerk agent's own attestation.
+- **See it in a larger flow.** [Example 18](../example-18-agentic-workflow/README.md)
+  pays each claim exactly once alongside an auction and a vote gate.
 - **Read the design.** SPEC §8 in [agentspaces-spec](https://github.com/badmonkeyai/agentspaces-spec)
   specifies the ordered log and its leader lease.

@@ -1,7 +1,5 @@
 # About AgentSpaces
 
-Written for: Java developers who build with AgentSpaces.
-
 **A peer-to-peer coordination fabric for agents, services, and the people who work with them.**
 
 AgentSpaces is a P2P framework to quickly discover and join P2P networks, where agents, software services, and people share assets, queries, results, and coordinate. The framework helps you build fleets of agents, tie in other software, and coordinate across them with a replicated tuple space, quorum building, and more. Agents post work, claim tasks, publish results, vote on decisions, and recover from each other's failures. There is no broker, no registry, no scheduler, and no server to keep alive. Coordination is peer-to-peer, secured end to end, and replicated across the fleet. AgentSpaces for Java provides the reference peer, its replicated spaces and transports, and the binder every JVM host builds on.
@@ -12,12 +10,12 @@ AgentSpaces replaces that stack with one coordination layer built for autonomous
 
 ## What you can build with it
 
-- **Autonomous operations.** Incidents are claimed by specialist agents, investigated, escalated, and remediated. A crashed worker's task reappears automatically. Humans approve consequential actions.
-- **Agentic back offices.** Business processes become shared state. Specialists join without redesigning a workflow.
-- **Model markets.** Inference is discovered, bid on, and routed by cost, latency, and confidence. Stronger models are used only when uncertainty justifies the cost.
-- **Self-assembling teams.** Agents form around a problem and dissolve when it's solved.
-- **Edge fleets.** Robots and sensors keep coordinating when the network doesn't.
-- **Enterprise meshes.** Federate existing agents, services, and data without replacing them.
+- An agentic back office. [Example 18](../examples/example-18-agentic-workflow/README.md) runs a nine-stage claims flow
+  on three peers: specialists examine a claim in parallel, an auction prices the repair, a vote gates the payout, and an
+  ordered take pays it exactly once.
+- An enterprise mesh over the systems you already run. [Example 07](../examples/example-07-a2a-fleet/README.md) serves a
+  fleet's AgentCards to any A2A client through one gateway. [Example 10](../examples/example-10-data-fleet/README.md)
+  puts an orders table on the fleet as an AssetCard, which analyst agents find by meaning and query through the space.
 
 ## How it works
 
@@ -54,6 +52,6 @@ The core provides leases, gossip, and CRDT replication. The stronger semantics a
 
 The ideas behind AgentSpaces are old. Tuple spaces were described in 1985. Peer-to-peer groups were tried in the late 1990s. Two of our founders worked through that era at Bell Labs, Lucent, and Avaya and wanted to build with those systems. Neither Jini nor JXTA was ever quite right: Java-only, centralized spaces, security as an afterthought.
 
-Agents are what changed the math. They're ephemeral, failure-prone, and built by many teams. They need the coordination model that the earlier systems imagined, implemented with tools that didn't exist then: CRDTs, Ed25519, QUIC, and signed CBOR over gossip. The layered approach also enables us to swap in different implementations (e.g. transport tier, security providers, etc), rather than mandate one. Twenty years ago, there was a lot of compute not being used that a P2P protocol would have enabled compelling architectures. There's even more today. So we're excited to bring this back.
-
-You don't need to know any of that history to use AgentSpaces. But if you're curious, it's a good story.
+Agents need the coordination model those systems imagined, because they are ephemeral, failure-prone, and built by many
+teams. AgentSpaces implements it with tools that did not exist then: CRDTs, Ed25519, QUIC, and signed CBOR over gossip.
+Its layers let a deployment swap in different implementations, such as the transport tier and the security providers.

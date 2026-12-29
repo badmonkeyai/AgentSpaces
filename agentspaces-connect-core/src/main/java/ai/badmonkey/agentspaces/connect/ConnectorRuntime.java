@@ -151,6 +151,12 @@ public final class ConnectorRuntime implements AutoCloseable {
      * the source again soon; not a liveness TTL.
      */
     public static final Duration FAILURE_RESULT_LEASE = Duration.ofSeconds(30);
+    /**
+     * The lease of a result that is not final ({@link #notFinal}: {@code approval-pending}, {@code unavailable}): a few
+     * seconds, long enough to reach a requester on a replica, short enough that a retry under the same id reaches the
+     * source again soon (task 13982aba).
+     */
+    public static final Duration NOT_FINAL_RESULT_LEASE = Duration.ofSeconds(5);
     /** The take lease of a query this connector answers (srad/agentspaces-event-loop.md §3.11). */
     public static final Duration QUERY_TAKE_LEASE = Duration.ofMinutes(1);
     /** How many times a query is answered again when its asset changed while it was answered (§10.22). */
@@ -863,6 +869,9 @@ public final class ConnectorRuntime implements AutoCloseable {
         Authorizer gate = authorizer;
         AssetInvocationResult result;
         String approvalWhy;
+        // the gate and card a call is admitted under are the ones that settle its approval
+        ai.badmonkey.agentspaces.connect.hitl.ApprovalGate approvals = approvalGate;
+        AssetCard approvalCard = cardsByAsset.get(invocation.asset());
         if (!allowed.contains(invocation.operation())) {
             refused.incrementAndGet();
             result = AssetInvocationResult.refused(invocation, "unknown-operation", AssetInvocations.INVOKE_OPS,
@@ -878,7 +887,7 @@ public final class ConnectorRuntime implements AutoCloseable {
                     "requester " + (requester == null ? "unknown" : signer != null ? signer.toString() : requester.value())
                             + " is not permitted to invoke '" + invocation.operation() + "' on '"
                             + invocation.asset() + "'");
-        } else if ((approvalWhy = approvalRefusal(invocation)) != null) {
+        } else if ((approvalWhy = approvalRefusal(approvals, approvalCard, invocation)) != null) {
             // SPEC §6.1a conventions (v0.1.38): the source gate, once the requester may call the operation at all; an
             // approval is used up only by a call that passes
             refused.incrementAndGet();
@@ -890,34 +899,47 @@ public final class ConnectorRuntime implements AutoCloseable {
         }
         if (result != null) {
             result = timed(result, arrived);
+            remember(id, result);
         } else {
-            AssetInvocationResult fromReplica = replicaResult(space, id);
-            if (fromReplica != null) {
-                repeated.incrementAndGet();
-                result = fromReplica;
-            } else {
-                HeldInvocation held = runHeld(taken, invocation, requester, signer, signerKey);
-                result = held.result;
-                if (held.lapsed()) {
-                    // C05 (SPEC v0.1.37 §7.4 and §9.4): the claim lapsed while the operation ran (it is no longer this
-                    // connector's, or a sleep outlasted its lease); another replica may hold the invocation now, so
-                    // this result is late: nothing completed, nothing written. The target ran here, so a retry routed
-                    // here is answered from memory, and a replica's result is still mirrored for this card's callers.
-                    LOG.log(System.Logger.Level.WARNING, "invocation " + id + " lapsed while its operation ran ("
-                            + held.lapseCause + "); the result is late and is dropped: nothing completed, nothing"
-                            + " written");
-                    remember(id, result);
-                    oweMirror(space, id);
-                    return;
+            try {
+                AssetInvocationResult fromReplica = replicaResult(space, id);
+                if (fromReplica != null) {
+                    repeated.incrementAndGet();
+                    result = fromReplica;
+                } else {
+                    HeldInvocation held = runHeld(taken, invocation, requester, signer, signerKey);
+                    result = held.result;
+                    if (held.lapsed()) {
+                        // C05 (SPEC v0.1.37 §7.4 and §9.4): the claim lapsed while the operation ran (it is no longer this
+                        // connector's, or a sleep outlasted its lease); another replica may hold the invocation now, so
+                        // this result is late: nothing completed, nothing written. The target ran here, so a retry routed
+                        // here is answered from memory, and a replica's result is still mirrored for this card's callers.
+                        LOG.log(System.Logger.Level.WARNING, "invocation " + id + " lapsed while its operation ran ("
+                                + held.lapseCause + "); the result is late and is dropped: nothing completed, nothing"
+                                + " written");
+                        remember(id, result);
+                        oweMirror(space, id);
+                        return;
+                    }
+                }
+                remember(id, result);
+            } finally {
+                // remembered first, so a resend meanwhile is pending here, never approval-used: an answer that is not
+                // final (unavailable) gives the approval back and the resend runs on it; a final one, or none, leaves
+                // it used (owner approved 2026-12-28)
+                if (approvals != null && approvalCard != null) {
+                    approvals.settle(approvalCard, invocation, result == null || !notFinal(result));
                 }
             }
         }
-        remember(id, result);
         finish(space, taken, result);
     }
 
     /** The source gate's refusal code for an approval not decided or not arrived yet; never remembered for a retry. */
     static final String PENDING_APPROVAL = "approval-pending";
+
+    /** The error code of a provider that cannot answer now (SPEC §6.1a), such as one whose replica is still catching up. */
+    static final String UNAVAILABLE = "unavailable";
 
     /** The result key of a refusal's measured duration in milliseconds (RMX-Q-MNT-03), as the records provider's. */
     public static final String REFUSAL_MS = "ms";
@@ -946,11 +968,14 @@ public final class ConnectorRuntime implements AutoCloseable {
                 + r.result().getOrDefault(REFUSAL_MS, "");
     }
 
-    /** Why the source gate refuses the call, or null when no gate is set, the asset is not this connector's, or it passes. */
-    private String approvalRefusal(AssetInvocation invocation) {
-        ai.badmonkey.agentspaces.connect.hitl.ApprovalGate g = approvalGate;
-        AssetCard card = cardsByAsset.get(invocation.asset());
-        return g == null || card == null ? null : g.refusal(card, invocation).orElse(null);
+    /**
+     * Why the source gate refuses the call, or null when no gate is set, the asset is not this connector's, or it passes;
+     * a call that passes holds its approval until its answer settles it ({@code ApprovalGate.settle}): used when the
+     * answer is final, given back when it is not ({@link #notFinal}).
+     */
+    private static String approvalRefusal(ai.badmonkey.agentspaces.connect.hitl.ApprovalGate g, AssetCard card,
+                                          AssetInvocation invocation) {
+        return g == null || card == null ? null : g.admit(card, invocation).orElse(null);
     }
 
     /** A result a replica already wrote for this invocation id, or null (CC-L-08). */
@@ -996,8 +1021,7 @@ public final class ConnectorRuntime implements AutoCloseable {
     }
 
     private void writeMirror(AssetInvocationResult result) {
-        Duration lease = result.ok()
-                ? freshnessByAsset.getOrDefault(result.asset(), defaultFreshness) : FAILURE_RESULT_LEASE;
+        Duration lease = resultLease(result);
         // Counted before the write, so a requester that already reads the mirrored result never sees the count lag
         // it (found under parallel test load, AssetInvocationsClusterTest, 2026-11-22); a failed write is uncounted.
         mirrored.incrementAndGet();
@@ -1257,8 +1281,7 @@ public final class ConnectorRuntime implements AutoCloseable {
      * to take its retry (AssetInvocationsClusterTest, R2, 2026-11-16).
      */
     private boolean finish(Space space, TakenEntry<AssetInvocation> taken, AssetInvocationResult result) {
-        Duration lease = result.ok()
-                ? freshnessByAsset.getOrDefault(result.asset(), defaultFreshness) : FAILURE_RESULT_LEASE;
+        Duration lease = resultLease(result);
         try {
             space.complete(taken, result, Lease.of(lease));
             return true;
@@ -1286,11 +1309,33 @@ public final class ConnectorRuntime implements AutoCloseable {
         }
     }
 
+    /**
+     * The lease of an invocation's result: the asset's freshness when it succeeded; {@link #NOT_FINAL_RESULT_LEASE} when
+     * it is not final ({@link #notFinal}), so a retry under the same id soon reaches the source again rather than this
+     * answer (task 13982aba: a page resends a write after 1, 2 and 4 s); else {@link #FAILURE_RESULT_LEASE}.
+     */
+    private Duration resultLease(AssetInvocationResult result) {
+        return result.ok() ? freshnessByAsset.getOrDefault(result.asset(), defaultFreshness)
+                : notFinal(result) ? NOT_FINAL_RESULT_LEASE : FAILURE_RESULT_LEASE;
+    }
+
+    /**
+     * Whether a refusal ran nothing and is not final, so a retry under the same id is judged again: {@code approval-pending}
+     * (srad/replica-caught-up.md §20) and {@code unavailable} (SPEC §6.1a: the provider cannot answer now and the asker
+     * may try again; task 13982aba).
+     */
+    static boolean notFinal(AssetInvocationResult result) {
+        return !result.ok() && (PENDING_APPROVAL.equals(result.error()) || UNAVAILABLE.equals(result.error()));
+    }
+
     private void remember(String id, AssetInvocationResult result) {
-        if (!result.ok() && PENDING_APPROVAL.equals(result.error())) {
+        if (notFinal(result)) {
             // srad/replica-caught-up.md §20: an approval not decided here yet, or a ticket on a replica still catching
             // up, ran nothing and is not final. A retry under the same id is judged again, so the approval runs once
-            // it arrives (the feed tries an approved write again under one id); remembered, it answered pending for a day
+            // it arrives (the feed tries an approved write again under one id); remembered, it answered pending for a day.
+            // The same for unavailable (SPEC §6.1a: the provider cannot answer now and the asker may try again), such as
+            // a records provider whose replica is still catching up: remembered, a page's resend of the same submission
+            // was answered unavailable for a day and the write never landed (task 13982aba)
             return;
         }
         Instant now = clock.instant();

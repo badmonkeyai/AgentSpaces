@@ -1,8 +1,8 @@
 # agentspaces-transport-http
 
 The HTTP bindings of the `Transport` SPI: WebSocket (RFC 6455) as `ws` and `wss`, and the HTTP
-exchange — a request/response carriage of batched frames for intermediaries that break
-WebSocket — as `http` and `https`. All four carry the fabric's signed frames unchanged, so a
+exchange (a request/response carriage of batched frames for intermediaries that break
+WebSocket) as `http` and `https`. All four carry the fabric's signed frames unchanged, so a
 browser, a Node process, a Worker, or any HTTP client can be a member; a Java node that listens
 here is what a browser dials. Netty's HTTP codec, one port per plaintext or TLS listener shared by
 the WebSocket upgrade and the exchange routes (`HttpServerCore`).
@@ -59,7 +59,7 @@ attestation inside it exactly as on `ws`.
 | `HttpServerCore`, `NettyLoops`, `TlsSetup` | One Netty server per bind, shared by the WebSocket and exchange bindings on that port; the event loops; the TLS context from the identity modes. |
 | `WebSocketBinding`, `ExchangeBinding`, `WsConnection`, `FrameConnection` | The route handlers and the `TransportConnection`s they produce. |
 | `OriginPolicy` | The browser rule: a request without `Origin` passes, one with it only when listed, `*` admits any browser. |
-| `HttpOptions`, `HttpCounters`, `HttpAddress` | The tunables (frame cap, idle, poll wait, per-source rates — bounds are per source or per message, never on members), the counters, and address parsing. |
+| `HttpOptions`, `HttpCounters`, `HttpAddress` | The tunables (frame cap, idle, poll wait, per-source rates; bounds are per source or per message, never on members), the counters, and address parsing. |
 
 ## Intermediaries
 

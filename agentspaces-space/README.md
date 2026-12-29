@@ -13,7 +13,7 @@ idiom: state you stop renewing goes away.
 | `local.LocalSpace` | The complete single-JVM implementation: same verbs, leases, conflict behaviour, and events; what tests and in-process fan-out use. `SimpleSchemaRegistry` maps entry classes to schema names (`<class>#v1`). |
 | `replicated.ReplicatedSpace` | The replica: `write`/`take`/`complete`/`notify` over the CRDT, one gossip stream and one reconciler per space name per node, admission per acting agent, per-agent **views** (`as(AgentIdentity)`), `readAllIssued` with attestation, `claimProof`/`signedState` accessors, tombstone GC, tag sharding, group-key encryption over a `GroupKeyRing` of content-key epochs (`Builder.keyRing` shares one ring across a group's spaces; v0.1.13), revocation refusals with the bounded `refusedAck` digest acknowledgements, content-addressed payloads (a subscriber sees a large entry's WRITTEN when its block lands), founder lease and read-only. |
 | `replicated.TakeClaim`, `SpaceWire` | The take-claim lattice (epoch, bid, HLC stamp, holder, expiry; `merge` always returns an input) and the wire records: `EntryStateDto` (with the appended `agentCertificate`, and in v0.1.13 `stateCertificate`, `signer`, `signedAt`), `SignedClaim` (with the appended `holderCertificate`), `Delta`, `SyncDelta`. |
-| `replicated.SpaceAdmission`, `SpaceCredential`, `CredentialIndex` | The four admission rules — `group`, `allowlist`, `credentials(issuer, index)` (leased `SpaceCredential#v1` entries written into the space), `authorizer(...)` — judged per transition for the acting agent. |
+| `replicated.SpaceAdmission`, `SpaceCredential`, `CredentialIndex` | The four admission rules: `group`, `allowlist`, `credentials(issuer, index)` (leased `SpaceCredential#v1` entries written into the space), `authorizer(...)`, judged per transition for the acting agent. |
 | `crdt.SpaceStateCrdt`, `EntryState`, `LwwRegister`, `Dot` | OR-Set entry state with dots bound to the issuer's peer, LWW lease register, monotone completion, the GC horizon rule. |
 
 ## Algorithms worth knowing
@@ -21,7 +21,7 @@ idiom: state you stop renewing goes away.
 - **Two signatures per entry.** The record signature covers the immutable identity (`SignView`,
   which appends `keyEpoch` for a record sealed under an epoch after 0); the state signature
   covers the mutable CRDT fields (`StateSignView`, SPEC §11a.4) and is checked against the
-  party the transition authorizes — the issuer, or the take-claim holder for a completion.
+  party the transition authorizes: the issuer, or the take-claim holder for a completion.
   Both apply the two-key rule when a certificate rides along (peer key verifies the
   certificate, agent key verifies the signature).
 - **Agent-signed transitions (v0.1.13, rule A6).** On an agent-attested entry (the record
@@ -38,7 +38,7 @@ idiom: state you stop renewing goes away.
   partners stop re-offering it. Entries already held stay.
 - **Claims first, then states.** On any delta the claim merges before the state, because a
   completion authenticates against the stored claim; the ordered log installs claims with the
-  holder's own proof for the same reason (QA4 A4-5).
+  holder's own proof for the same reason.
 - **Expiry index (2026-11-13).** Each entry is filed at the earliest time the sweep has
   something to do for it: its lease lapse, its claim's lapse, or its collection horizon. The
   digest, the delta and the group tick sweep only when the first of these is due, and visit
@@ -84,5 +84,5 @@ idiom: state you stop renewing goes away.
   `AdversarialVectorsTest`, `SignedAgentVectorsClusterTest` read `../tools/golden/golden.json`
   (then `../../agentspaces-spec/golden.json`); run with `-Dgolden.required=true`.
 - `ReplicatedSpace` is one replica per space name per node by design; opening a name twice
-  refuses (QA4 A4-9). Several agents on one node share it through views.
+  refuses. Several agents on one node share it through views.
   A writer-local space skips the bus registration, so a second handle for its name is not refused.

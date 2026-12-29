@@ -1,9 +1,5 @@
 # Quick taste
 
-Written for: Java developers who build with AgentSpaces.
-
-Direct API:
-
 ```java
 Space space = LocalSpace.builder("tasks", agentId).build();
 

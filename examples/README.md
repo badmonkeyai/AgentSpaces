@@ -1,6 +1,6 @@
 # examples
 
-Fifteen graduated examples, each adding one layer or one coordination idea to the one before,
+Graduated examples, each adding one layer or one coordination idea to the one before,
 each with a flow test that drives it end to end over real TCP (`mvn -q -pl examples/<name> exec:java`
 runs the live demo). The developer guide cuts its snippets from these sources.
 
@@ -26,15 +26,22 @@ runs the live demo). The developer guide cuts its snippets from these sources.
 | 34 | `store-and-graph` | A database on a ref and a store for the fleet: the superfriends graph on a `db` ref that two writers take turns on and a Python reader reads lazily, and a blob two content stores (one blind) hold after its writer leaves, prove under challenge, and reconcile after a restart |
 
 Example 15, a Spring AI orchestrator whose model calls fleet agents as tools,
-lives with the Spring AI integration in `agentspaces-springai/examples/springai-fleet`
-at the workspace root, beside the Spring AI patterns (`springai-patterns`).
-Examples 16 and 17 are the Micronaut fleets under `agentspaces-micronaut/examples`.
+lives in [agentspaces-springai](https://github.com/badmonkeyai/agentspaces-springai)
+under `examples/springai-fleet`, beside the Spring AI patterns (`springai-patterns`).
+Examples 16 and 17 are the Micronaut fleets under `examples` in
+[agentspaces-micronaut](https://github.com/badmonkeyai/agentspaces-micronaut).
+
+Any worker's or stage's method can call a model: inject a Spring AI `ChatClient`
+and return `.entity(...)` of the record it produces, or make the method an Embabel
+`@Action` on an `@Agent`. The space sees only the record, so the coordination stays
+the same. The [Embabel extension](../embabel-agentspaces/README.md) and the
+[developer guide's Embabel section](https://badmonkey.ai/agentspaces/developer-guide-embabel.html#embabel)
+show both.
 
 ## Notes
 
 - Each module's own `README.md` covers what the example demonstrates, the API it
-  uses, how to run and test it, and next steps into the Spring Boot starter,
-  Embabel, Spring AI, the example apps, and the non-JVM clients.
+  uses, how to run and test it, and the examples and modules to read next.
 - Every example module depends on `agentspaces-agent` with an explicit `${project.version}`;
   the examples parent manages the space and identity versions but not the agent's.
-- `examples-guide.html` beside the modules is the narrative walk-through.
+- The [examples chapter of the developer guide](https://badmonkey.ai/agentspaces/developer-guide-examples.html#ex-numbered) walks through them in order.

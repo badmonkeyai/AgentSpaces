@@ -63,7 +63,9 @@ import static ai.badmonkey.agentspaces.api.space.Matchers.eq;
  * live result for the same canonical hash already exists, and an existing
  * result costs the source nothing. Each asset's card declares its freshness
  * window, and that window is the result entry's lease, so staleness policy is
- * data the connector operator sets per asset rather than code.
+ * data the connector operator sets per asset rather than code. A window of zero
+ * or less ({@code PT0S}) declares the asset always live: each of its queries
+ * reads the source, and its results live a few seconds, long enough to arrive.
  *
  * <p>A provider that is also a {@link MaterializingAssetProvider} gets the
  * push style too (spec §6.1a): the runtime writes each change the provider
@@ -157,6 +159,12 @@ public final class ConnectorRuntime implements AutoCloseable {
      * source again soon (task 13982aba).
      */
     public static final Duration NOT_FINAL_RESULT_LEASE = Duration.ofSeconds(5);
+    /**
+     * The lease of a result or change of an always-live asset, one whose card declares a freshness of zero or less
+     * ({@code PT0S}), which no lease can carry: a few seconds, long enough to reach a requester on a replica. Such an
+     * asset's queries are never answered from an earlier result: each one reads the source.
+     */
+    static final Duration MIN_RESULT_LEASE = Duration.ofSeconds(5);
     /** The take lease of a query this connector answers (srad/agentspaces-event-loop.md §3.11). */
     public static final Duration QUERY_TAKE_LEASE = Duration.ofMinutes(1);
     /** How many times a query is answered again when its asset changed while it was answered (§10.22). */
@@ -605,13 +613,16 @@ public final class ConnectorRuntime implements AutoCloseable {
             completeQuietly(taken);
             return;
         }
-        Duration freshness = freshnessByAsset.getOrDefault(query.asset(), defaultFreshness);
+        Duration declared = freshnessByAsset.getOrDefault(query.asset(), defaultFreshness);
+        boolean live = alwaysLive(declared);
+        Duration freshness = live ? MIN_RESULT_LEASE : declared;
         try {
             // Pull once: a live result for this hash already serves the window —
             // but only a result this connector itself issued counts. A result
             // written by any other peer (a poisoning attempt, or another
-            // connector) never suppresses execution against the source.
-            boolean alreadyAnswered = dataSpace.readAllIssued(Template.of(DataResult.class)
+            // connector) never suppresses execution against the source. An
+            // always-live asset has no window: every query reads the source.
+            boolean alreadyAnswered = !live && dataSpace.readAllIssued(Template.of(DataResult.class)
                             .where("queryHash", eq(hash)), 16).stream()
                     .anyMatch(r -> r.issuer().peer().equals(identity.peerId()));
             if (alreadyAnswered) {
@@ -718,7 +729,7 @@ public final class ConnectorRuntime implements AutoCloseable {
         if (!running) {
             return;
         }
-        Duration freshness = freshnessByAsset.getOrDefault(change.asset(), defaultFreshness);
+        Duration freshness = leaseOf(change.asset());
         try {
             changeSpace.write(new AssetChange(change.asset(), change.key(), change.row(),
                     connectorName, change.schema(), change.item(), change.op()), Lease.of(freshness));
@@ -1315,8 +1326,22 @@ public final class ConnectorRuntime implements AutoCloseable {
      * answer (task 13982aba: a page resends a write after 1, 2 and 4 s); else {@link #FAILURE_RESULT_LEASE}.
      */
     private Duration resultLease(AssetInvocationResult result) {
-        return result.ok() ? freshnessByAsset.getOrDefault(result.asset(), defaultFreshness)
+        return result.ok() ? leaseOf(result.asset())
                 : notFinal(result) ? NOT_FINAL_RESULT_LEASE : FAILURE_RESULT_LEASE;
+    }
+
+    /**
+     * The lease of an asset's result or change: its freshness window, or {@link #MIN_RESULT_LEASE} when the asset is
+     * always live ({@link #alwaysLive}), whose window no lease can carry.
+     */
+    private Duration leaseOf(String asset) {
+        Duration declared = freshnessByAsset.getOrDefault(asset, defaultFreshness);
+        return alwaysLive(declared) ? MIN_RESULT_LEASE : declared;
+    }
+
+    /** Whether a freshness window of zero or less ({@code PT0S}) declares the asset always live. */
+    private static boolean alwaysLive(Duration freshness) {
+        return freshness.isZero() || freshness.isNegative();
     }
 
     /**

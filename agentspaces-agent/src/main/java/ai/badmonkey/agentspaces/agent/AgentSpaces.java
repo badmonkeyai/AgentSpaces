@@ -541,6 +541,39 @@ public final class AgentSpaces implements AutoCloseable {
         }
 
         /**
+         * The person a member is bound to now (SPEC §5.1, v0.1.45): the person its person-bound delegated credentials
+         * name, or empty. A warranted group judges by its warrants (the founder or a {@code delegationKeys} key, the
+         * credential hints it reads); a legacy group reads the member's advertised {@code aspace:join} credential and
+         * trusts the founder's delegations alone. Attribution only, for a provider that keeps per-person data: it grants
+         * nothing.
+         *
+         * @param peer the member, as an asset invocation's requester names it
+         * @return the {@code person:<hex>}, or empty
+         */
+        public java.util.Optional<String> boundPerson(ai.badmonkey.agentspaces.common.id.PeerId peer) {
+            if (peer == null) {
+                return java.util.Optional.empty();
+            }
+            ai.badmonkey.agentspaces.space.warrants.GroupWarrants w = warrants;
+            if (w != null) {
+                return w.boundPerson(peer);
+            }
+            if (discoveryService == null) {
+                return java.util.Optional.empty();
+            }
+            java.util.List<String> credentials = new java.util.ArrayList<>();
+            for (ai.badmonkey.agentspaces.api.ad.PeerAdvertisement ad : discoveryService.find(
+                    ai.badmonkey.agentspaces.api.ad.PeerAdvertisement.class, a -> peer.equals(a.issuer()))) {
+                if (ad.resourceHints() != null) {
+                    credentials.add(ad.resourceHints().get(ai.badmonkey.agentspaces.peering.node.JoinCredentials.HINT_KEY));
+                }
+            }
+            return ai.badmonkey.agentspaces.peering.node.JoinCredentials.boundPerson(credentials, peer,
+                    runtime.advertisement(), clock.instant(), key -> false,
+                    hash -> runtime.credentialRevocations().joinCredentialRevoked(hash));
+        }
+
+        /**
          * Marks the group warranted. Wiring code calls this once, after attaching the {@code warrants} space.
          *
          * @param warrants the group's warrants

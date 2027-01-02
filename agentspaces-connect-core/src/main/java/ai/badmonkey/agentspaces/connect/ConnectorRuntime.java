@@ -118,6 +118,16 @@ public final class ConnectorRuntime implements AutoCloseable {
     private final AtomicInteger mirrored = new AtomicInteger();
     private final AtomicInteger renewals = new AtomicInteger();
     private final AtomicInteger withdrawn = new AtomicInteger();
+    /** How many cards close() withdrew. */
+    private final AtomicInteger cardsWithdrawn = new AtomicInteger();
+    /** Orders card publication against the withdrawal on close, so no refresh republishes a withdrawn card. */
+    private final Object cardLock = new Object();
+    /**
+     * Serializes {@link #refreshCards()}: hosts call it from several paths (a scheduler, ContentStore), and an older
+     * refresh finishing after a newer one must not leave its asset list in {@link #currentAssets} (review ca809187).
+     * Taken before {@link #cardLock}, never while holding it.
+     */
+    private final Object refreshLock = new Object();
     /** This connector's live query results by asset, so a source change can withdraw them (CC-L-09). */
     private final Map<String, List<Issued>> resultsByAsset = new ConcurrentHashMap<>();
     /** When set, the peers that serve the same assets as replicas of this connector (CC-L-08). */
@@ -127,6 +137,14 @@ public final class ConnectorRuntime implements AutoCloseable {
     private final Map<String, Set<String>> invokeOpsByAsset = new ConcurrentHashMap<>();
     /** The cards this connector advertises, by asset, for the source gate's {@code hitl.<operation>} (SPEC §6.1a conventions). */
     private final Map<String, AssetCard> cardsByAsset = new ConcurrentHashMap<>();
+    /**
+     * The assets the last {@link #refreshCards()} described and was permitted to advertise: the only cards the replica
+     * watch may republish. {@link #cardsByAsset} keeps every card ever published (close withdraws a refused card that is
+     * still live), so an asset refused or no longer described must not come back from it (review 255e0b99).
+     */
+    private volatile Set<String> currentAssets = Set.of();
+    /** Set once close() has withdrawn the cards, so a second close does not list them again (review 255e0b99). */
+    private boolean cardsClosed;
     private volatile ai.badmonkey.agentspaces.connect.hitl.ApprovalGate approvalGate;
     /** Operations the owner serves itself (a desk's {@code ask}, answered hours later); the invoke loop never takes them. */
     private volatile Set<String> selfServed = Set.of();
@@ -182,9 +200,174 @@ public final class ConnectorRuntime implements AutoCloseable {
     private final Map<String, java.util.concurrent.atomic.AtomicLong> changesByAsset = new ConcurrentHashMap<>();
     private volatile Duration invokeLease = DEFAULT_INVOKE_LEASE;
     private volatile Duration invocationRetention = Duration.ofHours(24);
+    /** Default concurrent invocation limit per connector (task f6a559fc; pure JDK, Spring TaskExecutor injectable). */
+    public static final int DEFAULT_INVOKE_CONCURRENCY = 8;
+    private static final int KEY_STRIPES = 64;
+    private static final Set<String> READ_OPS = Set.of("read", "query", "search", "find", "list");
+    private volatile int invokeConcurrency = DEFAULT_INVOKE_CONCURRENCY;
+    private volatile java.util.concurrent.Executor invokeExecutor;
+    private java.util.concurrent.ExecutorService ownedInvokeExecutor;
+    private volatile java.util.concurrent.Semaphore invokePermits;
+    private volatile int invokePermitsMax;
+    private volatile boolean externalInvokeDispatch;
+    /** In-flight invocations by id, preventing concurrent duplicate execution of the same invocationId (P1). */
+    private final Map<String, java.util.concurrent.CompletableFuture<AssetInvocationResult>> inFlight = new ConcurrentHashMap<>();
+    /** Per-stripe serial queues for mutating invocations; queued writes release their concurrency permit (P2 hot key). */
+    private final StripeLane[] keyStripes = initKeyStripes();
+    /** Count of mutating invocations currently queued across {@link #keyStripes}; capped at {@link #maxQueuedWrites()}. */
+    private final AtomicInteger queuedWrites = new AtomicInteger();
+    /** Signals when a queued mutating invocation leaves a stripe queue so take loops may resume taking writes. */
+    private final ai.badmonkey.agentspaces.common.time.ChangeSignal stripeQueueSpace;
     private volatile boolean running = true;
     private Thread loop;
-    private Thread invokeLoop;
+    /**
+     * The take loops (task 8122c42f): up to {@code invokeConcurrency} at once. A guarded take on a replicated space waits
+     * its settle window, so one loop answered about five invocations a second whatever the permits allowed; the loops'
+     * windows overlap, each loop holding the permit its take dispatches under.
+     */
+    private List<Thread> invokeLoops;
+
+    private static final class StripeLane {
+        boolean active;
+        final java.util.ArrayDeque<StripeItem> queue = new java.util.ArrayDeque<>();
+    }
+
+    private static StripeLane[] initKeyStripes() {
+        StripeLane[] lanes = new StripeLane[KEY_STRIPES];
+        for (int i = 0; i < lanes.length; i++) {
+            lanes[i] = new StripeLane();
+        }
+        return lanes;
+    }
+
+    private static final class StripeItem {
+        final Space space;
+        final TakenEntry<AssetInvocation> taken;
+        final Map<String, PeerId> requesters;
+        final java.util.concurrent.CompletableFuture<AssetInvocationResult> future;
+        final long arrivedNanos;
+        volatile HeldInvocation held;
+
+        StripeItem(Space space, TakenEntry<AssetInvocation> taken, Map<String, PeerId> requesters,
+                   java.util.concurrent.CompletableFuture<AssetInvocationResult> future,
+                   long arrivedNanos, HeldInvocation held) {
+            this.space = space;
+            this.taken = taken;
+            this.requesters = requesters;
+            this.future = future;
+            this.arrivedNanos = arrivedNanos;
+            this.held = held;
+        }
+    }
+
+    /** Caps how many invocations this connector runs concurrently (1 runs inline on the loop thread). */
+    public ConnectorRuntime invokeConcurrency(int max) {
+        if (max < 1) {
+            throw new IllegalArgumentException("invokeConcurrency must be >= 1");
+        }
+        this.invokeConcurrency = max;
+        return this;
+    }
+
+    /** Supplies an external executor (such as Spring's VirtualThreadTaskExecutor) for invocation dispatch. */
+    public ConnectorRuntime invokeExecutor(java.util.concurrent.Executor executor) {
+        this.invokeExecutor = Objects.requireNonNull(executor, "executor");
+        return this;
+    }
+
+    /** Package-private seam for {@link StreamConnectorRuntime}, which drives asset-invoke through stream-source. */
+    ConnectorRuntime externalInvokeDispatch(boolean external) {
+        this.externalInvokeDispatch = external;
+        return this;
+    }
+
+    boolean isRunning() {
+        return running;
+    }
+
+    /** Stops new work and claim renewals during an external runtime's close() before draining permits. */
+    void stopRunning() {
+        running = false;
+        stripeQueueSpace.run();
+    }
+
+    boolean isAnswered(String invocationId) {
+        return answered.containsKey(invocationId);
+    }
+
+    /** Starts renewing a taken invocation's claim immediately (for buffered or queued entries, before target execution). */
+    HeldInvocation startClaimRenewal(TakenEntry<AssetInvocation> taken) {
+        return startHeld(taken, false);
+    }
+
+    int maxQueuedWrites() {
+        return Math.max(1, invokeConcurrency);
+    }
+
+    boolean isStripeQueueFull() {
+        return queuedWrites.get() >= maxQueuedWrites();
+    }
+
+    long stripeQueueSpaceSeen() {
+        return stripeQueueSpace.seen();
+    }
+
+    void awaitStripeQueueSpace(long seen) throws InterruptedException {
+        stripeQueueSpace.await(seen, ai.badmonkey.agentspaces.common.time.Waits.deadline(
+                stripeQueueSpace.time(), ai.badmonkey.agentspaces.common.time.Waits.BACKSTOP));
+    }
+
+    /** Waits up to {@link #WITHDRAWAL_WAIT} for all in-flight invocation permits to return during close(). */
+    boolean drainPermits(java.util.concurrent.Semaphore permits, int max) {
+        if (permits == null || max <= 0) {
+            return true;
+        }
+        try {
+            boolean ok = permits.tryAcquire(max, WITHDRAWAL_WAIT.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (ok) {
+                permits.release(max);
+            } else {
+                LOG.log(System.Logger.Level.WARNING, "connector " + connectorName
+                        + " still has invocations running after " + WITHDRAWAL_WAIT + " during close");
+            }
+            return ok;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    String connectorName() {
+        return connectorName;
+    }
+
+    Space invocationSpace() {
+        return invocationSpace;
+    }
+
+    Duration invokeLease() {
+        return invokeLease;
+    }
+
+    Object[] advertisedAssets() {
+        return freshnessByAsset.keySet().toArray();
+    }
+
+    Set<String> selfServedOps() {
+        return selfServed;
+    }
+
+    long invokeAssetsSeen() {
+        return invokeAssets.seen();
+    }
+
+    void awaitInvokeAssets(long seen) throws InterruptedException {
+        awaitAssets(invokeAssets, seen);
+    }
+    /** With replicas: watches the ad cache for a replica's withdrawal of a card this connector also serves. */
+    private Thread replicaWatch;
+    private AutoCloseable adWatch;
+    private final AtomicInteger replicaRestores = new AtomicInteger();
     private AutoCloseable feed;
 
     /** One remembered answer. */
@@ -248,6 +431,8 @@ public final class ConnectorRuntime implements AutoCloseable {
         this.serveAssets = new ai.badmonkey.agentspaces.common.time.ChangeSignal(
                 ai.badmonkey.agentspaces.common.time.Waits.base(clock));
         this.invokeAssets = new ai.badmonkey.agentspaces.common.time.ChangeSignal(
+                ai.badmonkey.agentspaces.common.time.Waits.base(clock));
+        this.stripeQueueSpace = new ai.badmonkey.agentspaces.common.time.ChangeSignal(
                 ai.badmonkey.agentspaces.common.time.Waits.base(clock));
         this.defaultFreshness = Objects.requireNonNull(defaultFreshness, "defaultFreshness");
         this.invocationSpace = dataSpace;
@@ -357,9 +542,20 @@ public final class ConnectorRuntime implements AutoCloseable {
             loop = Thread.ofVirtual().name("connector-" + connectorName)
                     .start(this::serveLoop);
         }
-        if (invokeLoop == null) {
-            invokeLoop = Thread.ofVirtual().name("connector-invoke-" + connectorName)
-                    .start(this::invokeLoop);
+        if (invokeLoops == null && !externalInvokeDispatch) {
+            int max = Math.max(1, invokeConcurrency);
+            invokePermitsMax = max;
+            invokePermits = new java.util.concurrent.Semaphore(max, true);
+            if (invokeExecutor == null && max > 1 && ownedInvokeExecutor == null) {
+                ownedInvokeExecutor = java.util.concurrent.Executors.newThreadPerTaskExecutor(
+                        Thread.ofVirtual().name("connector-invoke-" + connectorName + "-", 0).factory());
+            }
+            List<Thread> takers = new java.util.ArrayList<>(max);
+            for (int i = 0; i < max; i++) {
+                takers.add(Thread.ofVirtual().name("connector-invoke-" + connectorName + (i == 0 ? "" : "-take-" + i))
+                        .start(this::invokeLoop));
+            }
+            invokeLoops = List.copyOf(takers);
         }
         if (feed == null && provider instanceof MaterializingAssetProvider materializing) {
             feed = materializing.materialize(this::push);
@@ -367,6 +563,13 @@ public final class ConnectorRuntime implements AutoCloseable {
         if (mirror == null && replicas != null) {
             mirror = invocationSpace.notify(Template.of(AssetInvocationResult.class), this::mirror,
                     Lease.of(Duration.ofDays(3650)));
+        }
+        if (replicaWatch == null && replicas != null) {
+            ai.badmonkey.agentspaces.common.time.ChangeSignal adsMoved = new ai.badmonkey.agentspaces.common.time.ChangeSignal(
+                    ai.badmonkey.agentspaces.common.time.Waits.base(clock));
+            adWatch = discovery.onChange(adsMoved); // the cache's listeners only wake
+            replicaWatch = Thread.ofVirtual().name("connector-replicas-" + connectorName)
+                    .start(() -> watchReplicaWithdrawals(adsMoved));
         }
     }
 
@@ -406,7 +609,14 @@ public final class ConnectorRuntime implements AutoCloseable {
      * on the same cadence as other leased state.
      */
     public void refreshCards() {
+        synchronized (refreshLock) {
+            refreshCardsInOrder();
+        }
+    }
+
+    private void refreshCardsInOrder() {
         Authorizer gate = authorizer;
+        Set<String> current = new java.util.HashSet<>();
         for (AssetCard described : provider.describeAssets(group, identity.peerId(),
                 clock.instant())) {
             AssetCard card = afterLastIssue(described);
@@ -415,16 +625,38 @@ public final class ConnectorRuntime implements AutoCloseable {
                 LOG.log(System.Logger.Level.WARNING, "connector " + connectorName
                         + " is not permitted CONNECTOR_SERVE for asset '" + card.asset()
                         + "'; not advertising it");
+                // At once, not at the end of the loop: until then the replica watch would still count the refused
+                // asset as published and restore its card for a full lease (review ca809187). Its card stays in
+                // cardsByAsset so close() still withdraws it while it is live.
+                synchronized (cardLock) {
+                    if (currentAssets.contains(card.asset())) {
+                        Set<String> left = new java.util.HashSet<>(currentAssets);
+                        left.remove(card.asset());
+                        currentAssets = Set.copyOf(left);
+                    }
+                }
                 continue;
             }
-            boolean added = freshnessByAsset.put(card.asset(), parseFreshness(card.freshness())) == null;
-            invokeOpsByAsset.put(card.asset(), Set.copyOf(AssetInvocations.invokeOps(card)));
-            cardsByAsset.put(card.asset(), card);
-            discovery.publish(signer.sign(card, identity));
+            boolean added;
+            // Under the card lock and only while running, so a refresh already under way when close() withdraws the
+            // cards cannot publish them again after the withdrawal (the ModelCardPublisher rule, review finding 5).
+            synchronized (cardLock) {
+                if (!running) {
+                    return;
+                }
+                added = freshnessByAsset.put(card.asset(), parseFreshness(card.freshness())) == null;
+                invokeOpsByAsset.put(card.asset(), Set.copyOf(AssetInvocations.invokeOps(card)));
+                cardsByAsset.put(card.asset(), card);
+                discovery.publish(signer.sign(card, identity));
+            }
+            current.add(card.asset());
             if (added) {
                 serveAssets.run(); // a loop with nothing to take for looks again now
                 invokeAssets.run();
             }
+        }
+        synchronized (cardLock) {
+            currentAssets = Set.copyOf(current); // a refused or no longer described asset drops out here
         }
     }
 
@@ -533,7 +765,28 @@ public final class ConnectorRuntime implements AutoCloseable {
 
     @Override
     public synchronized void close() {
-        running = false;
+        running = false; // a refresh checks it under the card lock, which the withdrawal takes after it
+        stripeQueueSpace.run();
+        if (loop != null) {
+            loop.interrupt();
+            loop = null;
+        }
+        if (invokeLoops != null) {
+            invokeLoops.forEach(Thread::interrupt);
+            invokeLoops = null;
+        }
+        if (adWatch != null) {
+            closeQuietly(adWatch);
+            adWatch = null;
+        }
+        if (replicaWatch != null) {
+            replicaWatch.interrupt();
+            replicaWatch = null;
+        }
+        if (!cardsClosed) {
+            cardsClosed = true; // a second close would list the cards again for the withdrawal lease
+            withdrawCards();
+        }
         if (mirror != null) {
             mirror.close();
             mirror = null;
@@ -546,13 +799,165 @@ public final class ConnectorRuntime implements AutoCloseable {
             }
             feed = null;
         }
-        if (loop != null) {
-            loop.interrupt();
-            loop = null;
+        boolean drained = true;
+        java.util.concurrent.Semaphore permits = invokePermits;
+        int max = invokePermitsMax;
+        invokePermits = null;
+        if (permits != null && max > 0) {
+            drained = drainPermits(permits, max);
         }
-        if (invokeLoop != null) {
-            invokeLoop.interrupt();
-            invokeLoop = null;
+        if (ownedInvokeExecutor != null) {
+            if (drained) {
+                ownedInvokeExecutor.shutdown();
+            } else {
+                ownedInvokeExecutor.shutdownNow();
+            }
+            ownedInvokeExecutor = null;
+        }
+    }
+
+    /**
+     * How long the withdrawn version of a card lives in the caches: long enough for rumor and many anti-entropy rounds
+     * (the default gossip period is one second) to carry it to every member, far shorter than an AssetCard's own TTL
+     * (PT15M by default), and never longer than the card's own TTL.
+     */
+    static final Duration WITHDRAWAL_TTL = Duration.ofSeconds(30);
+
+    /** How long close() waits for the withdrawal to be handed to discovery before it gives up and lets the cards lapse. */
+    static final Duration WITHDRAWAL_WAIT = Duration.ofSeconds(2);
+
+    /**
+     * Withdraws every card this runtime published and has not seen lapse, on a clean close (PWS gotcha 0b6ce79a, task
+     * a9a00783): each is reissued under a strictly newer {@code issued} with a {@link #WITHDRAWAL_TTL} lease, the way
+     * {@code ModelCardPublisher.withdraw} supersedes its cards. Every cache keeps only the newest version of an id, so
+     * the short-lived version replaces the long one and then lapses, and no cache holds the card after it. No new wire
+     * record: the card's fields are the last ones published, only {@code issued} and {@code ttl} change.
+     *
+     * <p>Best-effort and bounded: the publishing runs on its own thread and close() waits at most
+     * {@link #WITHDRAWAL_WAIT}. A card whose withdrawal fails or never arrives lapses at its own TTL, as a crashed
+     * connector's cards do, and the platform's membership filter covers those.
+     */
+    private void withdrawCards() {
+        if (cardsByAsset.isEmpty()) {
+            return;
+        }
+        Thread withdrawal = Thread.ofVirtual().name("connector-withdraw-" + connectorName).start(() -> {
+            synchronized (cardLock) {
+                java.time.Instant now = clock.instant();
+                for (AssetCard card : cardsByAsset.values()) {
+                    if (!card.issued().plus(card.ttl()).isAfter(now)) {
+                        continue; // already lapsed everywhere: a withdrawal would only show it again
+                    }
+                    try {
+                        Duration ttl = card.ttl().compareTo(WITHDRAWAL_TTL) < 0 ? card.ttl() : WITHDRAWAL_TTL;
+                        AssetCard gone = new AssetCard(card.id(), card.issuer(), card.group(),
+                                cardIssues.next(card.id(), now), ttl, card.asset(), card.uri(), card.description(),
+                                card.shape(), card.freshness(), card.costHints(), card.access());
+                        discovery.publish(signer.sign(gone, identity));
+                        cardsWithdrawn.incrementAndGet();
+                    } catch (RuntimeException e) {
+                        LOG.log(System.Logger.Level.WARNING, "connector " + connectorName + " could not withdraw the"
+                                + " card of asset '" + card.asset() + "'; it lapses at its TTL", e);
+                    }
+                }
+            }
+        });
+        try {
+            if (!withdrawal.join(WITHDRAWAL_WAIT)) {
+                LOG.log(System.Logger.Level.WARNING, "connector " + connectorName + " withdrawal still running after "
+                        + WITHDRAWAL_WAIT + "; its cards lapse at their TTL if it never finishes");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Test seam: how many cards close() withdrew. */
+    int cardsWithdrawn() {
+        return cardsWithdrawn.get();
+    }
+
+    /** Test seam: how many cards this runtime republished after a replica withdrew the same card. */
+    int replicaRestores() {
+        return replicaRestores.get();
+    }
+
+    /** Test seam: runs one pass of the replica watch on the caller's thread. */
+    void restoreReplicaWithdrawalsNow() {
+        restoreAfterReplicaWithdrawal();
+    }
+
+    /**
+     * Replicas share their cards' ids (CC-L-08), and a cache holds one version of an id, so a replica's withdrawal on
+     * its close supersedes this runtime's card too, and then lapses. This loop watches the cache and, when the version
+     * held for one of this runtime's cards is a replica's that ends before this runtime's own last card would have, it
+     * republishes its card at once rather than at the next refresh. A replica's ordinary card ends later than the one it
+     * superseded, so replicas refreshing in turn never set it off. Only the cards the last refresh published are
+     * republished ({@link #currentAssets}): an asset refused CONNECTOR_SERVE or no longer described stays withdrawn.
+     */
+    private void watchReplicaWithdrawals(ai.badmonkey.agentspaces.common.time.ChangeSignal adsMoved) {
+        try {
+            while (running) {
+                long seen = adsMoved.seen();
+                restoreAfterReplicaWithdrawal();
+                adsMoved.await(seen, ai.badmonkey.agentspaces.common.time.Waits.deadline(adsMoved.time(),
+                        ai.badmonkey.agentspaces.common.time.Waits.BACKSTOP));
+            }
+        } catch (InterruptedException e) {
+            // closed
+        } catch (RuntimeException e) {
+            LOG.log(System.Logger.Level.WARNING, "connector " + connectorName + " stopped watching its replicas'"
+                    + " withdrawals; its cards come back at the next refresh", e);
+        }
+    }
+
+    private void restoreAfterReplicaWithdrawal() {
+        Predicate<PeerId> peers = replicas;
+        if (peers == null) {
+            return;
+        }
+        java.time.Instant now = clock.instant();
+        Map<String, AssetCard> mineById = new java.util.HashMap<>();
+        for (String asset : currentAssets) {
+            AssetCard mine = cardsByAsset.get(asset);
+            if (mine != null && mine.issued().plus(mine.ttl()).isAfter(now)) {
+                mineById.put(mine.id(), mine);
+            }
+        }
+        if (mineById.isEmpty()) {
+            return;
+        }
+        // One scan of the cache per change for all of this runtime's cards; a cache holds one version of an id.
+        for (AssetCard theirs : discovery.find(AssetCard.class, card -> mineById.containsKey(card.id()))) {
+            AssetCard mine = mineById.get(theirs.id());
+            java.time.Instant ends = mine.issued().plus(mine.ttl());
+            if (theirs.issuer().equals(identity.peerId()) || !peers.test(theirs.issuer())
+                    || !theirs.issued().plus(theirs.ttl()).isBefore(ends)) {
+                continue;
+            }
+            synchronized (cardLock) {
+                if (!running) {
+                    return;
+                }
+                if (!currentAssets.contains(mine.asset()) || cardsByAsset.get(mine.asset()) != mine) {
+                    continue; // a refresh meanwhile dropped or replaced it: the refresh's card stands
+                }
+                Authorizer gate = authorizer;
+                if (gate != null && !gate.permits(identity.peerId(), Authorizer.Operation.CONNECTOR_SERVE,
+                        mine.asset())) {
+                    continue; // refused since the last refresh: the withdrawal stands (review ca809187)
+                }
+                // Later than the replica's version, whose issuer's clock may be at or past this one's: an equal
+                // issue instant leaves the withdrawal in every cache.
+                java.time.Instant after = theirs.issued().plusMillis(1);
+                AssetCard again = new AssetCard(mine.id(), mine.issuer(), mine.group(),
+                        cardIssues.next(mine.id(), after.isAfter(now) ? after : now),
+                        mine.ttl(), mine.asset(), mine.uri(), mine.description(), mine.shape(), mine.freshness(),
+                        mine.costHints(), mine.access());
+                cardsByAsset.put(again.asset(), again);
+                discovery.publish(signer.sign(again, identity));
+                replicaRestores.incrementAndGet();
+            }
         }
     }
 
@@ -787,6 +1192,20 @@ public final class ConnectorRuntime implements AutoCloseable {
 
     private void invokeLoop() {
         while (running) {
+            java.util.concurrent.Executor exec = invokeExecutor != null ? invokeExecutor : ownedInvokeExecutor;
+            java.util.concurrent.Semaphore permits = invokePermits;
+            if (permits != null) {
+                try {
+                    permits.acquire();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+            if (!running) {
+                releaseQuietly(permits);
+                return;
+            }
             Space space = invocationSpace;
             Optional<TakenEntry<AssetInvocation>> taken;
             Map<String, PeerId> requesters;
@@ -794,14 +1213,34 @@ public final class ConnectorRuntime implements AutoCloseable {
                 long seen = invokeAssets.seen(); // before the look: an asset added meanwhile is not missed
                 Object[] assets = freshnessByAsset.keySet().toArray();
                 if (assets.length == 0) {
+                    releaseQuietly(permits);
                     awaitAssets(invokeAssets, seen);
                     continue;
                 }
                 Set<String> others = selfServed;
-                Template<AssetInvocation> mine = Template.of(AssetInvocation.class)
-                        .where("asset", Matchers.in(assets));
-                if (!others.isEmpty()) {
-                    mine = mine.where("operation", Matchers.predicate(op -> !others.contains(String.valueOf(op))));
+                Template<AssetInvocation> mine;
+                Duration takeWait;
+                if (isStripeQueueFull()) {
+                    long queueSeen = stripeQueueSpace.seen();
+                    Set<String> readOnly = alwaysReadOnlyOps(assets, others);
+                    if (readOnly.isEmpty()) {
+                        releaseQuietly(permits);
+                        if (isStripeQueueFull() && running) {
+                            awaitStripeQueueSpace(queueSeen);
+                        }
+                        continue;
+                    }
+                    mine = Template.of(AssetInvocation.class)
+                            .where("asset", Matchers.in(assets))
+                            .where("operation", Matchers.predicate(op -> readOnly.contains(String.valueOf(op))));
+                    takeWait = Duration.ofMillis(50);
+                } else {
+                    mine = Template.of(AssetInvocation.class)
+                            .where("asset", Matchers.in(assets));
+                    if (!others.isEmpty()) {
+                        mine = mine.where("operation", Matchers.predicate(op -> !others.contains(String.valueOf(op))));
+                    }
+                    takeWait = Duration.ofSeconds(1);
                 }
                 // A space other than a replicated one gives no record of a claimed entry, so there the
                 // requesting peer is read before the take: a template read cannot see an entry while
@@ -813,20 +1252,378 @@ public final class ConnectorRuntime implements AutoCloseable {
                         requesters.put(issued.entry().invocationId(), issued.issuer().peer());
                     }
                 }
-                taken = space.take(mine, Lease.of(invokeLease), Duration.ofSeconds(1));
+                taken = space.take(mine, Lease.of(invokeLease), takeWait);
             } catch (InterruptedException e) {
+                releaseQuietly(permits);
                 Thread.currentThread().interrupt();
                 return;
             } catch (RuntimeException e) {
+                releaseQuietly(permits);
                 if (running) {
                     LOG.log(System.Logger.Level.WARNING, "invocation take failed", e);
                 }
                 continue;
             }
             if (taken.isEmpty()) {
+                releaseQuietly(permits);
                 continue;
             }
-            handle(space, taken.get(), requesters);
+            if (!running) {
+                releaseQuietly(permits);
+                return;
+            }
+            dispatchInvocation(space, taken.get(), requesters, null, exec, permits);
+        }
+    }
+
+    /**
+     * Dispatches one taken invocation under the caller's held concurrency permit:
+     * deduplicates concurrent runs of the same {@code invocationId} ({@link #inFlight} + {@link #answered}),
+     * runs read-only operations (per card {@code effects.<op>}) directly, and chains mutating operations per stripe
+     * without holding permits while queued (releasing the permit when queued behind an active write and renewing
+     * the queued claim while it waits). Caller-runs fallback prevents stranding claims on executor rejection.
+     */
+    void dispatchInvocation(Space space, TakenEntry<AssetInvocation> taken, Map<String, PeerId> requesters,
+                            HeldInvocation existingHeld, java.util.concurrent.Executor exec,
+                            java.util.concurrent.Semaphore permits) {
+        if (!running) {
+            closeHeld(existingHeld);
+            releaseQuietly(permits);
+            return;
+        }
+        long arrived = System.nanoTime();
+        AssetInvocation inv = taken.entry();
+        String id = inv.invocationId();
+
+        // 1. Fast path: already answered in memory -> answer without stripe wait or running the target.
+        Answered remembered = answered.get(id);
+        if (remembered != null) {
+            AssetInvocationResult cached = remembered.result();
+            closeHeld(existingHeld);
+            submitOrRun(exec, () -> {
+                try {
+                    answerRemembered(space, taken, id, cached);
+                } finally {
+                    releaseQuietly(permits);
+                }
+            });
+            return;
+        }
+
+        // 2. Per-invocation-id exclusion: claim leadership or attach as a follower waiting on the running leader.
+        java.util.concurrent.CompletableFuture<AssetInvocationResult> mine = new java.util.concurrent.CompletableFuture<>();
+        java.util.concurrent.CompletableFuture<AssetInvocationResult> existing = inFlight.putIfAbsent(id, mine);
+        if (existing != null) {
+            attachFollower(space, taken, requesters, existingHeld, existing, exec, permits);
+            return;
+        }
+
+        // 3. Re-check answered after registering in inFlight: a previous leader writes answered before
+        //    removing from inFlight, so this closes the check-then-act race completely.
+        Answered rechecked = answered.get(id);
+        if (rechecked != null) {
+            AssetInvocationResult cached = rechecked.result();
+            inFlight.remove(id, mine);
+            mine.complete(cached);
+            closeHeld(existingHeld);
+            submitOrRun(exec, () -> {
+                try {
+                    answerRemembered(space, taken, id, cached);
+                } finally {
+                    releaseQuietly(permits);
+                }
+            });
+            return;
+        }
+
+        StripeItem item = new StripeItem(space, taken, requesters, mine, arrived, existingHeld);
+
+        // 4. Read-only operations run concurrently without stripe serialization.
+        if (isReadOnly(inv)) {
+            submitOrRun(exec, () -> {
+                try {
+                    executeLeader(item);
+                } finally {
+                    releaseQuietly(permits);
+                }
+            });
+            return;
+        }
+
+        // 5. Mutating operations serialize per stripe without holding permits for queued entries.
+        StripeLane stripe = keyStripes[writeStripe(inv)];
+        boolean startNow;
+        synchronized (stripe) {
+            if (!running) {
+                cancelItem(item);
+                releaseQuietly(permits);
+                return;
+            }
+            if (!stripe.active) {
+                stripe.active = true;
+                startNow = true;
+            } else {
+                if (item.held == null) {
+                    item.held = startHeld(taken, false);
+                }
+                stripe.queue.addLast(item);
+                queuedWrites.incrementAndGet();
+                startNow = false;
+            }
+        }
+        if (!startNow) {
+            releaseQuietly(permits);
+            return;
+        }
+        submitOrRun(exec, () -> executeStripeChain(stripe, item, exec, permits));
+    }
+
+    private void executeStripeChain(StripeLane stripe, StripeItem first,
+                                    java.util.concurrent.Executor exec, java.util.concurrent.Semaphore permits) {
+        StripeItem current = first;
+        while (true) {
+            try {
+                executeLeader(current);
+            } catch (Throwable t) {
+                LOG.log(System.Logger.Level.WARNING, "unexpected failure executing invocation "
+                        + current.taken.entry().invocationId(), t);
+            }
+            StripeItem next;
+            boolean freed = false;
+            synchronized (stripe) {
+                if (!running) {
+                    freed = cancelStripeQueue(stripe);
+                    stripe.active = false;
+                    releaseQuietly(permits);
+                    if (freed) {
+                        stripeQueueSpace.run();
+                    }
+                    return;
+                }
+                next = stripe.queue.pollFirst();
+                if (next == null) {
+                    stripe.active = false;
+                    releaseQuietly(permits);
+                    return;
+                }
+                queuedWrites.decrementAndGet();
+            }
+            stripeQueueSpace.run();
+            if (exec != null) {
+                StripeItem handed = next;
+                try {
+                    exec.execute(() -> executeStripeChain(stripe, handed, exec, permits));
+                    return;
+                } catch (RuntimeException rejected) {
+                    if (running) {
+                        LOG.log(System.Logger.Level.WARNING,
+                                "invocation dispatch rejected; running queued write inline", rejected);
+                    }
+                    // Continue inline in this loop with the already-held permit (no recursion).
+                }
+            }
+            current = next;
+        }
+    }
+
+    private boolean cancelStripeQueue(StripeLane stripe) {
+        StripeItem queued;
+        boolean removed = false;
+        while ((queued = stripe.queue.pollFirst()) != null) {
+            queuedWrites.decrementAndGet();
+            removed = true;
+            cancelItem(queued);
+        }
+        return removed;
+    }
+
+    private void cancelItem(StripeItem item) {
+        closeHeld(item.held);
+        String id = item.taken.entry().invocationId();
+        inFlight.remove(id, item.future);
+        item.future.complete(null);
+    }
+
+    private void attachFollower(Space space, TakenEntry<AssetInvocation> taken, Map<String, PeerId> requesters,
+                                HeldInvocation existingHeld,
+                                java.util.concurrent.CompletableFuture<AssetInvocationResult> existing,
+                                java.util.concurrent.Executor exec, java.util.concurrent.Semaphore permits) {
+        String id = taken.entry().invocationId();
+        closeHeld(existingHeld);
+        WaitingRenewer renewer = new WaitingRenewer(taken, id);
+        releaseQuietly(permits);
+        existing.whenComplete((res, err) -> {
+            renewer.stop();
+            if (!running) {
+                return;
+            }
+            if (err == null && res != null && !notFinal(res)) {
+                answerRemembered(space, taken, id, res);
+                return;
+            }
+            Thread.ofVirtual().name("connector-retry-" + id).start(() -> {
+                if (!running) {
+                    return;
+                }
+                if (permits != null) {
+                    boolean acquired = false;
+                    while (running && !acquired) {
+                        try {
+                            acquired = permits.tryAcquire(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                    if (!acquired) {
+                        return;
+                    }
+                    if (!running) {
+                        permits.release();
+                        return;
+                    }
+                }
+                dispatchInvocation(space, taken, requesters, null, exec, permits);
+            });
+        });
+    }
+
+    private void submitOrRun(java.util.concurrent.Executor exec, Runnable task) {
+        if (exec == null) {
+            task.run();
+            return;
+        }
+        try {
+            exec.execute(task);
+        } catch (RuntimeException rejected) {
+            if (running) {
+                LOG.log(System.Logger.Level.WARNING, "invocation dispatch rejected; running inline", rejected);
+            }
+            task.run();
+        }
+    }
+
+    private static void releaseQuietly(java.util.concurrent.Semaphore permits) {
+        if (permits != null) {
+            permits.release();
+        }
+    }
+
+    private static void closeHeld(HeldInvocation held) {
+        if (held != null) {
+            held.close();
+        }
+    }
+
+    /**
+     * Whether an invocation is read-only according to its card's {@code effects.<op>} declaration
+     * (falling back to {@link #READ_OPS} when a card declares no effects for the operation).
+     */
+    boolean isReadOnly(AssetInvocation inv) {
+        return isReadOnly(inv.asset(), inv.operation());
+    }
+
+    private boolean isReadOnly(String asset, String operation) {
+        AssetCard card = cardsByAsset.get(asset);
+        if (card != null && card.access() != null) {
+            String effects = card.access().get("effects." + operation);
+            if (effects != null && !effects.isBlank()) {
+                boolean hasReads = false;
+                for (String token : effects.split(",")) {
+                    String mark = token.strip().toLowerCase(java.util.Locale.ROOT);
+                    if (mark.isEmpty()) {
+                        continue;
+                    }
+                    if (mark.equals("reads")) {
+                        hasReads = true;
+                    } else if (mark.startsWith("write") || mark.equals("destructive")) {
+                        return false;
+                    }
+                }
+                return hasReads;
+            }
+        }
+        String op = operation == null ? "" : operation.toLowerCase(java.util.Locale.ROOT);
+        return READ_OPS.contains(op);
+    }
+
+    /**
+     * Operations that are guaranteed read-only across every currently advertised asset (excluding {@code excluded}),
+     * so take loops can keep serving reads while the mutating stripe queue is at capacity without admitting another
+     * mutating claim.
+     */
+    Set<String> alwaysReadOnlyOps(Object[] assets, Set<String> excluded) {
+        Set<String> candidates = new java.util.HashSet<>();
+        for (Object a : assets) {
+            Set<String> ops = invokeOpsByAsset.get(String.valueOf(a));
+            if (ops != null) {
+                candidates.addAll(ops);
+            }
+        }
+        candidates.removeAll(excluded);
+        candidates.removeIf(op -> {
+            for (Object a : assets) {
+                if (!isReadOnly(String.valueOf(a), op)) {
+                    return true;
+                }
+            }
+            return false;
+        });
+        return candidates;
+    }
+
+    /**
+     * Stripe index for a mutating invocation: keyed by {@code asset + key} (or {@code path} for file providers),
+     * falling back to {@code asset} for keyless writes and providers keyed on arbitrary columns so writes never
+     * silently run in parallel on the same target.
+     */
+    private int writeStripe(AssetInvocation inv) {
+        String key = null;
+        if (inv.params() != null) {
+            key = inv.params().get("key");
+            if (key == null || key.isBlank()) {
+                key = inv.params().get("path");
+            }
+        }
+        String scope = (key != null && !key.isBlank())
+                ? inv.asset() + "\0" + key
+                : inv.asset();
+        return Math.floorMod(scope.hashCode(), KEY_STRIPES);
+    }
+
+    private void answerRemembered(Space space, TakenEntry<AssetInvocation> taken, String id,
+                                  AssetInvocationResult remembered) {
+        repeated.incrementAndGet();
+        // The earlier result still serves the window: complete the retry under it. Otherwise
+        // write the remembered result again; the target never runs twice here.
+        boolean live = space.readAllIssued(Template.of(AssetInvocationResult.class)
+                        .where("invocationId", eq(id)), 16).stream()
+                .anyMatch(r -> r.issuer().peer().equals(identity.peerId()));
+        if (live) {
+            completeQuietly(space, taken);
+        } else if (finish(space, taken, remembered)) {
+            owedMirror.remove(id); // this connector's own result now answers the id
+        }
+    }
+
+    private void executeLeader(StripeItem item) {
+        String id = item.taken.entry().invocationId();
+        AssetInvocationResult outcome = null;
+        try {
+            if (!running) {
+                return;
+            }
+            HeldInvocation preHeld = item.held;
+            if (preHeld != null && preHeld.lapsed()) {
+                LOG.log(System.Logger.Level.WARNING, "invocation " + id + " lapsed before running ("
+                        + preHeld.lapseCause + "); dropping without invoking target");
+                return;
+            }
+            outcome = handleLeader(item);
+        } finally {
+            closeHeld(item.held);
+            inFlight.remove(id, item.future);
+            item.future.complete(outcome);
         }
     }
 
@@ -838,24 +1635,17 @@ public final class ConnectorRuntime implements AutoCloseable {
      * the same id is answered without a second run; the result written, then
      * the take completed.
      */
-    private void handle(Space space, TakenEntry<AssetInvocation> taken, Map<String, PeerId> requesters) {
-        long arrived = System.nanoTime();   // RMX-Q-MNT-03: a refusal carries its measured time from the take
+    private AssetInvocationResult handleLeader(StripeItem item) {
+        Space space = item.space;
+        TakenEntry<AssetInvocation> taken = item.taken;
+        Map<String, PeerId> requesters = item.requesters;
+        long arrived = item.arrivedNanos;   // RMX-Q-MNT-03: a refusal carries its measured time from the take
         AssetInvocation invocation = taken.entry();
         String id = invocation.invocationId();
         Answered remembered = answered.get(id);
         if (remembered != null) {
-            repeated.incrementAndGet();
-            // The earlier result still serves the window: complete the retry under it. Otherwise
-            // write the remembered result again; the target never runs twice here.
-            boolean live = space.readAllIssued(Template.of(AssetInvocationResult.class)
-                            .where("invocationId", eq(id)), 16).stream()
-                    .anyMatch(r -> r.issuer().peer().equals(identity.peerId()));
-            if (live) {
-                completeQuietly(space, taken);
-            } else if (finish(space, taken, remembered.result())) {
-                owedMirror.remove(id); // this connector's own result now answers the id
-            }
-            return;
+            answerRemembered(space, taken, id, remembered.result());
+            return remembered.result();
         }
         // The requester is the signer of the entry taken. Any member can write an invocation under an id another
         // member's invocation carries, so a replicated space answers from the taken entry's own record, which it
@@ -912,14 +1702,26 @@ public final class ConnectorRuntime implements AutoCloseable {
             result = timed(result, arrived);
             remember(id, result);
         } else {
+            boolean ranOrReused = false;
             try {
                 AssetInvocationResult fromReplica = replicaResult(space, id);
                 if (fromReplica != null) {
                     repeated.incrementAndGet();
                     result = fromReplica;
+                    ranOrReused = true;
                 } else {
-                    HeldInvocation held = runHeld(taken, invocation, requester, signer, signerKey);
-                    result = held.result;
+                    HeldInvocation held = item.held;
+                    if (held == null) {
+                        held = startHeld(taken, true);
+                        item.held = held;
+                    } else if (!held.beginRunning()) {
+                        LOG.log(System.Logger.Level.WARNING, "invocation " + id + " lapsed before running ("
+                                + held.lapseCause + "); dropping without invoking target");
+                        return null;
+                    }
+                    ranOrReused = true;
+                    result = run(invocation, requester, signer, signerKey);
+                    held.result = result;
                     if (held.lapsed()) {
                         // C05 (SPEC v0.1.37 §7.4 and §9.4): the claim lapsed while the operation ran (it is no longer this
                         // connector's, or a sleep outlasted its lease); another replica may hold the invocation now, so
@@ -930,7 +1732,7 @@ public final class ConnectorRuntime implements AutoCloseable {
                                 + " written");
                         remember(id, result);
                         oweMirror(space, id);
-                        return;
+                        return result;
                     }
                 }
                 remember(id, result);
@@ -939,11 +1741,12 @@ public final class ConnectorRuntime implements AutoCloseable {
                 // final (unavailable) gives the approval back and the resend runs on it; a final one, or none, leaves
                 // it used (owner approved 2026-12-28)
                 if (approvals != null && approvalCard != null) {
-                    approvals.settle(approvalCard, invocation, result == null || !notFinal(result));
+                    approvals.settle(approvalCard, invocation, ranOrReused && (result == null || !notFinal(result)));
                 }
             }
         }
         finish(space, taken, result);
+        return result;
     }
 
     /** The source gate's refusal code for an approval not decided or not arrived yet; never remembered for a retry. */
@@ -1044,59 +1847,60 @@ public final class ConnectorRuntime implements AutoCloseable {
         }
     }
 
+    private ai.badmonkey.agentspaces.common.time.TimeSource renewTimeSource() {
+        return clock instanceof ai.badmonkey.agentspaces.common.time.TimeSource source
+                && !ai.badmonkey.agentspaces.common.time.TimeSources.followsWall(source)
+                ? source : ai.badmonkey.agentspaces.common.time.TimeSource.system();
+    }
+
     /**
-     * Runs an invocation while renewing its claim every half {@link #invokeLease}, so an operation
-     * that outlasts the lease (a large upload) keeps the invocation claimed and a retry under the
-     * same id waits for this run instead of starting another (CC-L-03).
+     * Starts renewing a held invocation's claim every half {@link #invokeLease}, so an operation
+     * that waits in a queue/buffer or outlasts the lease keeps the invocation claimed and a retry
+     * under the same id waits for this run instead of starting another (CC-L-03, C05). When
+     * {@code targetStarted} is false (queued/buffered), renewal runs without starting the hold
+     * limit or watchdog until {@link HeldInvocation#beginRunning()} marks target execution.
      */
-    private HeldInvocation runHeld(TakenEntry<AssetInvocation> taken, AssetInvocation invocation,
-                                   PeerId requester, AgentId signer, byte[] signerKey) {
+    private HeldInvocation startHeld(TakenEntry<AssetInvocation> taken, boolean targetStarted) {
         Duration lease = invokeLease;
-        Duration every = lease.dividedBy(2).isZero() ? lease : lease.dividedBy(2);
-        Duration limit = holdLimit;
         // §10.16, owner decision 2 (2026-11-22): the watchdog names an operation that holds its claim long, and an
         // optional hold limit (off by default) stops the renewal of a hung one.
-        ai.badmonkey.agentspaces.common.time.TimeSource time =
-                clock instanceof ai.badmonkey.agentspaces.common.time.TimeSource source
-                        && !ai.badmonkey.agentspaces.common.time.TimeSources.followsWall(source)
-                        ? source : ai.badmonkey.agentspaces.common.time.TimeSource.system();
-        long heldSince = time.monoNanos();
-        ai.badmonkey.agentspaces.common.time.Watchdog.Registration heldWatch = time.watchdog().registerHeld(
-                new ai.badmonkey.agentspaces.common.time.Watchdog.Held(connectorName,
-                        invocation.asset() + "/" + invocation.operation(), String.valueOf(taken.entryId()),
-                        heldSince));
-        HeldInvocation held = new HeldInvocation(taken, lease, invocation, time, heldSince, limit);
-        // The renewal ends with the operation or with this connector, whichever comes first: close() interrupts the
-        // invoke loop, but an operation that ignores the interrupt would otherwise hold its claim for as long as it
-        // hung, and no replica could take it (srad/agentspaces-event-loop.md §10.14). It ends, too, once the claim
-        // has lapsed (C05).
-        Thread renewer = Thread.ofVirtual().name("connector-renew-" + invocation.invocationId()).start(() -> {
-            while (!Thread.currentThread().isInterrupted() && running) {
-                try {
-                    time.sleep(every);
-                } catch (InterruptedException e) {
-                    return;
+        ai.badmonkey.agentspaces.common.time.TimeSource time = renewTimeSource();
+        return new HeldInvocation(taken, lease, taken.entry(), time, targetStarted);
+    }
+
+    /** Lightweight claim renewer for a duplicate follower waiting on an already in-flight invocation. */
+    private final class WaitingRenewer {
+        private final java.util.concurrent.atomic.AtomicBoolean stopped = new java.util.concurrent.atomic.AtomicBoolean();
+        private final Thread thread;
+
+        WaitingRenewer(TakenEntry<AssetInvocation> taken, String id) {
+            Duration lease = invokeLease;
+            Duration every = lease.dividedBy(2).isZero() ? lease : lease.dividedBy(2);
+            ai.badmonkey.agentspaces.common.time.TimeSource time = renewTimeSource();
+            this.thread = Thread.ofVirtual().name("connector-wait-renew-" + id).start(() -> {
+                while (!stopped.get() && !Thread.currentThread().isInterrupted() && running) {
+                    try {
+                        time.sleep(every);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    if (stopped.get() || !running) {
+                        return;
+                    }
+                    try {
+                        taken.renew(lease);
+                        renewals.incrementAndGet();
+                    } catch (RuntimeException e) {
+                        return;
+                    }
                 }
-                if (!running) {
-                    return; // closed while this slept
-                }
-                if (!held.renew(false)) {
-                    return;
-                }
+            });
+        }
+
+        void stop() {
+            if (stopped.compareAndSet(false, true)) {
+                thread.interrupt();
             }
-        });
-        // C05 (SPEC v0.1.37 §7.4 and §9.4, as AgentBinder's held take): a wake from a sleep, any wall step, or a timer
-        // wake more than 30 s late with no wall step (a frozen process) re-checks the claim at once
-        AutoCloseable woke = time.onWallStep(step -> held.renew(true));
-        AutoCloseable late = time.onLateWake(lateness -> held.renew(true));
-        try {
-            held.result = run(invocation, requester, signer, signerKey);
-            return held;
-        } finally {
-            renewer.interrupt();
-            closeQuietly(woke);
-            closeQuietly(late);
-            heldWatch.close();
         }
     }
 
@@ -1135,33 +1939,102 @@ public final class ConnectorRuntime implements AutoCloseable {
     }
 
     /**
-     * One held invocation while its operation runs: its own lease end on the wall clock, renewed by the renewer and by
-     * a wake's re-check (C05). Once lapsed it stays lapsed: nothing renews it again, and its result is late. Guarded
-     * by itself.
+     * One held invocation while it waits or its operation runs: its own lease end on the wall clock, renewed by the
+     * renewer and by a wake's re-check (C05). Once lapsed it stays lapsed: nothing renews it again, and its result is
+     * late. Guarded by itself.
      */
-    private final class HeldInvocation {
+    final class HeldInvocation implements AutoCloseable {
         final TakenEntry<AssetInvocation> taken;
         final Duration lease;
         final AssetInvocation invocation;
         final ai.badmonkey.agentspaces.common.time.TimeSource time;
-        final long heldSince;
-        final Duration limit;
+        private boolean targetStarted;
+        private long runningSinceNanos;
+        private Duration limit;
+        private ai.badmonkey.agentspaces.common.time.Watchdog.Registration heldWatch;
+        private final Thread renewer;
+        private final AutoCloseable woke;
+        private final AutoCloseable late;
+        private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
         long expiresAtMillis;
         private boolean lapsed;
-        /** Set when the renewal ended for good: the hold limit, or a failed renewal. */
+        /** Set when the renewal ended for good: the hold limit, close, or a failed renewal. */
         private boolean stopped;
         volatile String lapseCause;
         volatile AssetInvocationResult result;
 
         HeldInvocation(TakenEntry<AssetInvocation> taken, Duration lease, AssetInvocation invocation,
-                       ai.badmonkey.agentspaces.common.time.TimeSource time, long heldSince, Duration limit) {
+                       ai.badmonkey.agentspaces.common.time.TimeSource time, boolean targetStarted) {
             this.taken = taken;
             this.lease = lease;
             this.invocation = invocation;
             this.time = time;
-            this.heldSince = heldSince;
-            this.limit = limit;
             this.expiresAtMillis = clock.millis() + lease.toMillis();
+            if (targetStarted) {
+                beginRunning();
+            }
+            Duration every = lease.dividedBy(2).isZero() ? lease : lease.dividedBy(2);
+            // The renewal ends with the operation or with this connector, whichever comes first: close() interrupts the
+            // invoke loop, but an operation that ignores the interrupt would otherwise hold its claim for as long as it
+            // hung, and no replica could take it (srad/agentspaces-event-loop.md §10.14). It ends, too, once the claim
+            // has lapsed (C05).
+            this.renewer = Thread.ofVirtual().name("connector-renew-" + invocation.invocationId()).start(() -> {
+                while (!Thread.currentThread().isInterrupted() && running && !closed.get()) {
+                    try {
+                        time.sleep(every);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    if (!running || closed.get()) {
+                        return; // closed while this slept
+                    }
+                    if (!renew(false)) {
+                        return;
+                    }
+                }
+            });
+            // C05 (SPEC v0.1.37 §7.4 and §9.4, as AgentBinder's held take): a wake from a sleep, any wall step, or a
+            // timer wake more than 30 s late with no wall step (a frozen process) re-checks the claim at once
+            this.woke = time.onWallStep(step -> renew(true));
+            this.late = time.onLateWake(lateness -> renew(true));
+        }
+
+        /**
+         * Marks the start of actual target execution (excluding any prior queue/buffer wait), arming both the
+         * optional hold limit and the watchdog registration. Returns false if the claim already closed or lapsed.
+         */
+        synchronized boolean beginRunning() {
+            if (closed.get() || judgeLapse(clock.millis())) {
+                return false;
+            }
+            if (!targetStarted) {
+                targetStarted = true;
+                runningSinceNanos = time.monoNanos();
+                limit = holdLimit;
+                heldWatch = time.watchdog().registerHeld(
+                        new ai.badmonkey.agentspaces.common.time.Watchdog.Held(connectorName,
+                                invocation.asset() + "/" + invocation.operation(), String.valueOf(taken.entryId()),
+                                runningSinceNanos));
+            }
+            return true;
+        }
+
+        @Override
+        public void close() {
+            if (closed.compareAndSet(false, true)) {
+                ai.badmonkey.agentspaces.common.time.Watchdog.Registration watch;
+                synchronized (this) {
+                    stopped = true;
+                    watch = heldWatch;
+                    heldWatch = null;
+                }
+                renewer.interrupt();
+                closeQuietly(woke);
+                closeQuietly(late);
+                if (watch != null) {
+                    watch.close();
+                }
+            }
         }
 
         /** Marks the claim lapsed once it is no longer this connector's or the wall clock passed its lease end. */
@@ -1193,11 +2066,14 @@ public final class ConnectorRuntime implements AutoCloseable {
 
         /** Renews the claim for its lease if it may still be renewed; returns whether the renewer should go on. */
         synchronized boolean renew(boolean fromWake) {
-            long now = clock.millis();
-            if (judgeLapse(now) || stopped || !running) {
+            if (closed.get() || stopped || !running) {
                 return false;
             }
-            if (limit != null && time.monoNanos() - heldSince >= limit.toNanos()) {
+            long now = clock.millis();
+            if (judgeLapse(now)) {
+                return false;
+            }
+            if (targetStarted && limit != null && time.monoNanos() - runningSinceNanos >= limit.toNanos()) {
                 stopped = true;
                 holdLimitStops.incrementAndGet();
                 LOG.log(System.Logger.Level.WARNING, "operation " + invocation.operation() + " on asset "

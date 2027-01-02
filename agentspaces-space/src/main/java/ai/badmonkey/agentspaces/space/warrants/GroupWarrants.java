@@ -628,7 +628,8 @@ public final class GroupWarrants implements AutoCloseable {
             }
             out.add(new WarrantsIndex.ProvedDelegation(
                     WarrantRules.DELEGATION_PREFIX + HexFormat.of().formatHex(proof.hash()), proof.notAfter(),
-                    proof.founder() ? null : proof.signerKeyHex(), HexFormat.of().formatHex(credentialHash)));
+                    proof.founder() ? null : proof.signerKeyHex(), HexFormat.of().formatHex(credentialHash),
+                    proof.person()));
         }
         return out;
     }
@@ -651,6 +652,19 @@ public final class GroupWarrants implements AutoCloseable {
     public void ownCredentials(List<String> credentials) {
         index.proveDelegations(identity.peerId(), delegationsOf(identity.peerId(), credentials), clock.millis());
         republish();
+    }
+
+    /**
+     * The person a peer is bound to now (SPEC §5.1, v0.1.45): the person its person-bound delegated credentials name,
+     * judged at this call on the space clock (a trusted signer, {@code notAfter} live, neither the delegation nor the
+     * credential revoked, one person across them all), or empty. Read-only attribution for an application, such as a
+     * store of per-person data that accepts a bound peer's request only for its own person; it grants nothing.
+     *
+     * @param peer the peer, as an asset invocation's requester names it
+     * @return the {@code person:<hex>}, or empty
+     */
+    public Optional<String> boundPerson(PeerId peer) {
+        return index.boundPerson(peer, clock.millis());
     }
 
     /** The hint keys whose values this group proves delegations from: {@code aspace:join} first. */

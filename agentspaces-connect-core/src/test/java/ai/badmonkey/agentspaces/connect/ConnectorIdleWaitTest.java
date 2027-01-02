@@ -107,8 +107,10 @@ class ConnectorIdleWaitTest {
                 return orders.query(asset, parameters);
             }
         };
+        // one take loop, so the two loops this counts are the query loop and the take loop (task 8122c42f: a connector
+        // runs one take loop per invocation permit; each waits on the same backstop)
         connector = new ConnectorRuntime(data, discovery, identity, "late-connector", later, groupId, time,
-                Duration.ofMinutes(1));
+                Duration.ofMinutes(1)).invokeConcurrency(1);
         connector.start();
 
         assertThat(parks.tryAcquire(2, 5, TimeUnit.SECONDS))

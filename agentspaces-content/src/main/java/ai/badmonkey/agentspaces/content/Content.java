@@ -37,6 +37,7 @@ import ai.badmonkey.agentspaces.content.tree.TreeStore;
 import ai.badmonkey.agentspaces.discovery.DiscoveryService;
 import ai.badmonkey.agentspaces.peering.blocks.BlockExchange;
 import ai.badmonkey.agentspaces.peering.node.GroupRuntime;
+import ai.badmonkey.agentspaces.space.SpaceAdmissionException;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -2868,8 +2869,15 @@ public final class Content implements ai.badmonkey.agentspaces.api.spi.DueCapabi
             if (manifest.isEmpty() || store.have(root).cardinality() < manifest.get().pieces()) {
                 continue;
             }
-            if (spaces.manifest(root).isPresent()) {
-                continue;
+            try {
+                if (spaces.manifest(root).isPresent()) {
+                    continue;
+                }
+            } catch (SpaceAdmissionException closed) {
+                // OMS stability 2027-01-02: restarted in the same home, the first pass runs before the group's role
+                // book arrives and every space is closed until then; the next space signal or scan repairs
+                LOG.fine(() -> "manifest keepalive deferred for " + root + ": " + closed.getMessage());
+                return next;
             }
             manifestHandles.remove(root); // what it named is gone from the replica
             try {

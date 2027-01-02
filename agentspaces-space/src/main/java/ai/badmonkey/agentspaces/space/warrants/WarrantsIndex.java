@@ -193,17 +193,25 @@ public final class WarrantsIndex {
      * @param signerKeyHex  the signer's raw Ed25519 key as lower-case hex, or null when the founder signed it
      * @param credentialHex the SHA-256 of the delegated credential that proved it, as lower-case hex, or null when not
      *                      known: a revocation of that credential drops the proof (D64)
+     * @param person        the {@code person:<hex>} a person-bound delegation binds its credentials to (SPEC §5.1,
+     *                      v0.1.45), or null: attribution only, never a subject this proof proves
      */
     public record ProvedDelegation(String subject, java.time.Instant notAfter, String signerKeyHex,
-                                   String credentialHex) {
+                                   String credentialHex, String person) {
         public ProvedDelegation {
             Objects.requireNonNull(subject, "subject");
             Objects.requireNonNull(notAfter, "notAfter");
+            person = ai.badmonkey.agentspaces.peering.node.JoinCredentials.personOf(person).orElse(null);
+        }
+
+        /** A proof whose delegation binds no person. */
+        public ProvedDelegation(String subject, java.time.Instant notAfter, String signerKeyHex, String credentialHex) {
+            this(subject, notAfter, signerKeyHex, credentialHex, null);
         }
 
         /** A proof whose credential is not known. */
         public ProvedDelegation(String subject, java.time.Instant notAfter, String signerKeyHex) {
-            this(subject, notAfter, signerKeyHex, null);
+            this(subject, notAfter, signerKeyHex, null, null);
         }
 
         /** Whether it proves its subject at an instant under a book: live, and signed by the founder or a trusted key. */
@@ -515,6 +523,38 @@ public final class WarrantsIndex {
             }
         });
         return live;
+    }
+
+    /**
+     * The person a peer is bound to now (SPEC §5.1, v0.1.45, {@code boundPerson}): the person its person-bound
+     * delegations name, when each of them proves now (before its {@code notAfter} on the space clock, signed by the
+     * founder or a key the counted book lists in {@code delegationKeys}), the group revoked neither the delegation nor
+     * the credential that proved it, and they all name the same person; empty otherwise. Attribution only: the
+     * binding is not a subject, so it grants no role, permission, standing or read, and {@code person:} grants stay
+     * looked up only.
+     *
+     * @param peer      the peer
+     * @param nowMillis the space clock
+     * @return the {@code person:<hex>}, or empty
+     */
+    public Optional<String> boundPerson(PeerId peer, long nowMillis) {
+        Map<String, ProvedDelegation> proved = delegations.get(Objects.requireNonNull(peer, "peer"));
+        if (proved == null) {
+            return Optional.empty();
+        }
+        RoleBook book = view(nowMillis).book();
+        String bound = null;
+        for (ProvedDelegation p : proved.values()) {
+            if (p.person() == null || !p.provesAt(nowMillis, book) || proofRevoked.test(p)) {
+                continue;
+            }
+            if (bound == null) {
+                bound = p.person();
+            } else if (!bound.equals(p.person())) {
+                return Optional.empty(); // two persons bind no one
+            }
+        }
+        return Optional.ofNullable(bound);
     }
 
     /** The delegation subjects a peer proved whose delegation has expired at an instant. */

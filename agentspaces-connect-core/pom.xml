@@ -70,6 +70,12 @@
       <artifactId>agentspaces-peering</artifactId>
       <version>${project.version}</version>
     </dependency>
+    <!-- Spring experimental stream-source (Apache-2.0, only jspecify + slf4j-api) for StreamConnectorRuntime -->
+    <dependency>
+      <groupId>io.spring.streamsource</groupId>
+      <artifactId>stream-source</artifactId>
+      <version>0.8.0</version>
+    </dependency>
     <dependency>
       <groupId>ai.badmonkey.agentspaces</groupId>
       <artifactId>agentspaces-test-support</artifactId>

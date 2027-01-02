@@ -26,8 +26,11 @@ import java.security.PrivateKey;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Predicate;
+import java.util.regex.Pattern;
 
 /**
  * Join credentials for INVITE groups (spec §5.1, §6.1). Two forms travel under
@@ -70,6 +73,14 @@ public final class JoinCredentials {
 
     /** The prefix of a delegated credential string. */
     public static final String DELEGATED_PREFIX = "d1:";
+
+    /**
+     * The prefix of a person-bound delegation's label (SPEC §5.1, v0.1.45): {@code person:} and the §7.5a person digest.
+     */
+    public static final String PERSON_LABEL_PREFIX = "person:";
+
+    /** The exact form of a person-bound label: {@code person:} and 64 lower-case hex characters, nothing else. */
+    private static final Pattern PERSON_LABEL = Pattern.compile("person:[0-9a-f]{64}");
 
     /** The clock skew a delegation's expiry is judged with, the same as advertisements allow. */
     static final Duration EXPIRY_SKEW = Duration.ofMinutes(10);
@@ -252,8 +263,11 @@ public final class JoinCredentials {
      * @param signerKey the raw Ed25519 key that signed the delegation: the group's founder, or a key a warranted group's
      *                  role book trusts (D25); the judge decides which counts
      * @param founder   whether the signer is the group's founder
+     * @param person    the {@code person:<hex>} the delegation binds its credentials to (SPEC §5.1, v0.1.45), or null
+     *                  when its label is not exactly that form (the canonical constructor takes the label and keeps it
+     *                  only in that form)
      */
-    public record ProvenDelegation(byte[] hash, Instant notAfter, byte[] signerKey, boolean founder) {
+    public record ProvenDelegation(byte[] hash, Instant notAfter, byte[] signerKey, boolean founder, String person) {
 
         /** Copies the arrays. */
         public ProvenDelegation {
@@ -262,6 +276,12 @@ public final class JoinCredentials {
             Objects.requireNonNull(signerKey, "signerKey");
             hash = hash.clone();
             signerKey = signerKey.clone();
+            person = personOf(person).orElse(null);
+        }
+
+        /** A proof of a delegation that binds no person. */
+        public ProvenDelegation(byte[] hash, Instant notAfter, byte[] signerKey, boolean founder) {
+            this(hash, notAfter, signerKey, founder, null);
         }
 
         /** The hash, copied. */
@@ -297,7 +317,7 @@ public final class JoinCredentials {
         public boolean equals(Object o) {
             return o instanceof ProvenDelegation other && java.util.Arrays.equals(hash, other.hash)
                     && notAfter.equals(other.notAfter) && java.util.Arrays.equals(signerKey, other.signerKey)
-                    && founder == other.founder;
+                    && founder == other.founder && Objects.equals(person, other.person);
         }
 
         @Override
@@ -308,7 +328,7 @@ public final class JoinCredentials {
         @Override
         public String toString() {
             return "ProvenDelegation[" + java.util.HexFormat.of().formatHex(hash) + " until " + notAfter + " by "
-                    + (founder ? "the founder" : signerKeyHex()) + "]";
+                    + (founder ? "the founder" : signerKeyHex()) + (person == null ? "" : " for " + person) + "]";
         }
     }
 
@@ -352,10 +372,66 @@ public final class JoinCredentials {
             }
             boolean founder = PeerId.fromPublicKey(delegation.founderKey()).equals(groupAd.issuer());
             return new ProvenDelegation(delegationHash(encoded), Instant.ofEpochMilli(delegation.notAfterMillis()),
-                    delegation.founderKey(), founder);
+                    delegation.founderKey(), founder, delegation.label());
         } catch (RuntimeException e) {
             return null;
         }
+    }
+
+    /**
+     * The person a delegation label binds (SPEC §5.1, v0.1.45): the label itself when it is exactly {@code person:}
+     * followed by 64 lower-case hex characters (the §7.5a digest of {@code issuer|sub}), else empty. Upper-case hex,
+     * another length, trailing text or any other label binds no one.
+     *
+     * @param label a delegation's label, possibly null
+     * @return the {@code person:<hex>} subject, or empty
+     */
+    public static Optional<String> personOf(String label) {
+        return label != null && PERSON_LABEL.matcher(label).matches() ? Optional.of(label) : Optional.empty();
+    }
+
+    /**
+     * The bound person of a peer (SPEC §5.1, v0.1.45, {@code boundPerson}): the person the person-bound delegations
+     * of the credentials it presents name, when every one of them that counts names the same person; empty otherwise.
+     * A credential counts when it proves its delegation for this peer and group ({@link #provenDelegation}), its
+     * delegation is person-bound, its signer is trusted (the founder, or a key the counted role book lists in
+     * {@code delegationKeys}; a group without warrants trusts the founder alone), the delegation's {@code notAfter} has
+     * not passed at {@code now} (no drift allowance, and first-admission memory does not extend it), and neither the
+     * delegation's hash nor the credential's hash is revoked. The binding is attribution only: it grants nothing.
+     *
+     * @param credentials   the credentials the peer presents (its {@code aspace:join} hint and any further configured
+     *                      credential hints); nulls and founder-issued credentials are skipped
+     * @param peer          the peer presenting them
+     * @param groupAd       the group's founding advertisement
+     * @param now           the judge's space clock
+     * @param trustedSigner whether a delegation signer other than the founder is trusted: given the signer's key as
+     *                      64 lower-case hex; a group without warrants passes {@code key -> false}
+     * @param revoked       whether the group revoked a hash (a delegation's or a credential's, 32 bytes)
+     * @return the {@code person:<hex>} the peer is bound to, or empty
+     */
+    public static Optional<String> boundPerson(Collection<String> credentials, PeerId peer, GroupAdvertisement groupAd,
+                                               Instant now, Predicate<String> trustedSigner, Predicate<byte[]> revoked) {
+        Objects.requireNonNull(now, "now");
+        Objects.requireNonNull(trustedSigner, "trustedSigner");
+        Objects.requireNonNull(revoked, "revoked");
+        if (credentials == null || peer == null || groupAd == null) {
+            return Optional.empty();
+        }
+        String bound = null;
+        for (String credential : credentials) {
+            ProvenDelegation proof = provenDelegation(credential, peer, groupAd);
+            if (proof == null || proof.person() == null || !proof.liveAt(now)
+                    || !(proof.founder() || trustedSigner.test(proof.signerKeyHex()))
+                    || revoked.test(proof.hash()) || revoked.test(hash(credential))) {
+                continue;
+            }
+            if (bound == null) {
+                bound = proof.person();
+            } else if (!bound.equals(proof.person())) {
+                return Optional.empty(); // two persons bind no one
+            }
+        }
+        return Optional.ofNullable(bound);
     }
 
     /**
